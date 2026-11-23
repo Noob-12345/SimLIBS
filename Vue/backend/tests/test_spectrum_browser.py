@@ -4,11 +4,12 @@ import io
 import json
 from pathlib import Path
 import threading
+import time
 import unittest
 from unittest.mock import patch
 import zipfile
 
-from simlibs_ui.spectrum_browser import BrowserStore,MAX_DOCUMENTS,parse,select,_xlsx
+from simlibs_ui.spectrum_browser import BrowserStore,MAX_DOCUMENTS,parse,select,_xlsx,describe
 from simlibs_ui.spectrum_reference import markers,configured
 from simlibs_ui.settings import Settings
 
@@ -27,6 +28,23 @@ def xlsx():
 
 
 class BrowserTests(unittest.TestCase):
+    def test_conversion_snapshot_uses_raw_document_key_and_applied_selection(self):
+        store=BrowserStore();settings={'line_database':Settings().line_database}
+        result=store.call('import',dict(data=base64.b64encode(b'wave,s1,s2\n400,-2,7\n401,3,-8\n').decode(),name='原始.csv'),settings)
+        with self.assertRaisesRegex(ValueError,'尚无成功应用'):
+            store.conversion_snapshot([result['document']])
+        selected=store.call('select',dict(document=result['document'],options={'x':0,'y':[1,2],'unit':'nm'}),settings)
+        snapshot=store.conversion_snapshot([result['document']])[0]
+        self.assertEqual(snapshot['name'],'原始.csv');self.assertEqual(snapshot['sha256'],result['sha256']);self.assertEqual(snapshot['measurement'],selected)
+        self.assertEqual(base64.b64decode(snapshot['raw_base64']),b'wave,s1,s2\n400,-2,7\n401,3,-8\n')
+        with self.assertRaisesRegex(ValueError,'document key'):
+            store.conversion_snapshot(['C:/private/file.csv'])
+        with self.assertRaisesRegex(ValueError,'document key'):
+            store.conversion_snapshot([result['document'],result['document']])
+        store.documents[result['document']]=(time.monotonic()-999999,store.documents[result['document']][1])
+        with self.assertRaisesRegex(ValueError,'过期'):
+            store.conversion_snapshot([result['document']])
+
     def test_reference_details_real_double_rows_units_and_unnamed(self):
         root=Path(Settings().line_database)
         fe=markers((root/'FeI.csv').read_bytes(),'FeI.csv',{'unit':'angstrom','fallback_column':1})[0]
@@ -66,6 +84,15 @@ class BrowserTests(unittest.TestCase):
         for options in ({'y':[0]},{'y':[4]},{'unit':'maybe'}):
             with self.assertRaises(ValueError):select(doc,options)
         with self.assertRaisesRegex(ValueError,'二进制'):parse(b'\0binary file contents','unknown.bin')
+
+    def test_conversion_metadata_comment_does_not_widen_columns(self):
+        raw=b'# SimLIBS-Metadata {"schema":"simlibs-selected-spectrum-v1"}\nwave,a,b\n400,-2,7\n401,3,-8\n'
+        document=parse(raw,'converted.csv')
+        description=describe(document)['tables'][0]
+        self.assertEqual(description['columns'],['wave','a','b'])
+        self.assertEqual(description['recommended_start'],3)
+        selected=select(document,{'start':3,'x':0,'y':[1,2],'unit':'nm'})
+        self.assertEqual(selected['curves'][1]['ys'],[7,-8])
 
     def test_xlsx_sheets_shared_strings_limits_and_explicit_columns(self):
         doc=parse(xlsx(),'selected.xlsx');self.assertEqual(len(doc['tables']),2)

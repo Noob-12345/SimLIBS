@@ -37,7 +37,7 @@ const drawnCurves=computed<DrawnCurve[]>(()=>drawnDocs.value.flatMap(doc=>{
       const source=doc.spectrum.curves.find(c=>c.id===result.curve)??doc.spectrum.curves[0]
       if(source&&result.corrected_xs.length===doc.spectrum.xs.length)return[{doc,id:'drift:'+result.curve,label:(doc.spectrum.curves.find(c=>c.id===result.curve)?.label??result.curve)+' · 漂移校正',ys:source.ys,xs:result.corrected_xs,color:docColor(doc.colorIndex,0,1,dark.value)}]
     }
-    const ys=mode==='background'?result.background:result.corrected
+    const ys=mode==='background'?result.background:mode==='efficiencyCorrected'?result.efficiency_corrected:result.corrected
     if(ys)return[{doc,id:'derived:'+result.curve+':'+mode,label:(doc.spectrum.curves.find(c=>c.id===result.curve)?.label??result.curve)+' · '+(mode==='background'?'背景':'扣背景'),ys,xs:doc.spectrum.xs,color:docColor(doc.colorIndex,0,1,dark.value)}]
   }
   const visible=doc.spectrum.curves.filter(c=>!doc.hiddenCurves.includes(c.id))
@@ -125,8 +125,10 @@ const globalIntensity=computed<IntensityRange>(()=>intensityRange(full.value))
 const adaptiveIntensity=ref<IntensityRange|null>(null)
 const activeIntensity=computed<IntensityRange>(()=>adaptiveIntensity.value??globalIntensity.value)
 const lineHits=ref<{group:ReferenceGroup;position:ReferencePosition}[]>([]),tooltip=ref<HTMLElement>(),linePoint=ref({left:12,top:12})
+const hoveredLinePositions=shallowRef<number[]>([])
 let lineTimer:ReturnType<typeof setTimeout>|undefined
-function clearLine(){clearTimeout(lineTimer);lineHits.value=[]}
+function clearHighlight(){if(hoveredLinePositions.value.length){hoveredLinePositions.value=[];schedule()}}
+function clearLine(){clearTimeout(lineTimer);lineHits.value=[];clearHighlight()}
 function keepLine(){clearTimeout(lineTimer)}
 function leaveLine(){clearTimeout(lineTimer);lineTimer=setTimeout(clearLine,220)}
 function scrollLine(event:Event){clearBand();if(event.target instanceof Node&&tooltip.value?.contains(event.target))return;clearLine()}
@@ -136,15 +138,16 @@ function hitLine(event:PointerEvent){
   const s=range.value,pw=g.w-g.left-g.right,x=s[0]+(px-g.left)/pw*(s[1]-s[0]),tolerance=6/pw*(s[1]-s[0])
   const hits:{group:ReferenceGroup;position:ReferencePosition}[]=[]
   for(const group of enabledReferences.value){for(let i=lower(group.xs,Math.max(s[0],x-tolerance));i<group.xs.length&&group.xs[i]!<=Math.min(s[1],x+tolerance);i++){const position=group.positions?.[i];if(position)hits.push({group,position})}}
-  if(!hits.length){leaveLine();return}
+  if(!hits.length){clearHighlight();leaveLine();return}
   keepLine()
+  hoveredLinePositions.value=[...new Set(hits.map(hit=>hit.position.wavelength_nm))]
   const same=lineHits.value.length===hits.length&&lineHits.value.every((hit,i)=>hit.group.id===hits[i]!.group.id&&hit.position.wavelength_nm===hits[i]!.position.wavelength_nm)
   lineHits.value=hits
   if(same)return
   const width=Math.min(360,innerWidth-24),height=Math.min(330,innerHeight-24)
   linePoint.value={left:Math.max(12,Math.min(innerWidth-width-12,event.clientX+18)),top:Math.max(12,Math.min(innerHeight-height-12,event.clientY+14))}
 }
-function leave(event:PointerEvent){if(tooltip.value?.contains(event.relatedTarget as Node)){keepLine();return}leaveLine();hover.value=null;schedule()}
+function leave(event:PointerEvent){clearHighlight();if(tooltip.value?.contains(event.relatedTarget as Node)){keepLine();return}leaveLine();hover.value=null;schedule()}
 let observer:ResizeObserver|undefined,theme:MutationObserver|undefined,frame=0
 let lastPlotWidth=-1,lastPlotHeight=-1
 function resizePlot(){const rect=canvas.value?.getBoundingClientRect();if(rect&&(rect.width!==lastPlotWidth||rect.height!==lastPlotHeight)){lastPlotWidth=rect.width;lastPlotHeight=rect.height;clearLine();clearBand()}schedule()}
@@ -198,9 +201,19 @@ function draw(mini:boolean){
   ctx.font='11px '+css.getPropertyValue('--font-code');ctx.fillStyle=color('--muted');ctx.lineWidth=1
   if(!mini){for(let i=0;i<=4;i++){const y=ymin*(1-i/4)+ymax*i/4;ctx.globalAlpha=.2;ctx.strokeStyle=color('--muted');ctx.beginPath();ctx.moveTo(g.left,Y(y));ctx.lineTo(g.w-g.right,Y(y));ctx.stroke();ctx.globalAlpha=1;ctx.textAlign='right';ctx.fillText(fmt(y),g.left-9,Y(y)+4)}for(let i=0;i<=5;i++){const x=s[0]+(s[1]-s[0])*i/5;ctx.textAlign=i===0?'left':i===5?'right':'center';ctx.fillText(fmt(x),X(x),g.h-22)}ctx.textAlign='right';ctx.fillText(primaryUnit.value==='nm'?'波长 / nm':'像素 / pixel',g.w-g.right,g.h-3)}
   ctx.save();ctx.beginPath();ctx.rect(g.left,g.top,pw,ph);ctx.clip()
-  // Reference dashes render in both the main plot and the overview so line
-  // positions stay findable while zoomed in; same colors and dash pattern.
-  enabledReferences.value.forEach(group=>{ctx.strokeStyle=referenceColor(group,dark.value);ctx.globalAlpha=.55;ctx.setLineDash([4,5]);for(let i=lower(group.xs,s[0]);i<group.xs.length&&group.xs[i]!<=s[1];i++){const x=X(group.xs[i]!);ctx.beginPath();ctx.moveTo(x,g.top);ctx.lineTo(x,g.top+ph);ctx.stroke()}});ctx.setLineDash([]);ctx.globalAlpha=1
+  // Keep the overview quiet; only main-plot hits get the stronger overlay.
+  enabledReferences.value.forEach(group=>{ctx.strokeStyle=referenceColor(group,dark.value);ctx.globalAlpha=mini?.75:.90;ctx.lineWidth=mini?1:2;ctx.setLineDash(mini?[3,3]:[6,4]);for(let i=lower(group.xs,s[0]);i<group.xs.length&&group.xs[i]!<=s[1];i++){const x=X(group.xs[i]!);ctx.beginPath();ctx.moveTo(x,g.top);ctx.lineTo(x,g.top+ph);ctx.stroke()}});ctx.setLineDash([]);ctx.globalAlpha=1
+  if(!mini&&primaryUnit.value==='nm'&&hoveredLinePositions.value.length){
+    for(const hit of lineHits.value){
+      if(!hoveredLinePositions.value.includes(hit.position.wavelength_nm))continue
+      if(hit.position.wavelength_nm<s[0]||hit.position.wavelength_nm>s[1])continue
+      const x=X(hit.position.wavelength_nm),stroke=referenceColor(hit.group,dark.value)
+      ctx.strokeStyle=stroke;ctx.globalAlpha=.38;ctx.lineWidth=7;ctx.beginPath();ctx.moveTo(x,g.top);ctx.lineTo(x,g.top+ph);ctx.stroke()
+      ctx.globalAlpha=1;ctx.lineWidth=3;ctx.setLineDash([]);ctx.beginPath();ctx.moveTo(x,g.top);ctx.lineTo(x,g.top+ph);ctx.stroke()
+      ctx.fillStyle=stroke;ctx.beginPath();ctx.moveTo(x,g.top);ctx.lineTo(x-4,g.top+4);ctx.lineTo(x+4,g.top+4);ctx.closePath();ctx.fill()
+    }
+    ctx.globalAlpha=1
+  }
   drawnCurves.value.forEach(curve=>{
     const xs=curve.xs
     ctx.strokeStyle=curve.color;ctx.lineWidth=mini?1:1.5;ctx.beginPath()
@@ -214,7 +227,8 @@ function draw(mini:boolean){
   const hoveredDoc=hover.value?drawnDocs.value.find(d=>d.key===hover.value!.docKey):null
   if(!mini&&hover.value&&hoveredDoc){const i=hover.value.index,x=X(hoveredDoc.spectrum.xs[i]!);ctx.strokeStyle=color('--muted');ctx.setLineDash([3,4]);ctx.beginPath();ctx.moveTo(x,g.top);ctx.lineTo(x,g.top+ph);ctx.stroke();ctx.setLineDash([]);for(const c of drawnCurves.value.filter(c=>c.doc.key===hoveredDoc.key)){ctx.fillStyle=c.color;ctx.beginPath();ctx.arc(x,Y(c.ys[i]!),3,0,2*Math.PI);ctx.fill()}}
   const active=processing.value?drawnCurves.value.find(c=>c.doc.key===processing.value!.doc.key&&(c.id===processing.value!.result.curve||c.id==='derived:'+processing.value!.result.curve+':corrected')):undefined
-  if(!mini&&processing.value&&active){ctx.fillStyle=color('--bad');for(const peak of processing.value.result.peaks){if(peak.x<s[0]||peak.x>s[1])continue;const x=X(peak.x),y=Y(active.ys[peak.index]!);ctx.beginPath();ctx.moveTo(x,y-4);ctx.lineTo(x-4,y-11);ctx.lineTo(x+4,y-11);ctx.closePath();ctx.fill()}}
+  const showPeaks=processing.value?.result.parameters.mode==='peaks'||processing.value?.result.parameters.mode==='both'
+  if(!mini&&showPeaks&&active){ctx.fillStyle=color('--bad');for(const peak of processing.value!.result.peaks){if(peak.x<s[0]||peak.x>s[1])continue;const x=X(peak.x),y=Y(active.ys[peak.index]!);ctx.beginPath();ctx.moveTo(x,y-4);ctx.lineTo(x-4,y-11);ctx.lineTo(x+4,y-11);ctx.closePath();ctx.fill()}}
   if(mini){const a=X(range.value[0]),b=X(range.value[1]);ctx.fillStyle=color('--accent');ctx.globalAlpha=.15;ctx.fillRect(a,g.top,b-a,ph);ctx.globalAlpha=1;ctx.strokeStyle=color('--accent-text');ctx.strokeRect(a,g.top,b-a,ph)}
   if(!mini&&drag.value?.kind==='zoom'){const reverse=drag.value.now<drag.value.x,a=X(Math.min(drag.value.x,drag.value.now)),b=X(Math.max(drag.value.x,drag.value.now));ctx.fillStyle=reverse?color('--muted'):color('--accent');ctx.globalAlpha=reverse?.08:.16;ctx.fillRect(a,g.top,b-a,ph);ctx.globalAlpha=1;if(reverse){ctx.strokeStyle=color('--accent');ctx.setLineDash([3,3]);ctx.strokeRect(a,g.top,b-a,ph);ctx.setLineDash([])}}
   ctx.restore()
@@ -257,6 +271,7 @@ function toggleCurve(id:string,curveId:string){toggleDocCurve(id,curveId);hover.
 function toggleVisible(id:string){toggleDocumentVisible(id);hover.value=null;clearLine();schedule()}
 watch(()=>props.docs.map(d=>`${d.key}|${d.visible}|${d.hiddenCurves.join(',')}|${d.spectrum.sha256}`).join(';'),()=>{adaptiveIntensity.value=null;hover.value=null;clearLine();schedule()})
 watch(()=>[props.references,view.value,spectrumBrowser.processingResult,spectrumBrowser.processingView],()=>{hover.value=null;clearLine();schedule()},{deep:false})
+watch(()=>[primaryUnit.value,...props.docs.map(doc=>doc.spectrum)],()=>{hover.value=null;clearLine();schedule()})
 onMounted(()=>{observer=new ResizeObserver(resizePlot);observer.observe(host.value!);theme=new MutationObserver(()=>{clearLine();schedule()});theme.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme','style']});window.addEventListener('scroll',scrollLine,true);window.addEventListener('resize',clearLine);schedule()})
 onUnmounted(()=>{observer?.disconnect();theme?.disconnect();window.removeEventListener('scroll',scrollLine,true);window.removeEventListener('resize',clearLine);clearTimeout(lineTimer);cancelAnimationFrame(frame)})
 </script>
@@ -273,7 +288,7 @@ onUnmounted(()=>{observer?.disconnect();theme?.disconnect();window.removeEventLi
     </div>
     <div v-if="loadedReferences.length" class="reference-legend-column" aria-label="谱线参考图例"><button v-for="g in loadedReferences" :key="'ref:'+g.id" type="button" :class="['legend-reference',{'legend-off':!spectrumBrowser.selected.includes(g.id)}]" :style="{'--curve-color':referenceColor(g,dark)}" :aria-pressed="spectrumBrowser.selected.includes(g.id)" :title="g.label+' · '+g.count+' 条谱线位置'+(spectrumBrowser.selected.includes(g.id)?'':'（已隐藏，点击恢复）')" @click="toggleReferenceSpecies(g.id)"><i class="dash-swatch" />{{ g.species?g.element+' '+g.species:g.element }}</button></div>
   </div>
-    <canvas ref="canvas" class="measured-main" role="img" tabindex="0" aria-label="测量局部光谱，可缩放平移和逐节点读取" title="横向缩放和平移保持强度范围；自适应强度仅在点击按钮时调整" @wheel.prevent="wheel" @pointerdown="down($event)" @pointermove="move($event)" @pointerleave="leave" @pointerup="up($event)" @pointercancel="drag=null;clearLine()" @keydown="key" @contextmenu.prevent="reset" @auxclick.prevent />
+    <canvas ref="canvas" class="measured-main" role="img" tabindex="0" aria-label="测量局部光谱，可缩放平移和逐节点读取" @wheel.prevent="wheel" @pointerdown="down($event)" @pointermove="move($event)" @pointerleave="leave" @pointerup="up($event)" @pointercancel="drag=null;clearLine()" @keydown="key" @contextmenu.prevent="reset" @auxclick.prevent />
     <p v-if="!drawnCurves.length" class="measured-empty" role="status">没有可见曲线；点击图例或文件列表恢复。</p>
     <div class="measured-readout" role="status"><div class="readout-content"><template v-if="hovered"><b>{{ hovered.doc.name }} · 节点 {{ hovered.index+1 }} · {{ fmt(hovered.x) }} {{ hovered.doc.spectrum.unit }}</b><span v-for="c in hovered.values" :key="c.label"><i class="readout-dot" :style="{background:c.color}" />{{ c.label }}：{{ fmt(c.y) }}</span><span v-if="hovered.last>hovered.first">重复轴 {{ hovered.first+1 }}–{{ hovered.last+1 }} · ←／→逐点</span></template><span v-else class="hint">悬停读取原始节点（跨文件吸附最近曲线）</span></div></div>
     <div class="chart-bottom"><span>{{ fmt(range[0]) }} — {{ fmt(range[1]) }} {{ primaryUnit ?? '' }}</span><details><summary>操作</summary><small>滚轮缩放 · 框选 · Shift／中键平移 · 概览联动 · ←／→逐节点 · Home全谱 · 自适应强度后锁定纵轴 · 点击图例切换文件/曲线显隐</small></details></div>

@@ -8,6 +8,9 @@ import BrowserSpectrumChart from '../components/BrowserSpectrumChart.vue'
 import BrowserProcessingPanel from '../components/BrowserProcessingPanel.vue'
 import BrowserReferencePanel from '../components/BrowserReferencePanel.vue'
 import BrowserSidebar from '../components/BrowserSidebar.vue'
+import SpectrumConversionModal from '../components/SpectrumConversionModal.vue'
+import { openConversion } from '../lib/spectrumConversion'
+import { latestOperation, runningOperations } from '../lib/operationStatus'
 import { docColor, spectrumBrowser as state, activeDocument, browserSelectionInfo as info, sourceAllowed, importSpectrum, cancelSpectrum, clearDocuments, removeDocument, setActiveDocument, toggleDocumentVisible, updateSpectrumSelection as updateSelection, disposeSpectrumSelection, type AxisUnit } from '../lib/spectrumBrowser'
 const input=ref<HTMLInputElement>()
 const dataSelectionExpanded=ref(true),dataSelectionId=useId()
@@ -34,11 +37,13 @@ function toggleColumn(value:string){updateSelection({ys:state.ys.includes(value)
 function toggleVector(value:string){updateSelection({curves:state.curves.includes(value)?state.curves.filter(c=>c!==value):[...state.curves,value]})}
 function setStart(event:Event){updateSelection({start:(event.target as HTMLInputElement).value})}
 function setUnit(value:string){updateSelection({unit:value as AxisUnit})}
+function launchConversion(event:MouseEvent){openConversion(event.currentTarget as HTMLElement)}
 onBeforeUnmount(disposeSpectrumSelection)
 </script>
 <template>
-  <div class="spectrum-browser">
-    <div v-if="showControls" class="browser-toolbar"><div class="browser-current"><b>{{ activeDocument?.name }}</b><span>共 {{ state.docs.length }} 个文件 · {{ activeDocument?.spectrum.unit }} · {{ activeDocument?.spectrum.nodes.toLocaleString() }} 节点 · {{ appliedSelection }}</span></div><div class="browser-actions"><button type="button" class="btn open-success" :disabled="state.importing" @click="choose"><AppIcon name="folder" />打开文件</button><button type="button" class="btn" :disabled="state.importing" @click="clearDocuments"><AppIcon name="close" :size="13" />清空全部</button><button type="button" :class="['btn browser-cancel',{'is-idle':!state.pending}]" :disabled="!state.pending" :tabindex="state.pending?0:-1" :aria-hidden="!state.pending" @click="cancelSpectrum">取消</button></div></div>
+  <div class="spectrum-browser" :aria-busy="runningOperations.length>0" aria-describedby="browser-operation-status">
+    <p id="browser-operation-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true">{{ latestOperation ? (latestOperation.state==='running'?latestOperation.label:latestOperation.error||latestOperation.detail||latestOperation.label) : '' }}</p>
+    <div v-if="showControls" class="browser-toolbar"><div class="browser-current"><b>{{ activeDocument?.name }}</b><span>共 {{ state.docs.length }} 个文件 · {{ activeDocument?.spectrum.unit }} · {{ activeDocument?.spectrum.nodes.toLocaleString() }} 节点 · {{ appliedSelection }}</span></div><div class="browser-actions"><button type="button" class="btn open-success" :disabled="state.importing" @click="choose"><AppIcon name="folder" />打开文件</button><button type="button" class="btn" :disabled="state.importing" :title="state.docs.length?'文件转化':'请先打开测量光谱文件'" @click="launchConversion"><AppIcon name="convert" :size="15" />文件转化</button><button type="button" class="btn" :disabled="state.importing" @click="clearDocuments"><AppIcon name="close" :size="13" />清空全部</button><button type="button" :class="['btn browser-cancel',{'is-idle':!state.pending}]" :disabled="!state.pending" :tabindex="state.pending?0:-1" :aria-hidden="!state.pending" @click="cancelSpectrum">取消</button></div></div>
     <input ref="input" class="file-input" type="file" multiple accept=".csv,.xlsx,.sif,.raw,.raw8,.roh,.trm,.abs,.ref,.drk" aria-label="选择测量光谱文件（可多选）" @change="file" />
     <p v-if="state.error" class="error-text" role="alert">{{ state.error }}<template v-if="state.docs.length">；已加载文件保留。</template></p>
     <p v-if="state.failedFiles.length" class="error-text" role="alert"><template v-for="(f,i) in state.failedFiles" :key="f.name+i">{{ f.name }}：{{ f.error }}<br /></template>其余文件已正常加载。</p>
@@ -62,7 +67,8 @@ onBeforeUnmount(disposeSpectrumSelection)
       </div></section>
       <BrowserProcessingPanel /><BrowserReferencePanel />
     </template><div class="browser-results"><BrowserSpectrumChart v-model:view="state.view" :docs="state.docs" :references="selectedReferences" :loaded-references="loadedReferences" /></div></BrowserSidebar>
-    <section v-else class="panel empty-state browser-import-empty" aria-label="导入测量光谱"><div class="browser-import-intro"><EmptyStateArt /><h3>尚未导入测量光谱</h3><p>一次选择多个 CSV、XLSX、SIF 或 Avantes 文件，按不同颜色叠加显示。</p></div><div class="browser-actions"><button type="button" class="btn primary" :disabled="state.importing" @click="choose"><AppIcon name="folder" />打开文件</button><button v-if="state.pending" type="button" class="btn" @click="cancelSpectrum">取消</button></div></section>
+    <section v-else class="panel empty-state browser-import-empty" aria-label="导入测量光谱"><div class="browser-import-intro"><EmptyStateArt /><h3>尚未导入测量光谱</h3><p>一次选择多个 CSV、XLSX、SIF 或 Avantes 文件，按不同颜色叠加显示。</p></div><div class="browser-actions"><button type="button" class="btn primary" :disabled="state.importing" @click="choose"><AppIcon name="folder" />打开文件</button><button type="button" class="btn conversion-entry" disabled title="请先打开测量光谱文件"><AppIcon name="convert" :size="15" />文件转化</button><button v-if="state.pending" type="button" class="btn" @click="cancelSpectrum">取消</button></div></section>
+    <Teleport to="body"><SpectrumConversionModal /></Teleport>
   </div>
 </template>
 <style scoped>
@@ -73,6 +79,7 @@ onBeforeUnmount(disposeSpectrumSelection)
 </style>
 <style scoped>
 .browser-toolbar>.browser-actions{flex:0 0 auto;flex-wrap:nowrap}.browser-cancel.is-idle{visibility:hidden;pointer-events:none}.browser-current{flex:1 1 240px}
+.conversion-entry:disabled{opacity:.5;cursor:not-allowed}@media(max-width:740px){.browser-toolbar>.browser-actions{flex-wrap:wrap;flex-basis:100%}.browser-import-empty>.browser-actions{flex-wrap:wrap;justify-content:center;width:min(300px,calc(100% - 32px))}}
 </style>
 <style scoped>
 .empty-state.panel.browser-import-empty{position:relative;min-height:calc(100dvh - 128px);width:100%;align-self:center}.browser-import-intro{position:absolute;bottom:calc(50% + 34px);left:20px;right:20px;display:flex;flex-direction:column;align-items:center}.browser-import-empty>.browser-actions{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);margin:0;flex-wrap:nowrap;white-space:nowrap}.open-success{background:var(--good);border-color:var(--good);color:var(--panel)}.open-success:hover:not(:disabled){background:color-mix(in srgb,var(--good) 85%,var(--text));border-color:var(--good)}

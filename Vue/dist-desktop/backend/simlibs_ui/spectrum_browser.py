@@ -1,12 +1,14 @@
 """Measured spectra from selected bytes only; bounded per-session upload cache."""
 from collections import OrderedDict
 import base64
+import copy
 import csv
 import hashlib
 import io
 import json
 import math
 import posixpath
+import re
 import threading
 import time
 import uuid
@@ -106,13 +108,14 @@ def _number(value):
 
 
 def _describe(table):
-    rows=table['rows'];header=None;start=None;width=max((len(r) for _,r in rows),default=0)
+    rows=table['rows'];header=None;start=None;width=max((len(r) for _,r in rows if r and not r[0].strip().startswith(('#','//'))),default=0)
     for line,row in rows:
         if sum(_number(v) is not None for v in row)>=2:start=line;break
         if row and not (row[0].strip().startswith(('#','//'))):header=row
     columns=[(header[i].strip() if header and i<len(header) and header[i].strip() else '列 '+str(i+1)) for i in range(width)]
+    converted=table.get('conversion')
     return dict(name=table['name'],columns=columns,recommended_start=start or 1,recommended_x=0,
-                recommended_y=[1] if width>1 else [],preview=[dict(line=n,values=r) for n,r in rows[:12]])
+                recommended_y=list(range(1,width)) if converted else [1] if width>1 else [],preview=[dict(line=n,values=r) for n,r in rows[:12]])
 
 
 def parse(data,name):
@@ -125,6 +128,21 @@ def parse(data,name):
     else:
         if any(v<9 or 13<v<32 for v in data[:4096]):raise ValueError('未知二进制格式；未按CSV猜读')
         rows,delimiter=csv_rows(data);document=dict(format='CSV',tables=[dict(name='CSV',rows=rows)],metadata=dict(delimiter=delimiter))
+    converted=None
+    if document.get('format')=='CSV':
+        try:
+            first=data.decode('utf-8-sig').splitlines()[0]
+            if first.startswith('# SimLIBS-Metadata '):converted=json.loads(first[len('# SimLIBS-Metadata '):])
+        except (UnicodeDecodeError,ValueError,IndexError):pass
+    elif document.get('format')=='XLSX':
+        meta_table=next((t for t in document['tables'] if t['name']=='__SimLIBS_Metadata'),None)
+        if meta_table:
+            try:converted=json.loads(meta_table['rows'][0][1][0])
+            except (ValueError,IndexError):pass
+            if converted:document['tables']=[t for t in document['tables'] if t is not meta_table]
+    if isinstance(converted,dict) and converted.get('schema')=='simlibs-selected-spectrum-v1' and converted.get('unit') in ('nm','pixel'):
+        document.setdefault('metadata',{})['conversion']=converted
+        document['tables'][0]['conversion']=converted
     document['name']=name.replace(chr(92),'/').split('/')[-1][:200]
     document['sha256']=hashlib.sha256(data).hexdigest();document['bytes']=len(data)
     return document
@@ -155,7 +173,7 @@ def select(document,options):
     else:
         index=int(options.get('sheet',0))
         if not 0<=index<len(document['tables']):raise ValueError('工作表不存在')
-        table=document['tables'][index];desc=_describe(table);start=int(options.get('start',desc['recommended_start']));xc=int(options.get('x',0));yc=options.get('y',[1]);unit=options.get('unit','nm')
+        table=document['tables'][index];desc=_describe(table);converted=table.get('conversion');start=int(options.get('start',desc['recommended_start']));xc=int(options.get('x',0));yc=options.get('y',desc['recommended_y']);unit=options.get('unit',converted.get('unit','nm') if converted else 'nm')
         if unit not in ('nm','angstrom','um','pixel'):raise ValueError('轴单位须为nm/angstrom/um/pixel')
         if not isinstance(yc,list) or not 1<=len(yc)<=16 or xc in yc or len(set(yc))!=len(yc):raise ValueError('波长/强度列须不同且不重复')
         if min([xc]+yc)<0 or max([xc]+yc)>=len(desc['columns']):raise ValueError('所选列越界')
@@ -168,6 +186,8 @@ def select(document,options):
             values.append(nums)
         if len(values)<2:raise ValueError('有效测量节点少于2')
         arr=np.asarray(values,float);x=arr[:,0];ys={str(i)+': '+desc['columns'][i]:arr[:,j+1] for j,i in enumerate(yc)}
+        if converted and xc==0 and len(converted.get('curves',[]))==len(desc['columns'])-1:
+            ys={converted['curves'][col-1]['id']:arr[:,j+1] for j,col in enumerate(yc)}
         selection=dict(sheet=index,start=start,x_column=xc,y_columns=yc,skipped_blank_or_comment_rows=skipped[:100],skipped_count=len(skipped))
     if len(x)>MAX_NODES or len(x)*(len(ys)+1)>MAX_VALUES:raise ValueError('单谱超过1M节点或4M数值')
     factor={'nm':1.,'angstrom':.1,'um':1000.,'pixel':1.}[unit];x=x*factor
@@ -181,6 +201,10 @@ def select(document,options):
         xs=x.tolist(),curves=[dict(id=n,label=n,ys=y.tolist()) for n,y in ys.items()],nodes=len(x),
         provenance=dict(selection=selection,original_unit=unit,unit_factor=factor,stable_sorted=sorted_axis,
                         duplicates_kept=duplicates,processing='none; negative values preserved; no normalization/dark subtraction/averaging'))
+    if document.get('metadata',{}).get('conversion'):
+        result['provenance']['conversion']=document['metadata']['conversion']
+        labels={c['id']:c['label'] for c in document['metadata']['conversion'].get('curves',[]) if isinstance(c,dict) and 'id' in c and 'label' in c}
+        for curve in result['curves']:curve['label']=labels.get(curve['id'],curve['label'])
     encoded=json.dumps(result,ensure_ascii=False,allow_nan=False).encode('utf-8')
     if len(encoded)>MAX_RESPONSE:raise ValueError('所选数据JSON响应超过48MB；减少所选曲线')
     return result
@@ -190,6 +214,22 @@ class BrowserStore:
     """At most MAX_DOCUMENTS documents/MAX_RAW input bytes; bounded concurrency."""
     def __init__(self):
         self.documents=OrderedDict();self.lock=threading.RLock();self.gate=threading.BoundedSemaphore(2)
+
+    def conversion_snapshot(self, keys):
+        if not isinstance(keys,list) or not 1<=len(keys)<=MAX_DOCUMENTS or any(not isinstance(key,str) or not re.fullmatch('[0-9a-f]{32}',key) for key in keys) or len(set(keys))!=len(keys):
+            raise ValueError('documents须为1–8个不重复的不透明document key')
+        snapshots=[]
+        with self.lock:
+            for key in keys:
+                item=self.documents.get(key)
+                if item is None or time.monotonic()-item[0]>CACHE_TTL:
+                    self.documents.pop(key,None);raise ValueError('转换输入缓存已过期，请重新打开文件')
+                document=item[1];selection=document.get('_selection')
+                if selection is None:raise ValueError('转换输入尚无成功应用的选择')
+                snapshots.append(dict(name=document['name'],format=document['format'],sha256=document['sha256'],
+                    raw_base64=base64.b64encode(document['_raw']).decode(),selection=copy.deepcopy(selection),
+                    metadata=copy.deepcopy(document.get('metadata',{})),measurement=select(document,selection)))
+        return snapshots
     def call(self,action,body,settings):
         if not isinstance(body,dict) or any(k in body for k in ('path','directory','filename_path')):raise ValueError('不接受任意文件路径')
         if not self.gate.acquire(blocking=False):raise ValueError('已有两个导入请求，请等待或取消')
@@ -200,6 +240,7 @@ class BrowserStore:
                 try:data=base64.b64decode(text,validate=True)
                 except (ValueError,TypeError):raise ValueError('上传不是有效base64') from None
                 document=parse(data,str(body.get('name','selected-file')))
+                document['_raw']=data
                 document['_cache_bytes']=_memory(document)
                 if document['_cache_bytes']>MAX_CACHE:raise ValueError('解析后内存超过192MB，减少文件规模')
                 summary=describe(document);key=uuid.uuid4().hex
@@ -212,12 +253,14 @@ class BrowserStore:
             if action in ('select','process'):
                 with self.lock:
                     item=self.documents.get(str(body.get('document','')))
-                    if item is None:raise ValueError('导入缓存已过期，请重新选择文件')
+                    if item is None or time.monotonic()-item[0]>CACHE_TTL:raise ValueError('导入缓存已过期，请重新选择文件')
                     document=item[1]
                 measurement=select(document,body.get('options',{}))
+                if action=='select':
+                    with self.lock:document['_selection']=copy.deepcopy(body.get('options',{}))
                 if action=='process':
                     from .spectrum_processing import process
-                    result=process(measurement,str(body.get('curve','')),body.get('parameters',{}),body.get('reference_xs'))
+                    result=process(measurement,str(body.get('curve','')),body.get('parameters',{}),body.get('reference_xs'),settings=settings,database_dir=settings.get('line_database'))
                     if len(json.dumps(result,ensure_ascii=False,allow_nan=False).encode())>MAX_RESPONSE:
                         raise ValueError('处理结果响应超过48MB')
                     return result

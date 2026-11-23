@@ -242,6 +242,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"job_id": BACKEND.start_batch(BatchRequest.from_api(body))})
             elif parts == ["api", "simulate", "scan"]:
                 self._json({"job_id": BACKEND.start_scan(ScanRequest.from_api(body))})
+            elif parts == ['api', 'convert']:
+                from backend_api import ConversionRequest
+                req=ConversionRequest.from_api(body)
+                try:sources=SPECTRUM_BROWSER.conversion_snapshot(req.documents)
+                except ValueError as error:raise ApiError(400,str(error),'conversion_input') from error
+                self._json({'job_id':BACKEND.start_convert(sources,req.target)})
             elif len(parts) == 4 and parts[1] == "jobs" and parts[3] == "cancel":
                 ok = BACKEND.cancel(parts[2])
                 self._json({"cancelled": bool(ok)})

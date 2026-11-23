@@ -14,6 +14,15 @@ def execute(request, emit, cancelled):
     kind = request['kind']
     settings = Settings(**request['settings']).validated()
     directory = Path(request['directory'])
+    if kind == 'convert':
+        from .spectrum_conversion import execute_conversion
+        sources=[]
+        for file in request['source_files']:
+            path=Path(file).resolve()
+            if path.parent != (directory/'staging').resolve():raise ValueError('转换快照不属于本任务')
+            sources.append(json.loads(path.read_text(encoding='utf-8')))
+        (directory/'conversion-job').touch()
+        return execute_conversion(sources,request['target'],directory/'result',emit,cancelled)
     if kind == 'advanced':
         from .advanced import simulate
         p = Parameters.from_dict(request['parameters'])

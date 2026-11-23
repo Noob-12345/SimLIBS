@@ -363,6 +363,14 @@ class RealBackend:
         summary = f'{axis} {req.start:g}→{req.end:g} · {req.frames} 帧 · {req.params.summary()} · {comp_txt}'
         return self._launch('扫描动画', 'scan', payload, summary, settings=settings)
 
+    def start_convert(self, sources, target):
+        if not isinstance(sources, list) or not 1 <= len(sources) <= 8:
+            raise ApiError(400, '转换需选择1–8个已打开文件', 'validation')
+        from simlibs_ui.spectrum_conversion import target_format
+        target_format(target)
+        summary=f'文件转化 · {len(sources)} 个文件 → {target.upper()}'
+        return self._launch('文件转化', 'convert', {'sources':sources,'target':target}, summary, settings=self._settings)
+
     def _launch(self, kind_label: str, worker_kind: str, payload: Dict[str, Any], summary: str, *, settings=None) -> str:
         from simlibs_ui.jobs import JobController
         controller = JobController(settings or self._settings)
@@ -458,6 +466,13 @@ class RealBackend:
             job['result_path'] = controller.result_path or job['result_path']
             job['duration'] = f'{time.monotonic() - job["t0"]:.1f} s'
             origin = (job['manifest'] or {}).get('origin') or {}
+        if job['kind'] == '文件转化':
+            manifest = job['manifest'] or {}
+            done = manifest.get('completed', 0); total = manifest.get('requested', 0)
+            self._emit(job_id, 'log', message=f'文件转化 {done}/{total} 成功 · 输出目录：{manifest.get("output_dir", "")}', progress=100)
+            failed = manifest.get('status') != 'completed'
+            self._finish(job_id, 'failed' if failed else 'completed', error=(f'部分成功：{done}/{total}，请查看逐文件原因' if done else '全部文件转化失败，请查看逐文件原因') if failed else None)
+            return
         # 数据路径证据先于完成日志：实际 R 警告与展宽/计算位置
         if origin.get('resolution_warning'):
             self._emit(job_id, 'log', message=f"[warn] {origin['resolution_warning']}", level='warn')
@@ -512,6 +527,15 @@ class RealBackend:
 
     def _job_view(self, job: Dict[str, Any]) -> Dict[str, Any]:
         view={k:job.get(k) for k in ('job_id','kind','status','summary','progress','duration','error','created','created_at','resume_from')}
+        if job.get('kind') == '文件转化':
+            manifest_path=Path(job.get('result_path') or job.get('expected_result_path') or '')
+            try:
+                if manifest_path.is_file() and manifest_path.stat().st_size <= 2_000_000:
+                    manifest=json.loads(manifest_path.read_text(encoding='utf-8'))
+                    if manifest.get('kind')=='conversion':view['conversion']=manifest
+            except (OSError,ValueError):pass
+            if 'conversion' not in view:
+                view['conversion']={'kind':'conversion','output_dir':str(manifest_path.parent),'files':[],'status':job['status']}
         if job.get('events'):
             for ev in reversed(job['events']):
                 msg = ev.message if hasattr(ev, 'message') else ev.get('message', '') if isinstance(ev, dict) else ''

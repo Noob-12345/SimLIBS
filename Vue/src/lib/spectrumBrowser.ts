@@ -3,6 +3,7 @@ import { isTauri } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { readFile, stat } from '@tauri-apps/plugin-fs'
 import { request } from './backend'
+import { cancelOperations, finishOperation, startOperation } from './operationStatus'
 
 export const MAX_FILE_BYTES = 32_000_000
 export const MAX_NODES = 1_000_000, MAX_VALUES = 4_000_000
@@ -19,7 +20,7 @@ interface ImportInfo {
   tables:{name:string;columns:string[];recommended_start:number;recommended_x:number;recommended_y:number[];preview:{line:number;values:string[]}[]}[]
   frames:{id:string;label:string;unit:string;nodes:number;curves:string[];metadata:Record<string,unknown>}[]
 }
-export interface ProcessingResult {algorithm:string;curve:string;parameters:Record<string,unknown>;source:{sha256:string;selection:Record<string,unknown>;unit:string};background:number[]|null;corrected:number[]|null;iterations:number;converged:boolean;iteration_limit_reached:boolean;last_change:number|null;peaks:{index:number;x:number;intensity:number;original_intensity:number;corrected_x?:number}[];ridge_count:number;drift_model:{degree:number;coefficients:number[];matched_line_count:number;exp_wl:number[];theo_wl:number[];tolerance:number;max_degree:number}|null;corrected_xs:number[]|null;note:string;source_hashes:Record<string,string>;docKey?:string}
+export interface ProcessingResult {algorithm:string;curve:string;parameters:Record<string,unknown>;source:{sha256:string;selection:Record<string,unknown>;unit:string};background:number[]|null;corrected:number[]|null;efficiency_corrected:number[]|null;efficiency_diagnostic?:Record<string,unknown>|null;iterations:number;converged:boolean;iteration_limit_reached:boolean;last_change:number|null;peaks:{index:number;x:number;intensity:number;original_intensity:number;corrected_x?:number}[];ridge_count:number;drift_model:{degree:number;coefficients:number[];matched_line_count:number;exp_wl:number[];theo_wl:number[];tolerance:number;max_degree:number;calibration_element?:string;calibration_source?:string;families?:string[];matched_pairs?:{exp_wl:number;theo_wl:number;experimental_intensity?:number;theoretical_intensity?:number;family?:string}[]}|null;corrected_xs:number[]|null;note:string;source_hashes:Record<string,string>;docKey?:string}
 interface Selection {sheet:string;start:string;x:string;ys:string[];unit:AxisUnit;duplicates:string;frame:string;curves:string[]}
 // One loaded file: its own server document, committed selection, visibility and
 // per-curve hiding. Heavy payloads stay raw; the wrapper stays reactive so
@@ -56,13 +57,14 @@ export const spectrumBrowser = reactive({
   pending:false, importing:false, error:'', notice:'', failedFiles:[] as {name:string;error:string}[],
   userElement:'',userSpecies:'',userUnit:'nm' as AxisUnit,userColumn:'0',
   target:null as {docKey:string;curve:string}|null,processingPending:false,processingError:'',processingResult:null as ProcessingResult|null,processingView:'original',
-  processing:{mode:'both',order:'6',epsilon:'0.0001',max_iter:'1000',wavelet:'mexh',scales:'1,2,3,4,5,6,7',neighbor:'2',min_length:'2',threshold:'200',window:'3',drift_correction:false,max_degree:'3',tolerance:'0.5'}
+  efficiencyFile:null as {name:string;raw_base64:string;diagnostics?:Record<string,unknown>}|null,
+  processing:{mode:'both',order:'6',epsilon:'0.0001',max_iter:'1000',wavelet:'mexh',scales:'1,2,3,4,5,6,7',neighbor:'2',min_length:'2',threshold:'200',window:'3',drift_correction:false,efficiency_correction:false,calibration_element:'Al',max_degree:'3',tolerance:'0.5'}
 })
 export const browserSelectionInfo=computed(()=>spectrumBrowser.docs.find(d=>d.key===spectrumBrowser.activeKey)?.info??null)
 export const activeDocument=computed(()=>spectrumBrowser.docs.find(d=>d.key===spectrumBrowser.activeKey)??null)
 export const primaryUnit=computed<'nm'|'pixel'|null>(()=>spectrumBrowser.docs.find(d=>d.visible)?.spectrum.unit??null)
 let revision=0, referenceRevision=0, controller:AbortController|undefined, referenceController:AbortController|undefined
-let selectionTimer:ReturnType<typeof setTimeout>|undefined
+let selectionTimer:ReturnType<typeof setTimeout>|undefined, pendingSelectionOperation: string | undefined
 let processingRevision=0,processingController:AbortController|undefined
 let colorCounter=0
 const api=<T>(action:string,body:unknown,signal?:AbortSignal)=>request<T>('/spectrum-browser/'+action,body,true,signal)
@@ -146,14 +148,14 @@ export function toggleDocCurve(key:string,curveId:string){
 }
 export function removeDocument(key:string){
   const s=spectrumBrowser,index=s.docs.findIndex(d=>d.key===key);if(index<0)return
-  clearSelectionTimer();revision++;controller?.abort();release(key);s.docs.splice(index,1)
+  cancelSpectrum();release(key);s.docs.splice(index,1)
   if(s.activeKey===key){s.activeKey=s.docs[Math.min(index,s.docs.length-1)]?.key??'';const next=activeDocument.value;if(next)loadSelectionDraft(next)}
   if(s.processingResult?.docKey===key||s.target?.docKey===key)clearProcessing()
   refitView();s.notice='已移除文件；其余文件保留'
 }
 export function clearDocuments(){
   const s=spectrumBrowser
-  clearSelectionTimer();revision++;controller?.abort()
+  cancelSpectrum()
   for(const doc of [...s.docs])release(doc.key)
   s.docs=[];s.activeKey='';s.view=null;clearProcessing();s.failedFiles=[];s.notice='已清空全部文件'
 }
@@ -164,22 +166,23 @@ export function updateSpectrumSelection(patch:Partial<Selection>){
   if(patch.sheet!==undefined)sheetDefaults()
   if(patch.frame!==undefined)frameDefaults()
   if(patch.x!==undefined)s.ys=s.ys.filter(y=>y!==s.x)
-  clearSelectionTimer();revision++;controller?.abort();s.pending=true;s.error=''
+  clearSelectionTimer();revision++;controller?.abort();s.pending=true;s.error='';pendingSelectionOperation=startOperation('selection','正在更新光谱选择…',{detail:activeDocument.value?.name})
   selectionTimer=setTimeout(()=>{selectionTimer=undefined;void applySpectrum()},patch.start!==undefined?220:0)
 }
 export function disposeSpectrumSelection(){
   clearSelectionTimer()
   if(spectrumBrowser.pending)cancelSpectrum()
 }
-export function cancelSpectrum(){clearSelectionTimer();revision++;controller?.abort();const s=spectrumBrowser;s.pending=false;s.importing=false;s.error='';s.notice=s.docs.length?'已取消；已加载文件保留':'已取消'}
+export function cancelSpectrum(){clearSelectionTimer();revision++;controller?.abort();pendingSelectionOperation=undefined;cancelOperations(['import','selection']);const s=spectrumBrowser;s.pending=false;s.importing=false;s.error='';s.notice=s.docs.length?'已取消；已加载文件保留':'已取消'}
 export async function importSpectrum(files?:File|File[]){
   clearSelectionTimer()
-  const id=++revision;controller?.abort();controller=new AbortController();const signal=controller.signal,s=spectrumBrowser
+  cancelOperations(['import','selection'],'已被新的导入请求替代');pendingSelectionOperation=undefined
+  const id=++revision;controller?.abort();controller=new AbortController();const signal=controller.signal,s=spectrumBrowser,operation=startOperation('import','正在导入测量光谱…')
   s.pending=true;s.importing=true;s.error='';s.notice=''
   try{
     let chosen:{name:string;bytes:Uint8Array}[]
     if(files)chosen=await browserFiles(Array.isArray(files)?files:[files])
-    else{const picked=await selectedBytes();if(id!==revision)return;if(!picked)return;chosen=picked}
+    else{const picked=await selectedBytes();if(id!==revision)return;if(!picked){finishOperation(operation,'cancelled',{detail:'未选择文件'});return}chosen=picked}
     if(id!==revision)return
     s.failedFiles=[];let loaded=0
     // Serial on purpose: the backend allows two concurrent browser requests.
@@ -199,7 +202,8 @@ export async function importSpectrum(files?:File|File[]){
       }
     }
     s.notice=loaded?`${loaded} 个文件已加载`+(s.failedFiles.length?`，${s.failedFiles.length} 个失败`:''):(s.failedFiles.length?'全部文件读取失败':'')
-  }catch(error){if(id===revision&&!signal.aborted)s.error=String(error instanceof Error?error.message:error)}
+    finishOperation(operation,loaded&&!s.failedFiles.length?'completed':'failed',{count:loaded,detail:chosen.length?s.notice:'未选择文件',error:s.failedFiles.length?s.failedFiles.map(f=>f.name+'：'+f.error).join('；'):!chosen.length?'未选择文件':undefined})
+  }catch(error){if(id===revision&&!signal.aborted){s.error=String(error instanceof Error?error.message:error);finishOperation(operation,'failed',{detail:'导入失败',error:s.error})}}
   finally{if(id===revision){s.pending=false;s.importing=false}}
 }
 function retainView(result:Measurement,oldUnit:string|undefined){
@@ -212,19 +216,20 @@ export async function applySpectrum(){
   clearSelectionTimer()
   const s=spectrumBrowser,doc=activeDocument.value;if(!doc||s.importing)return
   const id=++revision;controller?.abort();controller=new AbortController();const signal=controller.signal;s.pending=true;s.error=''
-  const selection=snapshot(),oldUnit=doc.spectrum.unit
+  const selection=snapshot(),oldUnit=doc.spectrum.unit,operation=pendingSelectionOperation??startOperation('selection','正在更新光谱选择…',{detail:doc.name});pendingSelectionOperation=undefined
   try{
     const result=await api<Measurement>('select',{document:doc.key,options:optionsFrom(selection,doc.info)},signal)
-    if(id===revision){doc.selection=markRaw(selection);doc.spectrum=validate(result);doc.selectionError='';retainView(result,oldUnit);s.notice=''}
+    if(id===revision){doc.selection=markRaw(selection);doc.spectrum=validate(result);doc.selectionError='';retainView(result,oldUnit);s.notice='';finishOperation(operation,'completed',{detail:`${doc.name} 选择已更新`})}
   }catch(error){
-    if(id===revision&&!signal.aborted){doc.selectionError=String(error instanceof Error?error.message:error);s.error=''}
+    if(id===revision&&!signal.aborted){doc.selectionError=String(error instanceof Error?error.message:error);s.error='';finishOperation(operation,'failed',{detail:'光谱选择更新失败',error:doc.selectionError})}
   }finally{if(id===revision)s.pending=false}
 }
 export async function loadReferences(file?:File,user=false){
-  const id=++referenceRevision;referenceController?.abort();referenceController=new AbortController();const signal=referenceController.signal,s=spectrumBrowser;s.referencePending=true;s.nistPending=false;s.referenceError=''
+  cancelOperations(['reference-local','reference-nist','reference-user'],'已被新的参考请求替代')
+  const id=++referenceRevision;referenceController?.abort();referenceController=new AbortController();const signal=referenceController.signal,s=spectrumBrowser,operation=startOperation(user?'reference-user':'reference-local',user?'正在加载用户参考谱线…':'正在加载本地谱线参考数据…');s.referencePending=true;s.nistPending=false;s.referenceError=''
   try{
     let body:Record<string,unknown>={}
-    if(user){const chosen=file?{name:file.name,bytes:new Uint8Array(await file.arrayBuffer())}:await selectedBytesReference();if(id!==referenceRevision||!chosen)return;body={name:chosen.name,data:base64(chosen.bytes),options:{unit:s.userUnit,column:Number(s.userColumn),...(s.userElement.trim()?{element:s.userElement.trim()}:{}),...(s.userSpecies.trim()?{species:s.userSpecies.trim()}:{})}}}
+    if(user){const chosen=file?{name:file.name,bytes:new Uint8Array(await file.arrayBuffer())}:await selectedBytesReference();if(id!==referenceRevision)return;if(!chosen){finishOperation(operation,'cancelled',{detail:'未选择参考文件'});return}body={name:chosen.name,data:base64(chosen.bytes),options:{unit:s.userUnit,column:Number(s.userColumn),...(s.userElement.trim()?{element:s.userElement.trim()}:{}),...(s.userSpecies.trim()?{species:s.userSpecies.trim()}:{})}}}
     const result=await api<{groups:ReferenceGroup[];issues:{file:string;error:string}[]}>('references',body,signal)
     if(id!==referenceRevision)return
     if(!result.groups.length)throw Error('没有可读取的谱线位置；上次成功数据保留')
@@ -236,7 +241,8 @@ export async function loadReferences(file?:File,user=false){
     s.addedElements=s.addedElements.filter(element=>unique.some(g=>g.element===element))
     s.selected=unique.filter(g=>s.addedElements.includes(g.element)&&active.has(referenceKey(g))).map(g=>g.id)
     for(const element of s.addedElements)s.rememberedSpecies[element]=(s.rememberedSpecies[element]??[]).filter(key=>unique.some(g=>g.element===element&&referenceKey(g)===key))
-  }catch(error){if(id===referenceRevision&&!signal.aborted)s.referenceError=String(error instanceof Error?error.message:error)}
+    finishOperation(operation,'completed',{detail:user?'用户参考谱线已加载':'本地谱线库已加载',count:incoming.reduce((n,g)=>n+g.count,0)})
+  }catch(error){if(id===referenceRevision&&!signal.aborted){s.referenceError=String(error instanceof Error?error.message:error);finishOperation(operation,'failed',{error:s.referenceError,detail:'参考谱线加载失败'})}}
   finally{if(id===referenceRevision)s.referencePending=false}
 }
 // Reference CSVs stay single-file; reuse the same dialog without multi-select.
@@ -248,9 +254,10 @@ async function selectedBytesReference():Promise<{name:string;bytes:Uint8Array}|n
   if(!info.isFile||info.size>MAX_FILE_BYTES||info.size===0)throw Error('请选择不超过32MB的非空文件')
   return{name:fileName(path),bytes:await readFile(path)}
 }
-export function cancelReferences(){referenceRevision++;referenceController?.abort();spectrumBrowser.referencePending=false;spectrumBrowser.nistPending=false}
+export function cancelReferences(){referenceRevision++;referenceController?.abort();cancelOperations(['reference-local','reference-nist','reference-user']);spectrumBrowser.referencePending=false;spectrumBrowser.nistPending=false}
 export async function loadNistReferences(element=spectrumBrowser.nistElement){
-  const id=++referenceRevision;referenceController?.abort();referenceController=new AbortController();const signal=referenceController.signal,s=spectrumBrowser;s.referencePending=false;s.nistPending=true;s.referenceError='';s.nistElement=element
+  cancelOperations(['reference-local','reference-nist','reference-user'],'已被新的参考请求替代')
+  const id=++referenceRevision;referenceController?.abort();referenceController=new AbortController();const signal=referenceController.signal,s=spectrumBrowser,operation=startOperation('reference-nist',`正在从 NIST 加载 ${element}…`,{element});s.referencePending=false;s.nistPending=true;s.referenceError='';s.nistElement=element
   try{
     const result=await api<{groups:ReferenceGroup[];issues:{file:string;error:string}[]}>('references',{source:'nist',element},signal);if(id!==referenceRevision)return
     if(!result.groups.length)throw Error('NIST未返回可用Persistent Lines：'+(result.issues?.map(x=>x.error).join('; ')||'无有效表'))
@@ -265,7 +272,8 @@ export async function loadNistReferences(element=spectrumBrowser.nistElement){
     s.references=markRaw(merged);s.nistIssues=result.issues;s.nistStatus=element+' 可用态：'+nist.map(g=>g.species).join(' / ');s.addedElements=s.addedElements.includes(element)?s.addedElements:[...s.addedElements,element];s.nistOk=true
     s.selected=merged.filter(g=>selectedKeys.has(referenceKey(g))||nist.includes(g)&&!previous.some(p=>p.species===g.species)).map(g=>g.id)
     s.rememberedSpecies[element]=merged.filter(g=>g.element===element&&s.selected.includes(g.id)).map(referenceKey)
-  }catch(error){if(id===referenceRevision&&!signal.aborted){s.referenceError=String(error instanceof Error?error.message:error);s.nistOk=false}}finally{if(id===referenceRevision)s.nistPending=false}
+    finishOperation(operation,'completed',{detail:`NIST ${element} 谱线已加载`,count:nist.reduce((n,g)=>n+g.count,0)})
+  }catch(error){if(id===referenceRevision&&!signal.aborted){s.referenceError=String(error instanceof Error?error.message:error);s.nistOk=false;finishOperation(operation,'failed',{error:s.referenceError,detail:`NIST ${element} 加载失败`})}}finally{if(id===referenceRevision)s.nistPending=false}
 }
 export function clearReferences(){cancelReferences();const s=spectrumBrowser;s.references=[];s.selected=[];s.addedElements=[];s.rememberedSpecies={};s.elementLoaded={};s.configuredIds=[];s.configuredLoaded=false;s.configuredCount=0;s.referenceError='';s.referenceIssues=[];s.nistIssues=[];s.nistStatus='';s.nistOk=null;s.referenceSource=''}
 function referenceKey(g:ReferenceGroup){return JSON.stringify([g.originKind,g.source,g.element,g.species,g.original_unit,g.originKind==='user'?g.sha256:''])}
@@ -297,7 +305,7 @@ export function toggleReferenceElement(element:string){
   else{const previous=s.rememberedSpecies[element],remembered=previous?.length?groups.filter(g=>previous.includes(referenceKey(g))):[],targets=remembered.length?remembered:groups;s.selected=[...new Set([...s.selected,...targets.map(g=>g.id)])]}
 }
 export function toggleReferenceSpecies(id:string){const s=spectrumBrowser,group=s.references.find(g=>g.id===id);if(!group)return;s.selected=s.selected.includes(id)?s.selected.filter(v=>v!==id):[...s.selected,id];const active=s.references.filter(g=>g.element===group.element&&s.selected.includes(g.id));if(active.length)s.rememberedSpecies[group.element]=active.map(referenceKey)}
-export function cancelProcessing(){processingRevision++;processingController?.abort();spectrumBrowser.processingPending=false}
+export function cancelProcessing(){processingRevision++;processingController?.abort();cancelOperations(['processing']);spectrumBrowser.processingPending=false}
 export function clearProcessing(){cancelProcessing();spectrumBrowser.processingResult=null;spectrumBrowser.processingView='original';spectrumBrowser.processingError=''}
 export function setProcessingTarget(value:string){
   const s=spectrumBrowser,split=value.indexOf(':')
@@ -306,12 +314,12 @@ export function setProcessingTarget(value:string){
   if(!s.docs.some(d=>d.key===docKey))return
   if(s.target?.docKey!==docKey||s.target.curve!==curve){s.target={docKey,curve};clearProcessing()}
 }
-export function processingParameters(){const p=spectrumBrowser.processing;return{mode:p.mode,order:Number(p.order),epsilon:Number(p.epsilon),max_iter:Number(p.max_iter),wavelet:p.wavelet,scales:p.scales.split(/[ ,;]+/).filter(Boolean).map(Number),neighbor:Number(p.neighbor),min_length:Number(p.min_length),threshold:Number(p.threshold),window:Number(p.window),drift_correction:p.drift_correction,max_degree:Number(p.max_degree),tolerance:Number(p.tolerance)}}
+export function processingParameters(){const s=spectrumBrowser,p=spectrumBrowser.processing;return{mode:p.mode,order:Number(p.order),epsilon:Number(p.epsilon),max_iter:Number(p.max_iter),wavelet:p.wavelet,scales:p.scales.split(/[ ,;]+/).filter(Boolean).map(Number),neighbor:Number(p.neighbor),min_length:Number(p.min_length),threshold:Number(p.threshold),window:Number(p.window),drift_correction:p.drift_correction,calibration_element:p.calibration_element.trim()||'Al',max_degree:Number(p.max_degree),tolerance:Number(p.tolerance),efficiency_correction:p.efficiency_correction===true,efficiency_snapshot:p.efficiency_correction===true?s.efficiencyFile:undefined}}
 export async function runProcessing(){
   const s=spectrumBrowser,doc=s.docs.find(d=>d.key===s.target?.docKey)
   if(!doc||!s.target)return
   const id=++processingRevision;processingController?.abort();processingController=new AbortController();const signal=processingController.signal
-  const parameters=processingParameters(),spectrum=doc.spectrum,curve=s.target.curve
+  const parameters=processingParameters(),spectrum=doc.spectrum,curve=s.target.curve,operation=startOperation('processing','正在进行光谱预处理计算…',{detail:doc.name})
   s.processingPending=true;s.processingError=''
   try{
     const body:Record<string,unknown>={document:doc.key,options:optionsFrom(doc.selection,doc.info),curve,parameters}
@@ -324,7 +332,8 @@ export async function runProcessing(){
       body.reference_xs=positions.sort((a,b)=>a-b)
     }
     const result=await api<ProcessingResult>('process',body,signal)
-    if(id===processingRevision&&doc.spectrum===spectrum&&s.target?.curve===curve){s.processingResult=markRaw({...result,docKey:doc.key});s.processingView=result.corrected?'corrected':'original'}
-  }catch(error){if(id===processingRevision&&!signal.aborted)s.processingError=String(error instanceof Error?error.message:error)}
+    if(id===processingRevision&&doc.spectrum===spectrum&&s.target?.curve===curve){s.processingResult=markRaw({...result,docKey:doc.key});s.processingView=result.corrected?'corrected':'original';finishOperation(operation,'completed',{detail:'预处理计算完成',count:result.peaks.length})}
+    else finishOperation(operation,'cancelled',{detail:'处理输入已变化，旧结果未应用'})
+  }catch(error){if(id===processingRevision&&!signal.aborted){s.processingError=String(error instanceof Error?error.message:error);finishOperation(operation,'failed',{detail:'预处理计算失败',error:s.processingError})}}
   finally{if(id===processingRevision)s.processingPending=false}
 }

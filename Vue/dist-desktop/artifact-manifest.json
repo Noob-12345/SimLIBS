@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-11-20T13:53:38.552Z",
+  "collectedAt": "2026-11-23T16:02:18.263Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -11,15 +11,15 @@
       "kind": "windows-x64-application",
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
-      "bytes": 5197312,
-      "sha256": "f161ec72f3ac8a9d0be589ce8b681a60ea24a4334a00b2dc2e1f5cc34b45beea"
+      "bytes": 5203456,
+      "sha256": "2b09b44174e2ac44825b439e1fcf301ea65d3207347ddc0d4b95cee380b893ef"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6039047,
-      "sha256": "7cdf37bdc4e37e97d2eb9b66ef586e278b0800b7baa247676768be6ca45b8528"
+      "bytes": 6053030,
+      "sha256": "309c628baa69a899b0d3421e376b1710bad2b520b4fa8a129cd1751b311d7004"
     },
     {
       "kind": "python-backend-resource",
@@ -84,8 +84,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/jobs.py",
-      "bytes": 9341,
-      "sha256": "92e2898c521d4e0720024fa7aeb771fd1a860c1987889ff6fd7fd1e286137b2f"
+      "bytes": 10319,
+      "sha256": "b274bbb5812d462ea7af00efb5d927dd175b0f02598b728e5bb567604903693e"
     },
     {
       "kind": "python-backend-resource",
@@ -162,8 +162,14 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/spectrum_browser.py",
-      "bytes": 13891,
-      "sha256": "a6b0672fb1981b207d5dbda04d1f96a9094733c0302bcb53ab60c42f19b5c727"
+      "bytes": 17059,
+      "sha256": "86ffd9719371871e693f73679de7b8380d79539b4c22a61927dfd31b83ec9dc0"
+    },
+    {
+      "kind": "python-backend-resource",
+      "file": "backend/simlibs_ui/spectrum_conversion.py",
+      "bytes": 10780,
+      "sha256": "b782740ca5de67e41db75e48e36679507bafad17a61dafc33a7e780ccf46440b"
     },
     {
       "kind": "python-backend-resource",
@@ -174,8 +180,14 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/spectrum_drift.py",
-      "bytes": 4891,
-      "sha256": "0a29f59b4597fbfb054ab5ad48e4689d55b3e9a1f96863fbd243bc5d11e911be"
+      "bytes": 8117,
+      "sha256": "a43f906e540522d5816820f01d97a0d1d3a1e6af8743f412524eb7620b7e2f33"
+    },
+    {
+      "kind": "python-backend-resource",
+      "file": "backend/simlibs_ui/spectrum_efficiency.py",
+      "bytes": 6290,
+      "sha256": "259cf37fb59634055ce153d03391e929479b389837e751b9e49974498bfeb8ae"
     },
     {
       "kind": "python-backend-resource",
@@ -186,8 +198,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/spectrum_processing.py",
-      "bytes": 11012,
-      "sha256": "cd72f8f4be40edfd13f2b035e68d62ea888d3764089fbd6db6c2e8c0b0e0f03c"
+      "bytes": 13325,
+      "sha256": "deee8f908151f112ae794dbcb6b43215903f5730d2813f4b9e0e841805f6707e"
     },
     {
       "kind": "python-backend-resource",
@@ -216,8 +228,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/worker.py",
-      "bytes": 5210,
-      "sha256": "56b6c54fb2749d0f2a425d7ac81ed88412156f6a549ee2b8799f1bee7e05389d"
+      "bytes": 5733,
+      "sha256": "d5cb02051483b16f816108a24090294cc633b438ad21f051daaa2e5bfdc987dc"
     },
     {
       "kind": "python-backend-resource",
@@ -228,14 +240,14 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/web/backend_api.py",
-      "bytes": 23862,
-      "sha256": "611aec5976d9f786c9a1903ce53e27aaa32768cdf396abfc2b0879b35c9f3794"
+      "bytes": 24885,
+      "sha256": "16c4bed9907f8c5f5a350f46ee383dd9122a4d4d67c4e00b462e4976b2c674e3"
     },
     {
       "kind": "python-backend-resource",
       "file": "backend/web/real_backend.py",
-      "bytes": 51369,
-      "sha256": "19b2110e4d5d073678b57f11dcb878b67798f7623db59762eae34cacfc30c094"
+      "bytes": 53163,
+      "sha256": "3a527acc1d92d0e7b6e1f1d78d6f84ed503e20ad6dc5bb23f5e0745353d2a580"
     },
     {
       "kind": "python-backend-resource",
@@ -246,8 +258,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/web/server.py",
-      "bytes": 16051,
-      "sha256": "1e85423851020290a28175086cb2b93db21bd62263c41384f06cc197cb383d08"
+      "bytes": 16479,
+      "sha256": "b19cc1e349b9bf5820c54ad60d428a5c5b1c492184fedeadaaef70d9187dd2cf"
     },
     {
       "kind": "python-backend-resource",

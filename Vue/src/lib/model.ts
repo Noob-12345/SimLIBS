@@ -1,5 +1,6 @@
 export type Page = 'spectrum-browser' | 'single' | 'batch' | 'scan' | 'advanced' | 'links' | 'jobs' | 'settings'
 export type TaskKind = 'single' | 'batch' | 'scan' | 'advanced'
+export type JobKind = TaskKind | 'convert'
 export type Mode = 'local' | 'server' | 'client'
 export interface ParameterDraft {
   te: string; ne: string; resolution: string; low: string; high: string; step: string; charge: string
@@ -23,13 +24,14 @@ export interface Spectrum {
 export interface BatchSample { name: string; params: ValidParams; composition: Composition[] }
 export interface ScanResult { axis: 'te' | 'ne' | 'resolution'; frames: { value: number; spectrum?: Spectrum }[]; jobId?: string }
 export interface DemoTask {
-  id: string; kind: TaskKind; status: 'running' | 'completed' | 'cancelled' | 'failed'; progress: number
+  id: string; kind: JobKind; status: 'running' | 'completed' | 'cancelled' | 'failed'; progress: number
   startedAt: number; endedAt?: number; summary: string; detail: string
   stage?: string
   result?: Spectrum | BatchSample[] | ScanResult
   resumable?: boolean; events?: string[]; duration?: string
   resultError?: string
   starkMissing?: { count: number; available: boolean }
+  conversion?: { target: string; output_dir: string; completed?: number; failed?: number; requested?: number; files?: {input_name:string;output_name?:string;status:string;error?:string}[] }
 }
 export const symbols = 'H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr Rf Db Sg Bh Hs Mt Ds Rg Cn Nh Fl Mc Lv Ts Og'.split(' ')
 let nextElement = 1
@@ -81,5 +83,5 @@ export function balance(rows: ElementDraft[]) {
 export function errorOf(fn: () => unknown): string { try { fn(); return '' } catch (e) { return e instanceof Error ? e.message : '输入无效' } }
 export function format(value: number): string { return Math.abs(value) >= 1e5 || (Math.abs(value) < .001 && value !== 0) ? value.toExponential(3) : Number(value.toPrecision(6)).toString() }
 export function elementColor(symbol: string): string { const index = Math.max(0, symbols.indexOf(symbol)); return symbol === 'Fe' ? '#ca962e' : ['#548ccc','#ae75c9','#439f98','#d77c59','#83974e','#c8759c'][index % 6]! }
-export const kindLabels: Record<TaskKind, string> = { single: '单次模拟', batch: '批量模拟', scan: '参数扫描', advanced: '高级模拟' }
+export const kindLabels: Record<JobKind, string> = { single: '单次模拟', batch: '批量模拟', scan: '参数扫描', advanced: '高级模拟', convert: '文件转化' }
 export const statusLabels: Record<DemoTask['status'], string> = { running: '运行中', completed: '已完成', cancelled: '已取消', failed: '失败' }

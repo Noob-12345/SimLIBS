@@ -88,6 +88,12 @@ class JobController:
         if self.busy:
             raise ValueError('已有任务正在运行，请先等待或取消')
         s = self.settings.validated()
+        if kind == 'convert':
+            from .spectrum_conversion import target_format, validate_measurement
+            target_format(payload.get('target'))
+            sources=payload.get('sources')
+            if not isinstance(sources,list) or not 1<=len(sources)<=8:raise ValueError('转换需选择1–8个文件')
+            for source in sources:validate_measurement(source['measurement'])
         if kind in ('single', 'batch', 'scan', 'advanced'):
             p = Parameters.from_dict(payload['parameters'])
             payload['parameters'] = p.to_dict()
@@ -104,6 +110,12 @@ class JobController:
         self.job_id = uuid.uuid4().hex
         self.directory = Path(s.output).resolve() / '.jobs' / self.job_id
         self.directory.mkdir(parents=True)
+        if kind == 'convert':
+            staging=self.directory/'staging';staging.mkdir()
+            paths=[]
+            for index,source in enumerate(payload.pop('sources')):
+                file=staging/f'{index}.json';write_json(file,source);paths.append(str(file))
+            payload['source_files']=paths
         request = dict(payload, kind=kind, job_id=self.job_id, settings=s.to_dict(), directory=str(self.directory))
         path = self.directory / 'request.json'
         write_json(path, request)
@@ -194,5 +206,8 @@ class JobController:
             else:
                 self.state = 'FAILED'
                 self.error = (self._pending or {}).get('message') or f'worker 异常退出（{self.process.returncode}），详见 {self.directory / "worker.log"}'
+            if (self.directory/'conversion-job').exists():
+                # Preserve outputs/manifests; raw snapshots are private temporary inputs.
+                for file in (self.directory/'staging').glob('*.json'):file.unlink(missing_ok=True)
             messages.append({'job_id': self.job_id, 'event': 'finished', 'state': self.state, 'message': self.error})
         return messages

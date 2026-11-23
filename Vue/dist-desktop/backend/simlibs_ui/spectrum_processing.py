@@ -3,14 +3,15 @@
 Source: user's ElementsDetectionApplication, source SHA256 in processing-source.json.
 Only alternating peak stripping and CWT ridge/local-maximum correction are used.
 Negative edges, integral stopping and pre-correction dedup semantics are retained.
-Drift correction (2026-11-20) migrates drift_correction.py polynomial
-recalibration; matched pairs come from greedy nearest-neighbour matching of
-detected peaks against reference positions supplied by the caller.
+Drift correction uses the ElementsDetectionApplication element-family flow:
+Linedatabase parsing, Boltzmann relative intensities, Hungarian weighted
+one-to-one assignment and preferred/fallback calibration families.
 """
 import math
 import numpy as np
 from .spectrum_cwt import cwt
-from .spectrum_drift import SOURCE_SHA256 as DRIFT_SOURCE_SHA256, fit_drift_correction, match_peaks_to_reference
+from .spectrum_drift import SOURCE_SHA256 as DRIFT_SOURCE_SHA256, fit_drift_correction, load_line_families, match_element_families, match_peaks_to_reference
+from .spectrum_efficiency import correct_intensity, parse_efficiency_snapshot
 
 MAX_PROCESS_NODES=200_000
 MAX_WORK=50_000_000
@@ -28,10 +29,13 @@ def integer(value,name,low,high):
 def parameters(raw,n):
     if not isinstance(raw,dict):raise ValueError('处理参数须为对象')
     mode=raw.get('mode','both')
-    if mode not in ('background','peaks','both'):raise ValueError('步骤须为background/peaks/both')
+    if mode not in ('none','background','peaks','both'):raise ValueError('步骤须为none/background/peaks/both')
     drift_correction=raw.get('drift_correction',False)
+    efficiency_correction=raw.get('efficiency_correction',False)
     if not isinstance(drift_correction,bool):raise ValueError('drift_correction须为布尔值')
-    defaults=dict(order=6,max_iter=1000,epsilon=1e-4,neighbor=2,min_length=2,window=3,wavelet='mexh',scales=list(range(1,8)),threshold=200.,max_degree=3,tolerance=0.5)
+    if not isinstance(efficiency_correction,bool):raise ValueError('效率校正须为布尔值')
+    if mode=='none' and not drift_correction:raise ValueError('mode=none仅在漂移校正开启时有效')
+    defaults=dict(order=6,max_iter=1000,epsilon=1e-4,neighbor=2,min_length=2,window=3,wavelet='mexh',scales=list(range(1,8)),threshold=200.,max_degree=3,tolerance=0.5,calibration_element='Al')
     # Unused-key injection mirrors which stages actually run: the background
     # stage never runs in peaks mode (drift or not), and the CWT stage never
     # runs in background mode unless drift needs its peakfinding.
@@ -39,7 +43,7 @@ def parameters(raw,n):
     unused_cwt=mode=='background' and not drift_correction
     unused=(('order','max_iter','epsilon') if unused_bg else ())+(('neighbor','min_length','window','wavelet','scales','threshold') if unused_cwt else ())
     raw={**raw,**{key:defaults[key] for key in unused}}
-    result=dict(mode=mode,drift_correction=drift_correction,order=integer(raw.get('order',6),'order',1,100),max_iter=integer(raw.get('max_iter',1000),'max_iter',1,5000),
+    result=dict(mode=mode,drift_correction=drift_correction,efficiency_correction=efficiency_correction,calibration_element=str(raw.get('calibration_element','Al')).strip() or 'Al',order=integer(raw.get('order',6),'order',1,100),max_iter=integer(raw.get('max_iter',1000),'max_iter',1,5000),
                 neighbor=integer(raw.get('neighbor',2),'neighbor',1,64),min_length=integer(raw.get('min_length',2),'min_length',1,64),
                 window=integer(raw.get('window',3),'window',0,128),wavelet=raw.get('wavelet','mexh'))
     for name,default in [('epsilon',1e-4),('threshold',200.)]:
@@ -111,16 +115,18 @@ def ridge_peaks(signal,coefficients,neighbor,min_length,threshold,window):
     return indices,ridges
 
 
-def process(measurement,curve,raw,reference_xs=None):
+def process(measurement,curve,raw,reference_xs=None,settings=None,database_dir=None):
     selected=next((c for c in measurement['curves'] if c['id']==curve),None)
     if selected is None:raise ValueError('请选择当前数据中的一条原始曲线')
     x=np.asarray(measurement['xs'],float);y=np.asarray(selected['ys'],float)
     if not 3<=len(x)<=MAX_PROCESS_NODES or len(x)!=len(y):raise ValueError('处理仅支持3–200000节点，未抽样')
     if not np.isfinite(x).all() or not np.isfinite(y).all():raise ValueError('处理输入必须有限')
     if not (np.diff(x)>0).all():raise ValueError('处理要求严格递增轴；重复轴仍可原始浏览，不能静默平均')
-    p=parameters(raw,len(x));baseline=corrected=None;history=[];signal=y
+    p=parameters(raw,len(x));baseline=corrected=None;efficiency_corrected=None;efficiency_diagnostic=None;history=[];signal=y
+    if p['efficiency_correction']:
+        efficiency_curve=parse_efficiency_snapshot(raw.get('efficiency_snapshot'));efficiency_corrected,efficiency_diagnostic=correct_intensity(x,signal,efficiency_curve);signal=efficiency_corrected
     if p['mode'] in ('background','both'):
-        baseline,history=background(y,x,p['order'],p['epsilon'],p['max_iter']);corrected=y-baseline;signal=corrected
+        baseline,history=background(signal,x,p['order'],p['epsilon'],p['max_iter']);corrected=signal-baseline;signal=corrected
     indices=[];ridges=[]
     peaks_needed=p['mode'] in ('peaks','both') or p['drift_correction']
     if peaks_needed:
@@ -128,18 +134,28 @@ def process(measurement,curve,raw,reference_xs=None):
     drift_model=None;corrected_xs=None
     if p['drift_correction']:
         if measurement['unit']!='nm':raise ValueError('漂移校正需要nm轴；pixel轴没有nm参考，不能校正')
-        reference=reference_positions(reference_xs)
-        exp_matched,theo_matched=match_peaks_to_reference(x[indices],reference,p['tolerance'])
-        model=fit_drift_correction(exp_matched,theo_matched,p['max_degree'])
+        root=database_dir or (settings or {}).get('line_database')
+        matched_diagnostics=[]
+        if root:
+            families=load_line_families(root)
+            chosen,pairs,source=match_element_families(families,x[indices],signal[indices],p['calibration_element'],p['tolerance'])
+            exp_matched=np.asarray([pair[0] for pair,_ in pairs]);theo_matched=np.asarray([pair[1] for pair,_ in pairs])
+            for pair,family in pairs:
+                _,theoretical,experimental,local_index=pair
+                matched_diagnostics.append(dict(exp_wl=float(pair[0]),theo_wl=float(theoretical),experimental_intensity=float(experimental),theoretical_intensity=float(family.relative_intensity[local_index]),family=family.name,A=float(family.A[local_index]),energy=float(family.energy[local_index]),g=float(family.g[local_index])))
+        else:
+            reference=reference_positions(reference_xs)
+            exp_matched,theo_matched=match_peaks_to_reference(x[indices],reference,p['tolerance']);chosen=[];source='reference-input'
+        model=fit_drift_correction(exp_matched,theo_matched,p['max_degree'],p['calibration_element'],source,chosen)
         drift_model=dict(degree=model.degree,coefficients=[float(c) for c in model.coefficients],
             matched_line_count=model.n_line,exp_wl=[float(v) for v in model.exp_wl],theo_wl=[float(v) for v in model.theo_wl],
-            tolerance=p['tolerance'],max_degree=p['max_degree'])
+            tolerance=p['tolerance'],max_degree=p['max_degree'],calibration_element=model.calibration_element,calibration_source=model.calibration_source,families=list(model.family_names),matched_pairs=matched_diagnostics,boltzmann=dict(temperature=10000.0,kB=8.617330350e-5,formula='Aki*g*exp(-E/(kB*T))/(sum(g*exp(-E/(kB*T)))*wavelength)'))
         corrected_xs=model.correct(x)
         if not np.isfinite(corrected_xs).all():raise ValueError('校正波长非有限，保留原谱')
         if len(x)>1 and not (np.diff(corrected_xs)>0).all():raise ValueError('校正后波长轴非严格递增（过拟合或匹配错误）；保留原谱')
     result=dict(algorithm='alternating peak stripping + integrated real CWT ridge (source migration)',
         curve=curve,parameters=p,source=dict(sha256=measurement['sha256'],selection=measurement['provenance']['selection'],unit=measurement['unit']),
-        background=baseline.tolist() if baseline is not None else None,corrected=corrected.tolist() if corrected is not None else None,
+        background=baseline.tolist() if baseline is not None else None,corrected=corrected.tolist() if corrected is not None else None,efficiency_corrected=efficiency_corrected.tolist() if efficiency_corrected is not None else None,efficiency_diagnostic=efficiency_diagnostic,
         iterations=len(history),converged=bool(history and history[-1]['change_rate']<=p['epsilon']),
         iteration_limit_reached=bool(history and len(history)==p['max_iter'] and history[-1]['change_rate']>p['epsilon']),
         last_change=history[-1]['change_rate'] if history else None,
@@ -147,8 +163,9 @@ def process(measurement,curve,raw,reference_xs=None):
                     **({'corrected_x':float(corrected_xs[i])} if corrected_xs is not None else {})) for i in indices],
         ridge_count=len(ridges),
         drift_model=drift_model,corrected_xs=corrected_xs.tolist() if corrected_xs is not None else None,
-        note='Scales/neighbour/window use original sample indices, not nm; nonuniform axis not resampled; integral convergence is not pointwise convergence; no normalization/clipping'+('' if not p['drift_correction'] else '; drift matching is greedy nearest-neighbour within tolerance (new code), corrected axis shown as-is; hover readout x stays original'),
+        note='Scales/neighbour/window use original sample indices, not nm; nonuniform axis not resampled; integral convergence is not pointwise convergence; no normalization/clipping'+('' if not p['drift_correction'] else '; Hungarian weighted one-to-one line assignment with Boltzmann relative intensities; corrected axis shown as-is; hover readout x stays original'),
         source_hashes=dict(peakfilling='54a2f552ef6cbc4b35af4807a515f70776be4bf718ccfb65d00a3fbac68e8476',wavelet='977c3948dc2db65cb212677623c984e5d805ab5507a01f892a0d1fff7af745ab',drift_correction=DRIFT_SOURCE_SHA256))
+    if p['mode'] not in ('peaks','both'):result['peaks']=[]
     if any(a is not None and not np.isfinite(a).all() for a in (baseline,corrected)):raise ValueError('处理结果非有限，保留原谱')
     if any(not all(math.isfinite(p[key]) for key in ('x','intensity','original_intensity')) for p in result['peaks']):
         raise ValueError('峰结果非有限，保留原谱')

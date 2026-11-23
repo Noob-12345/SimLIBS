@@ -45,6 +45,24 @@ class ApiError(Exception):
         return {"error": {"code": self.code, "message": self.message}}
 
 
+@dataclass
+class ConversionRequest:
+    documents: List[str]
+    target: str
+
+    @staticmethod
+    def from_api(raw: Any) -> 'ConversionRequest':
+        import re
+        if not isinstance(raw, dict) or set(raw) != {'documents', 'target'}:
+            raise ApiError(400, '文件转化只接受documents和target，不接受路径或文件名', 'validation')
+        keys = raw['documents']
+        if not isinstance(keys, list) or not 1 <= len(keys) <= 8 or any(not isinstance(key, str) or not re.fullmatch('[0-9a-f]{32}', key) for key in keys) or len(set(keys)) != len(keys):
+            raise ApiError(400, 'documents须为1–8个不重复的document key', 'validation')
+        if not isinstance(raw['target'], str) or raw['target'] not in ('csv', 'xlsx', 'sif', 'raw8'):
+            raise ApiError(400, '目标格式须为raw8/csv/sif/xlsx', 'validation')
+        return ConversionRequest(keys, raw['target'])
+
+
 # ======================================================================
 # 校验工具
 # ======================================================================
@@ -484,6 +502,7 @@ class SimlibsBackend(Protocol):
     def start_single(self, req: SingleRequest) -> str: ...
     def start_batch(self, req: BatchRequest) -> str: ...
     def start_scan(self, req: ScanRequest) -> str: ...
+    def start_convert(self, sources: List[Dict[str, Any]], target: str) -> str: ...
     def cancel(self, job_id: str) -> bool: ...
     def list_jobs(self) -> List[Dict[str, Any]]: ...
     def get_job(self, job_id: str) -> Dict[str, Any]: ...
