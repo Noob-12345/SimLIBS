@@ -15,7 +15,7 @@ import numpy as np
 
 TARGETS = ('raw8', 'csv', 'sif', 'xlsx')
 SCHEMA = 'simlibs-selected-spectrum-v1'
-MAX_FILES = 8
+MAX_FILES = 100
 MAX_BYTES = 32_000_000
 
 
@@ -124,8 +124,14 @@ def encode(source, target):
 def convert_one(source, target, output, index=1):
     data, profile = encode(source, target)
     stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', Path(source['name']).stem).strip(' .')[:80] or 'spectrum'
+    output = Path(output)
     name = f'{index:02d}-{stem}.{target}'
-    path = Path(output) / name
+    path = output / name
+    suffix = 2
+    while path.exists() or path.with_suffix(path.suffix + '.metadata.json').exists():
+        name = f'{index:02d}-{stem}-{suffix}.{target}'
+        path = output / name
+        suffix += 1
     path.write_bytes(data)
     details = metadata(source)
     details.update(output_sha256=hashlib.sha256(data).hexdigest(), output_bytes=len(data), writer_profile=profile)
@@ -135,21 +141,23 @@ def convert_one(source, target, output, index=1):
                 nodes=details['nodes'],curves=len(details['curves']),unit=details['unit'],writer_profile=profile,status='completed')
 
 
-def execute_conversion(sources, target, output, emit, cancelled):
+def execute_conversion(sources, target, output, emit, cancelled, manifest_output=None):
     """One immutable manifest per job; publish each file and partial state."""
     from .storage import write_json
     target_format(target)
-    if not isinstance(sources, list) or not 1 <= len(sources) <= MAX_FILES: raise ValueError('转换需选择1–8个文件')
-    output = Path(output); output.mkdir(parents=True, exist_ok=False)
+    if not isinstance(sources, list) or not 1 <= len(sources) <= MAX_FILES: raise ValueError('转换需选择1 到 100 个文件')
+    output = Path(output).resolve(); output.mkdir(parents=True, exist_ok=True)
+    manifest_root = Path(manifest_output).resolve() if manifest_output is not None else output
+    manifest_root.mkdir(parents=True, exist_ok=True)
     manifest = dict(kind='conversion',target=target,output_dir=str(output),requested=len(sources),files=[],status='running')
-    path = output / 'manifest.json'; write_json(path, manifest)
+    path = manifest_root / 'manifest.json'; write_json(path, manifest)
     for index, source in enumerate(sources, 1):
         if cancelled(): break
-        emit('progress',current=index-1,total=len(sources),message=f'文件转化 {index}/{len(sources)} · {source["name"]} → {target.upper()}')
+        emit('progress',current=index-1,total=len(sources),current_file=source['name'],completed=sum(f.get('status') == 'completed' for f in manifest['files']),failed=sum(f.get('status') == 'failed' for f in manifest['files']),message=f'文件转化 {index}/{len(sources)} · {source["name"]} → {target.upper()}')
         try: result = convert_one(source, target, output, index)
         except Exception as error: result = dict(input_name=source['name'],input_sha256=source['sha256'],status='failed',error=str(error),target=target)
         manifest['files'].append(result); write_json(path, manifest)
-        emit('progress',current=index,total=len(sources),message=f'{source["name"]}：{result["status"]}')
+        emit('progress',current=index,total=len(sources),current_file=source['name'],completed=sum(f.get('status') == 'completed' for f in manifest['files']),failed=sum(f.get('status') == 'failed' for f in manifest['files']),message=f'{source["name"]}：{result["status"]}')
     if len(manifest['files']) < len(sources):
         for source in sources[len(manifest['files']):]: manifest['files'].append(dict(input_name=source['name'],input_sha256=source['sha256'],status='cancelled',error='用户取消，未执行'))
     done = sum(f['status']=='completed' for f in manifest['files'])

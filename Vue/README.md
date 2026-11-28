@@ -27,6 +27,8 @@
 
 ## 双击使用
 
+> 完整安装与运行说明（含 `SimLIBS-Setup.exe` 安装清单、安装版与便携版说明、首次启动 Python 托管环境自动引导流程、数据与日志路径及常见问题排错）请参阅 **[安装与运行指南（INSTALL.md）](INSTALL.md)**。
+
 正式产物直接收集并更新到 [`dist-desktop/`](dist-desktop/)，不使用版本子目录。覆盖前核对运行进程；遇到实际文件占用则保留用户进程并报告，不另交目录。
 
 交付文件位于 [`dist-desktop/`](dist-desktop/)：

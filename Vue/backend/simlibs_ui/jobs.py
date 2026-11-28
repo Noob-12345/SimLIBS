@@ -89,10 +89,10 @@ class JobController:
             raise ValueError('已有任务正在运行，请先等待或取消')
         s = self.settings.validated()
         if kind == 'convert':
-            from .spectrum_conversion import target_format, validate_measurement
+            from .spectrum_conversion import MAX_FILES, target_format, validate_measurement
             target_format(payload.get('target'))
             sources=payload.get('sources')
-            if not isinstance(sources,list) or not 1<=len(sources)<=8:raise ValueError('转换需选择1–8个文件')
+            if not isinstance(sources,list) or not 1<=len(sources)<=MAX_FILES:raise ValueError('转换需选择1 到 100 个文件')
             for source in sources:validate_measurement(source['measurement'])
         if kind in ('single', 'batch', 'scan', 'advanced'):
             p = Parameters.from_dict(payload['parameters'])

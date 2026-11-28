@@ -30,6 +30,7 @@ MAX_BATCH_CELLS = 5_000_000     # 批量光谱单元上限
 DEFAULT_RESAMPLE_STEP = 0.005   # static 默认网格 [nm]
 
 TERMINAL_STATUSES = ("completed", "failed", "cancelled")
+MAX_CONVERSION_FILES = 100
 
 
 class ApiError(Exception):
@@ -56,8 +57,8 @@ class ConversionRequest:
         if not isinstance(raw, dict) or set(raw) != {'documents', 'target'}:
             raise ApiError(400, '文件转化只接受documents和target，不接受路径或文件名', 'validation')
         keys = raw['documents']
-        if not isinstance(keys, list) or not 1 <= len(keys) <= 8 or any(not isinstance(key, str) or not re.fullmatch('[0-9a-f]{32}', key) for key in keys) or len(set(keys)) != len(keys):
-            raise ApiError(400, 'documents须为1–8个不重复的document key', 'validation')
+        if not isinstance(keys, list) or not 1 <= len(keys) <= MAX_CONVERSION_FILES or any(not isinstance(key, str) or not re.fullmatch('[0-9a-f]{32}', key) for key in keys) or len(set(keys)) != len(keys):
+            raise ApiError(400, 'documents须为1 到 100 个不重复的 document key', 'validation')
         if not isinstance(raw['target'], str) or raw['target'] not in ('csv', 'xlsx', 'sif', 'raw8'):
             raise ApiError(400, '目标格式须为raw8/csv/sif/xlsx', 'validation')
         return ConversionRequest(keys, raw['target'])
@@ -439,6 +440,10 @@ class JobEvent:
     level: str = "info"              # info | ok | warn | error
     status: Optional[str] = None     # queued | running | completed | failed | cancelled
     progress: Optional[float] = None # 0~100
+    current_file: Optional[str] = None
+    completed: Optional[int] = None
+    failed: Optional[int] = None
+    total: Optional[int] = None
     final: bool = False              # 终态事件（SSE 收到后可断开）
 
     def to_dict(self) -> Dict[str, Any]:
@@ -446,6 +451,8 @@ class JobEvent:
             "seq": self.seq, "ts": self.ts, "job_id": self.job_id, "type": self.type,
             "message": self.message, "level": self.level,
             "status": self.status, "progress": self.progress, "final": self.final,
+            "current_file": self.current_file, "completed": self.completed,
+            "failed": self.failed, "total": self.total,
         }
 
 

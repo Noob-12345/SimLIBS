@@ -22,7 +22,9 @@ def execute(request, emit, cancelled):
             if path.parent != (directory/'staging').resolve():raise ValueError('转换快照不属于本任务')
             sources.append(json.loads(path.read_text(encoding='utf-8')))
         (directory/'conversion-job').touch()
-        return execute_conversion(sources,request['target'],directory/'result',emit,cancelled)
+        # The task directory keeps the request/events/private manifest. Converted
+        # files themselves belong in the user's validated Settings.output folder.
+        return execute_conversion(sources,request['target'],settings.output,emit,cancelled,directory/'result')
     if kind == 'advanced':
         from .advanced import simulate
         p = Parameters.from_dict(request['parameters'])

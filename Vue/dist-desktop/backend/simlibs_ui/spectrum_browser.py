@@ -28,7 +28,7 @@ MAX_CELLS=4_000_000
 MAX_CACHE=192_000_000
 # Multi-file browsing: several documents stay cached side by side so the UI can
 # overlay them. Oldest-inserted document is evicted first when any cap is hit.
-MAX_DOCUMENTS=8
+MAX_DOCUMENTS=100
 MAX_RAW=256_000_000
 CACHE_TTL=21600
 NS={'s':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
@@ -217,7 +217,7 @@ class BrowserStore:
 
     def conversion_snapshot(self, keys):
         if not isinstance(keys,list) or not 1<=len(keys)<=MAX_DOCUMENTS or any(not isinstance(key,str) or not re.fullmatch('[0-9a-f]{32}',key) for key in keys) or len(set(keys))!=len(keys):
-            raise ValueError('documents须为1–8个不重复的不透明document key')
+            raise ValueError('documents须为1 到 100 个不重复的不透明 document key')
         snapshots=[]
         with self.lock:
             for key in keys:

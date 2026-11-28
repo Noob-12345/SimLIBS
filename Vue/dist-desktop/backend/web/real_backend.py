@@ -364,8 +364,9 @@ class RealBackend:
         return self._launch('扫描动画', 'scan', payload, summary, settings=settings)
 
     def start_convert(self, sources, target):
-        if not isinstance(sources, list) or not 1 <= len(sources) <= 8:
-            raise ApiError(400, '转换需选择1–8个已打开文件', 'validation')
+        from backend_api import MAX_CONVERSION_FILES
+        if not isinstance(sources, list) or not 1 <= len(sources) <= MAX_CONVERSION_FILES:
+            raise ApiError(400, '转换需选择1 到 100 个已打开文件', 'validation')
         from simlibs_ui.spectrum_conversion import target_format
         target_format(target)
         summary=f'文件转化 · {len(sources)} 个文件 → {target.upper()}'
@@ -386,6 +387,7 @@ class RealBackend:
             'created': datetime.now().strftime('%m-%d %H:%M'), 'created_at': datetime.now().isoformat(),
             'expected_result_path': str(controller.directory/'result'/'manifest.json'),
             'events': [], 'subs': [], 'controller': controller,
+            'output_dir': str((settings or self._settings).output),
             't0': time.monotonic(), 'result_path': None, 'manifest': None,
         }
         with self._lock:
@@ -400,12 +402,16 @@ class RealBackend:
     # ------------------------------------------------------------------
     def _emit(self, jid: str, ev_type: str, message: str = '', level: str = 'info',
               status: Optional[str] = None, progress: Optional[float] = None,
-              final: bool = False) -> None:
+              final: bool = False, current_file: Optional[str] = None,
+              completed: Optional[int] = None, failed: Optional[int] = None,
+              total: Optional[int] = None) -> None:
         with self._lock:
             job = self._jobs[jid]
             ev = JobEvent(seq=len(job['events']), ts=datetime.now().strftime('%H:%M:%S'),
                           job_id=jid, type=ev_type, message=message, level=level,
-                          status=status, progress=progress, final=final)
+                          status=status, progress=progress, final=final,
+                          current_file=current_file, completed=completed,
+                          failed=failed, total=total)
             job['events'].append(ev)
             for q in list(job['subs']):
                 q.push(ev)
@@ -434,9 +440,10 @@ class RealBackend:
                     pct = None
                     if isinstance(current, (int, float)) and isinstance(total, (int, float)) and total:
                         pct = round(current / total * 100, 1)
-                    self._emit(job_id, 'log', message=m.get('message', ''), level='info', progress=pct)
+                    details = dict(current_file=m.get('current_file'), completed=m.get('completed'), failed=m.get('failed'), total=total)
+                    self._emit(job_id, 'log', message=m.get('message', ''), level='info', progress=pct, **details)
                     if pct is not None:
-                        self._emit(job_id, 'progress', progress=pct)
+                        self._emit(job_id, 'progress', progress=pct, **details)
                 elif event == 'success':
                     with self._lock:
                         job['result_path'] = m.get('path')
@@ -535,7 +542,14 @@ class RealBackend:
                     if manifest.get('kind')=='conversion':view['conversion']=manifest
             except (OSError,ValueError):pass
             if 'conversion' not in view:
-                view['conversion']={'kind':'conversion','output_dir':str(manifest_path.parent),'files':[],'status':job['status']}
+                view['conversion']={'kind':'conversion','output_dir':job.get('output_dir',''),'files':[],'status':job['status']}
+            event = next((ev for ev in reversed(job.get('events', [])) if getattr(ev, 'type', '') == 'progress'), None)
+            if event is not None:
+                conversion = view['conversion']
+                if event.current_file is not None: conversion['current_file'] = event.current_file
+                if event.completed is not None: conversion['completed'] = event.completed
+                if event.failed is not None: conversion['failed'] = event.failed
+                if event.total is not None: conversion['requested'] = event.total
         if job.get('events'):
             for ev in reversed(job['events']):
                 msg = ev.message if hasattr(ev, 'message') else ev.get('message', '') if isinstance(ev, dict) else ''

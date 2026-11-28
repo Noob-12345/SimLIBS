@@ -18,6 +18,7 @@ const timers = new Map<string, ReturnType<typeof setTimeout>>()
 export const starting = reactive(new Set<TaskKind>())
 const polling = new Map<string,Promise<void>>()
 const failures = new Map<string,number>()
+const conversionListeners = new Map<string,(task: DemoTask) => void>()
 const resultRevision: Record<JobKind,number> = {single:0,batch:0,scan:0,advanced:0,convert:0}
 let disposed=false
 export async function runReal(kind: TaskKind, summary: string, payload: unknown) {
@@ -26,20 +27,25 @@ export async function runReal(kind: TaskKind, summary: string, payload: unknown)
   try { const data = await request(`/simulate/${kind}`, snapshot); const task: DemoTask = reactive({ id: data.job_id, kind, status: 'running', progress: 0, startedAt: Date.now(), summary, detail: '已提交计算引擎' }); tasks.unshift(task); void poll(task) }
   finally { starting.delete(kind) }
 }
-export function registerConversionJob(id: string, count: number, target: string, outputDir: string) {
+export function registerConversionJob(id: string, count: number, target: string, outputDir: string, listener?: (task: DemoTask) => void) {
   const task: DemoTask = reactive({id,kind:'convert',status:'running',progress:0,startedAt:Date.now(),summary:'文件转化 · '+count+' 个文件 → '+target.toUpperCase(),detail:'已提交文件转化',conversion:{target,output_dir:outputDir,requested:count,files:[]}})
   if (!tasks.some(item=>item.id===id)) tasks.unshift(task)
+  if (listener) conversionListeners.set(id, listener)
   void poll(tasks.find(item=>item.id===id)!)
 }
 function update(task: DemoTask, data: any) {
   task.status = data.status === 'queued' ? 'running' : data.status; task.progress = data.progress ?? 0; task.summary = data.summary; task.resumable = data.resumable; task.duration = data.duration; if (data.created_at) task.startedAt = new Date(data.created_at).getTime()
-  if (task.kind === 'convert' && data.conversion) task.conversion = data.conversion
+  if (task.kind === 'convert' && data.conversion) task.conversion = { ...(task.conversion ?? {}), ...data.conversion } as DemoTask['conversion']
   task.starkMissing = task.kind === 'advanced' ? data.stark_missing : undefined
   task.events = (data.events ?? []).map((e: any) => `${e.ts} ${e.message}`); task.detail = data.error || task.events?.[task.events.length - 1] || ''
   const rawStage = data.stage || (data.events ?? [])[(data.events ?? []).length - 1]?.message || (task.events?.[task.events.length - 1] ? task.events[task.events.length - 1].replace(/^\d{2}:\d{2}:\d{2}\s*/, '') : '')
   if (task.kind === 'advanced' && task.status === 'running') task.detail = data.error || rawStage || ''
   task.stage = rawStage ? (rawStage.length > 20 ? rawStage.slice(0, 18) + '…' : rawStage) : ''
   if (task.status !== 'running') task.endedAt ??= Date.now()
+  if (task.kind === 'convert') {
+    conversionListeners.get(task.id)?.(task)
+    if (task.status !== 'running') conversionListeners.delete(task.id)
+  }
 }
 function schedule(task:DemoTask,delay:number) {
   if(disposed)return
