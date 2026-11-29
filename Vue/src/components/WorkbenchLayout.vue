@@ -4,17 +4,16 @@ import AppIcon from './AppIcon.vue'
 import SpectrumStage from './SpectrumStage.vue'
 import { starting, tasks } from '../lib/workbench'
 import type { TaskKind } from '../lib/model'
-import { installAutoHideScrollbar, useSynchronizedScroll } from '../lib/useSynchronizedScroll'
+import { useSplitPaneLayout } from '../lib/useSynchronizedScroll'
 const props = defineProps<{ kind: TaskKind }>()
 const running = computed(() => tasks.some(task => task.kind === props.kind && task.status === 'running'))
 const collapsed = ref(false)
 const controls = ref<HTMLElement>(), reveal = ref<HTMLButtonElement>()
 const workbench = ref<HTMLElement>(), wrap = ref<HTMLElement>(), pointerActive = ref(false), edgeHovered = ref(false)
-const leftViewport = ref<HTMLElement>(), rightViewport = ref<HTMLElement>(), results = ref<HTMLElement>()
-const synchronized = useSynchronizedScroll(workbench, leftViewport, rightViewport, controls, results, collapsed)
+const leftViewport = ref<HTMLElement>(), rightViewport = ref<HTMLElement>()
+useSplitPaneLayout(leftViewport, rightViewport)
 const edgePosition = ref({ left: 0, top: 0, height: 220, visible: false })
 let observer: ResizeObserver | undefined, frame = 0, activityTimer: ReturnType<typeof setTimeout> | undefined
-let disposeScrollbar: (() => void) | undefined, disposeLeftScrollbar: (() => void) | undefined
 function showEdge() {
   pointerActive.value = true; clearTimeout(activityTimer)
   activityTimer = setTimeout(() => { pointerActive.value = false }, 600)
@@ -37,15 +36,13 @@ function positionEdge() {
 function schedulePosition() { if (!frame) frame = requestAnimationFrame(() => { frame = 0; positionEdge() }) }
 watch(collapsed, async () => { await nextTick(); schedulePosition() })
 onMounted(() => {
-  if (leftViewport.value) disposeLeftScrollbar = installAutoHideScrollbar(leftViewport.value)
-  if (rightViewport.value) disposeScrollbar = installAutoHideScrollbar(rightViewport.value)
   observer = new ResizeObserver(positionEdge)
   if (workbench.value) observer.observe(workbench.value)
   if (wrap.value) observer.observe(wrap.value)
   window.addEventListener('scroll', schedulePosition, true); window.addEventListener('resize', schedulePosition)
   window.addEventListener('pointermove', showEdge, { passive: true, capture: true }); window.addEventListener('pointerdown', touchActivity, { passive: true, capture: true }); schedulePosition()
 })
-onUnmounted(() => { disposeLeftScrollbar?.(); disposeScrollbar?.(); observer?.disconnect(); window.removeEventListener('scroll', schedulePosition, true); window.removeEventListener('resize', schedulePosition); window.removeEventListener('pointermove', showEdge, true); window.removeEventListener('pointerdown', touchActivity, true); clearTimeout(activityTimer); if (frame) cancelAnimationFrame(frame) })
+onUnmounted(() => { observer?.disconnect(); window.removeEventListener('scroll', schedulePosition, true); window.removeEventListener('resize', schedulePosition); window.removeEventListener('pointermove', showEdge, true); window.removeEventListener('pointerdown', touchActivity, true); clearTimeout(activityTimer); if (frame) cancelAnimationFrame(frame) })
 const label = computed(() => ({ single: '单次', batch: '批量', scan: '扫描', advanced:'高级' })[props.kind])
 const disabled = computed(() => collapsed.value || starting.has(props.kind) || running.value)
 async function collapseControls(restoreFocus = false) {
@@ -63,15 +60,15 @@ async function expandControls() {
 }
 </script>
 <template>
-  <div ref="workbench" :class="['workbench-grid', 'single-workbench', { 'controls-collapsed': collapsed, 'synchronized-scroll': synchronized }]" :data-workbench="kind">
+  <div ref="workbench" :class="['workbench-grid', 'single-workbench', 'split-pane-layout', { 'controls-collapsed': collapsed }]" :data-workbench="kind">
     <div ref="wrap" class="single-controls-wrap">
-      <div ref="leftViewport" class="workbench-controls-viewport">
+      <div ref="leftViewport" class="workbench-controls-viewport" data-scroll-pane="controls">
       <section :id="`${kind}-controls`" ref="controls" class="panel parameter-panel single-parameter-panel" :inert="collapsed" :aria-hidden="collapsed">
         <fieldset class="control-fieldset workbench-controls-fields" :disabled="disabled"><slot name="controls" :disabled="disabled" /></fieldset>
       </section>
       </div>
     </div>
-    <div ref="rightViewport" class="workbench-results-viewport"><SpectrumStage><div ref="results" class="result-column"><slot name="spectrum" /><slot /></div></SpectrumStage></div>
+    <div ref="rightViewport" class="workbench-results-viewport" data-scroll-pane="results"><SpectrumStage><div class="result-column"><slot name="spectrum" /><slot /></div></SpectrumStage></div>
     <Teleport to="body">
       <button v-show="edgePosition.visible" ref="reveal" type="button" :class="['workbench-edge', { 'edge-active': pointerActive, 'edge-hover': edgeHovered }, collapsed ? 'single-reveal' : 'single-collapse']" :style="{ left: edgePosition.left + 'px', top: edgePosition.top + 'px', height: edgePosition.height + 'px' }" :aria-label="`${collapsed ? '展开' : '收起'}${label}参数`" :title="`${collapsed ? '展开' : '收起'}参数`" :aria-controls="`${kind}-controls`" :aria-expanded="!collapsed" @pointerenter="enterEdge" @pointerleave="leaveEdge" @click="collapsed ? expandControls() : collapseControls(true)"><AppIcon name="chevron" :size="18" /></button>
     </Teleport>

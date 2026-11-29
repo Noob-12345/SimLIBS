@@ -1,115 +1,164 @@
-import { nextTick, onMounted, onUnmounted, ref, watch, type Ref } from 'vue'
+import { nextTick, onMounted, onUnmounted, type Ref } from 'vue'
 
-export function installAutoHideScrollbar(viewport: HTMLElement) {
-  const documentViewport = viewport === document.documentElement
-  const scrollTarget = documentViewport ? document : viewport
-  let timer: ReturnType<typeof setTimeout> | undefined, dragging = false
-  function hideLater() {
-    clearTimeout(timer)
-    if (!dragging) timer = setTimeout(() => viewport.classList.remove('scrollbar-active'), 800)
-  }
-  function show() { viewport.classList.add('scrollbar-active'); hideLater() }
-  function atEdge(event: PointerEvent) {
-    if (viewport.scrollHeight <= viewport.clientHeight) return false
-    const bounds = viewport.getBoundingClientRect()
-    const right = documentViewport ? window.innerWidth : bounds.right
-    const top = documentViewport ? 0 : bounds.top
-    const bottom = documentViewport ? window.innerHeight : bounds.bottom
-    return event.clientY >= top && event.clientY <= bottom && event.clientX >= right - 12 && event.clientX <= right
-  }
-  function scroll(event: Event) { if (event.target === scrollTarget) show() }
-  function pointer(event: PointerEvent) {
-    if (!atEdge(event)) return
-    if (event.type === 'pointerdown' && event.button === 0) { dragging = true; viewport.classList.add('scrollbar-dragging') }
-    show()
-  }
-  function release() { if (dragging) { dragging = false; viewport.classList.remove('scrollbar-dragging'); hideLater() } }
-  viewport.classList.add('auto-hide-scrollbar')
-  scrollTarget.addEventListener('scroll', scroll, { passive: true })
-  window.addEventListener('pointermove', pointer, { passive: true })
-  window.addEventListener('pointerdown', pointer, { passive: true, capture: true })
-  window.addEventListener('pointerup', release, true)
-  window.addEventListener('pointercancel', release, true)
-  window.addEventListener('blur', release)
-  return () => {
-    clearTimeout(timer)
-    scrollTarget.removeEventListener('scroll', scroll)
-    window.removeEventListener('pointermove', pointer)
-    window.removeEventListener('pointerdown', pointer, true)
-    window.removeEventListener('pointerup', release, true)
-    window.removeEventListener('pointercancel', release, true)
-    window.removeEventListener('blur', release)
-    viewport.classList.remove('auto-hide-scrollbar', 'scrollbar-active', 'scrollbar-dragging')
-  }
-}
+const SPLIT_PANE_MEDIA = '(min-width: 741px) and (min-height: 481px)'
 
-export function useSynchronizedScroll(root: Ref<HTMLElement | undefined>, left: Ref<HTMLElement | undefined>, right: Ref<HTMLElement | undefined>, leftContent: Ref<HTMLElement | undefined>, rightContent: Ref<HTMLElement | undefined>, collapsed: Ref<boolean>) {
-  const enabled = ref(false)
-  let observer: ResizeObserver | undefined, frame = 0, media: MediaQueryList | undefined
-  let leftTop = 0, rightTop = 0, disposed = false
-  const fractions = new WeakMap<HTMLElement, { top: number; remainder: number }>()
-  const clamp = (element: HTMLElement) => { element.scrollTop = Math.max(0, Math.min(element.scrollTop, element.scrollHeight - element.clientHeight)) }
-  function measure() {
-    frame = 0
-    if (!root.value || !left.value || !right.value) return
-    const wide = !!media?.matches
-    if (wide !== enabled.value) {
-      if (!wide) { leftTop = left.value.scrollTop; rightTop = right.value.scrollTop }
-      else if (window.scrollY) window.scrollTo(0, 0)
-      enabled.value = wide
-      void nextTick(() => {
-        if (disposed) return
-        if (wide) { left.value!.scrollTop = leftTop; right.value!.scrollTop = rightTop }
-        schedule()
-      })
-    }
-    if (!wide) { root.value.style.removeProperty('--workbench-viewport-height'); return }
-    const workspace = root.value.closest<HTMLElement>('.workspace')
-    const bottom = workspace ? parseFloat(getComputedStyle(workspace).paddingBottom) || 0 : 16
-    const height = Math.max(120, window.innerHeight - Math.max(8, root.value.getBoundingClientRect().top) - bottom)
-    const value = height + 'px'
-    if (root.value.style.getPropertyValue('--workbench-viewport-height') !== value) root.value.style.setProperty('--workbench-viewport-height', value)
-    if (!collapsed.value) clamp(left.value)
-    clamp(right.value)
+export function useSplitPaneLayout(left: Ref<HTMLElement | undefined>, right: Ref<HTMLElement | undefined>) {
+  let media: MediaQueryList | undefined
+  let leftEl: HTMLElement | undefined
+  let rightEl: HTMLElement | undefined
+  let leftTop = 0
+  let rightTop = 0
+  let wide = false
+  let disposed = false
+
+  function rememberLeft() {
+    if (wide && leftEl) leftTop = leftEl.scrollTop
   }
-  function schedule() { if (!disposed && !frame) frame = requestAnimationFrame(measure) }
-  function wheel(event: WheelEvent) {
-    if (!enabled.value || event.defaultPrevented || !event.cancelable || event.ctrlKey || event.metaKey || event.shiftKey || !event.deltaY || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return
-    const target = event.target instanceof Element ? event.target : null
-    // Inner widgets retain native wheel behavior, even when already at their boundary.
-    if (target?.closest('canvas,[role=menu],[role=listbox],[role=tooltip],.chart-tooltip,textarea,select,input[type=number],[data-independent-scroll]')) return
-    const table = target?.closest<HTMLElement>('.table-scroll')
-    if (table && table.scrollHeight > table.clientHeight + 1 && (event.deltaY > 0 ? table.scrollTop < table.scrollHeight - table.clientHeight : table.scrollTop > 0)) return
-    if (!root.value || !left.value || !right.value) return
-    const line = parseFloat(getComputedStyle(root.value).lineHeight) || 20
-    const delta = event.deltaY * (event.deltaMode === WheelEvent.DOM_DELTA_LINE ? line : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? right.value.clientHeight : 1)
-    event.preventDefault()
-    for (const element of collapsed.value ? [right.value] : [left.value, right.value]) {
-      const previous = fractions.get(element), top = element.scrollTop, max = Math.max(0, element.scrollHeight - element.clientHeight)
-      const next = Math.max(0, Math.min(max, top + delta + (previous?.top === top ? previous.remainder : 0)))
-      element.scrollTop = next
-      fractions.set(element, { top: element.scrollTop, remainder: next > 0 && next < max ? next - element.scrollTop : 0 })
-    }
+
+  function rememberRight() {
+    if (wide && rightEl) rightTop = rightEl.scrollTop
   }
-  watch(collapsed, () => { void nextTick(schedule) })
+
+  function onChange(event: MediaQueryListEvent) {
+    if (event.matches === wide) return
+    if (!event.matches) {
+      if (leftEl && leftEl.scrollTop) leftTop = leftEl.scrollTop
+      if (rightEl && rightEl.scrollTop) rightTop = rightEl.scrollTop
+      wide = false
+      return
+    }
+    wide = true
+    if (window.scrollY) window.scrollTo(0, 0)
+    void nextTick(() => {
+      if (disposed || !wide) return
+      if (left.value) left.value.scrollTop = leftTop
+      if (right.value) right.value.scrollTop = rightTop
+    })
+  }
+
   onMounted(() => {
-    media = window.matchMedia('(min-width: 741px)')
-    media.addEventListener('change', schedule)
-    root.value?.addEventListener('wheel', wheel, { passive: false })
-    window.addEventListener('resize', schedule)
-    window.addEventListener('scroll', schedule, true)
-    observer = new ResizeObserver(schedule)
-    for (const element of [root.value, leftContent.value, rightContent.value]) if (element) observer.observe(element)
-    measure()
+    media = window.matchMedia(SPLIT_PANE_MEDIA)
+    leftEl = left.value
+    rightEl = right.value
+    wide = media.matches
+    if (wide && window.scrollY) window.scrollTo(0, 0)
+    media.addEventListener('change', onChange)
+    leftEl?.addEventListener('scroll', rememberLeft, { passive: true })
+    rightEl?.addEventListener('scroll', rememberRight, { passive: true })
   })
+
   onUnmounted(() => {
     disposed = true
-    root.value?.removeEventListener('wheel', wheel)
-    media?.removeEventListener('change', schedule)
-    window.removeEventListener('resize', schedule)
-    window.removeEventListener('scroll', schedule, true)
-    observer?.disconnect()
-    if (frame) cancelAnimationFrame(frame)
+    media?.removeEventListener('change', onChange)
+    leftEl?.removeEventListener('scroll', rememberLeft)
+    rightEl?.removeEventListener('scroll', rememberRight)
   })
-  return enabled
+}
+
+export function installIdleScrollbarAutoHide(idleMs = 1200): { wake: () => void; dispose: () => void } {
+  const root = document.documentElement
+  let isIdle = false
+  let pointerHeld = false
+  let disposed = false
+  let lastActiveAt = performance.now()
+  let lastX = Number.NaN
+  let lastY = Number.NaN
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  function clearTimer() {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+  }
+
+  function checkIdle() {
+    timer = undefined
+    if (disposed || pointerHeld) return
+    const remaining = idleMs - (performance.now() - lastActiveAt)
+    if (remaining > 16) {
+      timer = setTimeout(checkIdle, remaining)
+      return
+    }
+    isIdle = true
+    root.dataset.scrollbarIdle = 'true'
+  }
+
+  function wake() {
+    if (disposed) return
+    lastActiveAt = performance.now()
+    if (isIdle) {
+      isIdle = false
+      delete root.dataset.scrollbarIdle
+    }
+    if (!pointerHeld && timer === undefined) {
+      timer = setTimeout(checkIdle, idleMs)
+    }
+  }
+
+  function goIdleNow() {
+    if (disposed) return
+    clearTimer()
+    pointerHeld = false
+    isIdle = true
+    root.dataset.scrollbarIdle = 'true'
+  }
+
+  function onPointerMove(event: PointerEvent) {
+    if (event.clientX === lastX && event.clientY === lastY) return
+    lastX = event.clientX
+    lastY = event.clientY
+    wake()
+  }
+
+  function onPointerDown(event: PointerEvent) {
+    lastX = event.clientX
+    lastY = event.clientY
+    if (event.button === 0) {
+      pointerHeld = true
+      clearTimer()
+    }
+    wake()
+  }
+
+  function onPointerUp() {
+    pointerHeld = false
+    wake()
+  }
+
+  function onVisibilityChange() {
+    if (document.hidden) goIdleNow()
+  }
+
+  const passiveCapture: AddEventListenerOptions = { passive: true, capture: true }
+  window.addEventListener('pointermove', onPointerMove, passiveCapture)
+  window.addEventListener('pointerdown', onPointerDown, passiveCapture)
+  window.addEventListener('pointerup', onPointerUp, passiveCapture)
+  window.addEventListener('pointercancel', onPointerUp, passiveCapture)
+  window.addEventListener('wheel', wake, passiveCapture)
+  window.addEventListener('keydown', wake, passiveCapture)
+  document.addEventListener('scroll', wake, passiveCapture)
+  window.addEventListener('blur', goIdleNow)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+
+  delete root.dataset.scrollbarIdle
+  timer = setTimeout(checkIdle, idleMs)
+
+  function dispose() {
+    if (disposed) return
+    disposed = true
+    clearTimer()
+    window.removeEventListener('pointermove', onPointerMove, true)
+    window.removeEventListener('pointerdown', onPointerDown, true)
+    window.removeEventListener('pointerup', onPointerUp, true)
+    window.removeEventListener('pointercancel', onPointerUp, true)
+    window.removeEventListener('wheel', wake, true)
+    window.removeEventListener('keydown', wake, true)
+    document.removeEventListener('scroll', wake, true)
+    window.removeEventListener('blur', goIdleNow)
+    document.removeEventListener('visibilitychange', onVisibilityChange)
+    delete root.dataset.scrollbarIdle
+  }
+
+  return { wake, dispose }
 }

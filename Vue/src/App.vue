@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { isTauri } from '@tauri-apps/api/core'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import AppIcon from './components/AppIcon.vue'
@@ -21,11 +21,12 @@ import { appearancePhase, disposePreferences, nativeThemeError, preferences, set
 import { connectBackend, service } from './lib/backend'
 import { savedPreferences } from './lib/preferences'
 import type { Page } from './lib/model'
-import { installAutoHideScrollbar } from './lib/useSynchronizedScroll'
+import { installIdleScrollbarAutoHide } from './lib/useSynchronizedScroll'
 import './styles.css'
-let disposeScrollbar: (() => void) | undefined
-onMounted(() => { disposeScrollbar = installAutoHideScrollbar(document.documentElement); installEnvironmentSetup() })
-onUnmounted(() => { disposeScrollbar?.(); uninstallEnvironmentSetup() })
+let scrollbarIdle: { wake: () => void; dispose: () => void } | undefined
+watch(page, () => { if (window.scrollY) window.scrollTo(0, 0); scrollbarIdle?.wake() })
+onMounted(() => { scrollbarIdle = installIdleScrollbarAutoHide(1200); installEnvironmentSetup() })
+onUnmounted(() => { scrollbarIdle?.dispose(); uninstallEnvironmentSetup() })
 const pages: { id: Page; label: string; subtitle: string }[] = [
   { id: 'spectrum-browser', label: '光谱浏览', subtitle: '' },
   { id: 'single', label: '单次模拟', subtitle: '' },
