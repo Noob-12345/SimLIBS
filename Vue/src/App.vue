@@ -17,16 +17,26 @@ import AdvancedPage from './pages/AdvancedPage.vue'
 import LinksPage from './pages/LinksPage.vue'
 import { disposeTimers, page, tasks, refreshTasks } from './lib/workbench'
 import { operations, runningOperations } from './lib/operationStatus'
-import { appearancePhase, disposePreferences, nativeThemeError, preferences, setPalette, setThemeMode } from './lib/preferences'
+import { appearancePhase, disposePreferences, nativeThemeError, preferences, resetUiZoom, setPalette, setThemeMode, stepUiZoom, zoomHud } from './lib/preferences'
 import { connectBackend, service } from './lib/backend'
 import { savedPreferences } from './lib/preferences'
 import type { Page } from './lib/model'
 import { installIdleScrollbarAutoHide } from './lib/useSynchronizedScroll'
 import './styles.css'
 let scrollbarIdle: { wake: () => void; dispose: () => void } | undefined
+function onZoomKeydown(event: KeyboardEvent) {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return
+  if (event.key === '+' || event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd') {
+    event.preventDefault(); event.stopPropagation(); stepUiZoom(1, true)
+  } else if (event.key === '-' || event.key === '_' || event.code === 'Minus' || event.code === 'NumpadSubtract') {
+    event.preventDefault(); event.stopPropagation(); stepUiZoom(-1, true)
+  } else if (event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0') {
+    event.preventDefault(); event.stopPropagation(); resetUiZoom(true)
+  }
+}
 watch(page, () => { if (window.scrollY) window.scrollTo(0, 0); scrollbarIdle?.wake() })
-onMounted(() => { scrollbarIdle = installIdleScrollbarAutoHide(1200); installEnvironmentSetup() })
-onUnmounted(() => { scrollbarIdle?.dispose(); uninstallEnvironmentSetup() })
+onMounted(() => { scrollbarIdle = installIdleScrollbarAutoHide(1200); installEnvironmentSetup(); window.addEventListener('keydown', onZoomKeydown, { capture: true }) })
+onUnmounted(() => { window.removeEventListener('keydown', onZoomKeydown, true); scrollbarIdle?.dispose(); uninstallEnvironmentSetup() })
 const pages: { id: Page; label: string; subtitle: string }[] = [
   { id: 'spectrum-browser', label: '光谱浏览', subtitle: '' },
   { id: 'single', label: '单次模拟', subtitle: '' },
@@ -83,5 +93,5 @@ onUnmounted(() => { disposeTimers(); disposePreferences() })
       </div>
     </main>
   </div>
-  <Teleport to="body"><div :class="['theme-veil', { 'is-blurring': appearancePhase === 'blurring' }]" :data-phase="appearancePhase" aria-hidden="true" /></Teleport>
+  <Teleport to="body"><div :class="['theme-veil', { 'is-blurring': appearancePhase === 'blurring' }]" :data-phase="appearancePhase" aria-hidden="true" /><Transition name="zoom-hud"><div v-if="zoomHud.visible" class="zoom-hud" role="status" aria-live="polite"><AppIcon name="monitor" :size="14" /><strong class="mono">{{ zoomHud.percent }}%</strong><span>{{ zoomHud.hint }}</span></div></Transition></Teleport>
 </template>

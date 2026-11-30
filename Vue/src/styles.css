@@ -127,8 +127,8 @@ svg{display:block}
 .mono{font-variant-numeric:tabular-nums}
 .muted,.hint{color:var(--muted)}
 .hint{line-height:1.7}
-.app-shell{display:grid;grid-template-columns:212px minmax(0,1fr);min-height:100dvh}
-.sidebar{background:var(--sidebar-bg);color:var(--sidebar-muted);padding:32px 18px 22px;display:flex;flex-direction:column;position:sticky;top:0;height:100dvh}
+.app-shell{display:grid;grid-template-columns:196px minmax(0,1fr);min-height:calc(100dvh / var(--ui-zoom,1))}
+.sidebar{background:var(--sidebar-bg);color:var(--sidebar-muted);padding:28px 14px 20px;display:flex;flex-direction:column;position:sticky;top:0;height:calc(100dvh / var(--ui-zoom,1))}
 .brand{display:flex;align-items:center;gap:10px;color:var(--text);padding:0 5px}
 .brand svg{width:34px;height:38px;color:var(--accent-text)}
 .brand strong{line-height:1.3}
@@ -140,7 +140,7 @@ svg{display:block}
 
 .nav-item:hover{background:var(--sidebar-hover);color:var(--text)}
 .nav-item.active{background:var(--sidebar-active);color:var(--accent-text)}
-.nav-item.active:before{content:"";position:absolute;left:-18px;top:12px;bottom:12px;width:3px;background:var(--accent);border-radius:0 2px 2px 0}
+.nav-item.active:before{content:"";position:absolute;left:-14px;top:12px;bottom:12px;width:3px;background:var(--accent);border-radius:0 2px 2px 0}
 .nav-symbol{width:20px;line-height:1}
 .nav-arrow{margin-left:auto;}
 .sidebar-bottom{margin-top:auto;padding:32px 10px 0}
@@ -174,7 +174,7 @@ svg{display:block}
 @media(prefers-reduced-motion:reduce){.icon-btn.task-status-running{animation:none}}
 :root[data-reduced-motion=true] .icon-btn.task-status-running{animation:none}
 .topbar-version{color:var(--faint)}
-.workspace{padding:32px;max-width:1700px;margin:auto}
+.workspace{padding:32px;max-width:2160px;margin:auto}
 .workbench-grid{display:grid;grid-template-columns:288px minmax(0,1fr);gap:22px;align-items:start}
 .single-workbench{--single-expanded-width:288px;--workbench-gap:28px;transition:grid-template-columns .36s cubic-bezier(.22,1,.36,1),column-gap .36s cubic-bezier(.22,1,.36,1)}
 .workbench-grid.single-workbench{grid-template-columns:var(--single-controls-width,var(--single-expanded-width)) minmax(0,1fr);column-gap:var(--workbench-gap)}
@@ -221,12 +221,12 @@ input[type=range]{width:100%;accent-color:var(--accent);height:16px;cursor:point
 .icon-btn:hover{color:var(--text);background:var(--panel-soft)}
 .result-column{display:flex;flex-direction:column;gap:20px;min-width:0;width:100%}
 .spectrum-stage{display:flex;align-items:flex-start;justify-content:center;min-width:0;width:100%}
-.spectrum-stage-content{width:100%;max-width:1200px;min-width:0}
-.spectrum-panel{padding:22px 24px 16px}
+.spectrum-stage-content{width:100%;max-width:1680px;min-width:0}
+.spectrum-panel{padding:18px 20px 14px}
 .chart-title-row{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
 .chart-title-row p{color:var(--muted);margin-top:4px}
 .chart-tools{display:flex;gap:5px}
-.chart-overline{color:var(--faint);display:flex;justify-content:space-between;margin:23px 0 0}
+.chart-overline{color:var(--faint);display:flex;justify-content:space-between;margin:12px 0 0}
 .chart-surface{width:100%;height:340px;display:block}
 .chart-bottom{display:flex;justify-content:space-between;gap:12px;color:var(--muted);padding-top:15px;border-top:1px solid var(--border);align-items:center;flex-wrap:wrap}
 .legend{display:flex;gap:13px;align-items:center;flex-wrap:wrap}
@@ -251,7 +251,6 @@ input[type=range]{width:100%;accent-color:var(--accent);height:16px;cursor:point
 .page-enter-from,.page-leave-to{opacity:0;transform:translateY(8px)}
 
 @media(min-width:1600px){.workbench-grid{grid-template-columns:288px minmax(0,1fr)}
-.chart-surface{height:410px}
 }
 @media(max-width:1100px){.workspace{padding:24px}
 .topbar{padding:0 24px}
@@ -682,10 +681,10 @@ body .runtime-dialog[open]{box-shadow:var(--shadow-overlay)}
 [data-scroll-pane="controls"] .reference-panel .nist-element-grid{overscroll-behavior:auto}
 
 @media(min-width:741px) and (min-height:481px){
-  .app-shell:has(.split-pane-layout):not(:has(.environment-setup)){height:100dvh;overflow:hidden}
+  .app-shell:has(.split-pane-layout):not(:has(.environment-setup)){height:calc(100dvh / var(--ui-zoom,1));overflow:hidden}
   .app-shell:has(.split-pane-layout):not(:has(.environment-setup)) .main-shell{display:flex;flex-direction:column;height:100%;min-height:0;overflow:hidden}
   .app-shell:has(.split-pane-layout):not(:has(.environment-setup)) .topbar{flex:none}
-  .app-shell:has(.split-pane-layout):not(:has(.environment-setup)) .workspace{flex:1 1 0;min-height:0;width:100%;max-width:1700px;margin:0 auto;display:flex;flex-direction:column;padding:28px 18px 0 32px}
+  .app-shell:has(.split-pane-layout):not(:has(.environment-setup)) .workspace{flex:1 1 0;min-height:0;width:100%;max-width:2160px;margin:0 auto;display:flex;flex-direction:column;padding:18px 10px 0 24px}
   .app-shell:has(.split-pane-layout):not(:has(.environment-setup)) .workspace>.error-text{flex:none;margin:0 0 12px}
   .app-shell:has(.split-pane-layout):not(:has(.environment-setup)) .split-pane-layout{flex:1 1 0;min-height:0;height:100%}
   .workbench-grid.single-workbench.split-pane-layout{grid-template-columns:var(--single-controls-width,calc(var(--single-expanded-width) + var(--pane-gutter-extra))) minmax(0,1fr);grid-template-rows:minmax(0,1fr);align-items:stretch}
@@ -696,10 +695,26 @@ body .runtime-dialog[open]{box-shadow:var(--shadow-overlay)}
   .split-pane-layout.controls-collapsed .single-parameter-panel{position:relative}
   .split-pane-layout.controls-collapsed [data-scroll-pane="controls"]{overflow-y:hidden}
   .split-pane-layout [data-scroll-pane="results"]{height:100%;min-width:0;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable;overscroll-behavior:contain;scroll-behavior:auto;scroll-padding-block:20px;padding:2px var(--pane-scrollbar-pad) 28px 6px;margin-left:-6px}
+  .browser-sidebar-layout [data-scroll-pane="results"]{padding-bottom:16px}
+  .chart-surface{height:clamp(380px,calc(100dvh / var(--ui-zoom,1) - 380px),580px)}
+  .split-pane-layout [data-scroll-pane="results"] .empty-state.panel{min-height:clamp(360px,calc(100dvh / var(--ui-zoom,1) - 360px),520px)}
 }
 @media(min-width:741px) and (max-width:1100px) and (min-height:481px){
-  .app-shell:has(.split-pane-layout):not(:has(.environment-setup)) .workspace{padding:20px 10px 0 24px}
+  .app-shell:has(.split-pane-layout):not(:has(.environment-setup)) .workspace{padding:18px 10px 0 24px}
 }
+/* Global UI zoom HUD and settings stepper */
+.zoom-hud{position:fixed;top:74px;right:24px;z-index:calc(var(--layer-dialog,80) + 5);pointer-events:none;display:inline-flex;align-items:center;gap:8px;padding:6px 13px;border-radius:999px;background:var(--panel-overlay);border:1px solid color-mix(in srgb,var(--accent) 38%,var(--border));box-shadow:var(--shadow-overlay);color:var(--text)}
+.zoom-hud>.app-icon{color:var(--accent-text);flex:none}
+.zoom-hud>strong{font-size:13px;font-weight:700;font-family:var(--font-code);min-width:3.4em;text-align:center}
+.zoom-hud>span{font-size:11px;color:var(--muted);white-space:nowrap}
+.zoom-hud-enter-active,.zoom-hud-leave-active{transition:opacity .18s ease,transform .18s cubic-bezier(.22,1,.36,1)}
+.zoom-hud-enter-from,.zoom-hud-leave-to{opacity:0;transform:translateY(-6px)}
+@media(prefers-reduced-motion:reduce){.zoom-hud-enter-active,.zoom-hud-leave-active{transition:none}.zoom-hud-enter-from,.zoom-hud-leave-to{transform:none}}
+:root[data-reduced-motion=true] .zoom-hud-enter-active,:root[data-reduced-motion=true] .zoom-hud-leave-active{transition:none}
+:root[data-reduced-motion=true] .zoom-hud-enter-from,:root[data-reduced-motion=true] .zoom-hud-leave-to{transform:none}
+.zoom-stepper{display:inline-flex;align-items:center;gap:6px;flex:none}
+.zoom-stepper-value{min-width:48px;text-align:center;font-size:13px;font-family:var(--font-code);color:var(--text)}
+.zoom-reset-btn{margin-left:4px}
 @media(max-width:740px),(max-height:480px){
   .workbench-grid.single-workbench.split-pane-layout{--single-expanded-width:100%;--workbench-gap:0px;grid-template-columns:minmax(0,1fr);grid-template-rows:auto;align-items:start;height:auto}
   .workbench-grid.single-workbench.split-pane-layout.controls-collapsed{grid-template-columns:0px minmax(0,1fr)}

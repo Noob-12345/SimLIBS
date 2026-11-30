@@ -40,6 +40,7 @@ export function docColor(colorIndex:number,curveIndex=0,curveCount=1,dark=false)
   return 'hsl('+hue+' 68% '+light+'%)'
 }
 export type ReferenceSource = '' | 'local' | 'nist'
+export type ProcessingStage = 'bg' | 'ec' | 'pf' | 'dc'
 export const spectrumBrowser = reactive({
   docs:[] as LoadedDocument[], activeKey:'',
   view:null as [number,number]|null,
@@ -53,10 +54,13 @@ export const spectrumBrowser = reactive({
   elementLoaded:{} as Record<string,('configured'|'nist'|'user')[]>,
   references:[] as ReferenceGroup[], selected:[] as string[], referenceIssues:[] as {file:string;error:string}[], nistPending:false, nistElement:'Fe', nistIssues:[] as {file:string;error:string}[], nistStatus:'', referencePending:false, referenceError:'', nistOk:null as boolean|null,
   addedElements:[] as string[], rememberedSpecies:{} as Record<string,string[]>,configuredIds:[] as string[],configuredLoaded:false,configuredCount:0,
-  referencesExpanded:false,processingExpanded:false,sidebarCollapsed:false,
+  referencesExpanded:false,processingExpanded:false,paramsExpanded:false,sidebarCollapsed:false,
   pending:false, importing:false, error:'', notice:'', failedFiles:[] as {name:string;error:string}[],
   userElement:'',userSpecies:'',userUnit:'nm' as AxisUnit,userColumn:'0',
   target:null as {docKey:string;curve:string}|null,processingPending:false,processingError:'',processingResult:null as ProcessingResult|null,processingView:'original',
+  enabledStages:{bg:false,ec:false,pf:false,dc:false} as Record<ProcessingStage,boolean>,
+  confirmedStages:{bg:false,ec:false,pf:false,dc:false} as Record<ProcessingStage,boolean>,
+  focusedStage:null as ProcessingStage|null,
   efficiencyFile:null as {name:string;raw_base64:string;diagnostics?:Record<string,unknown>}|null,
   processing:{mode:'both',order:'6',epsilon:'0.0001',max_iter:'1000',wavelet:'mexh',scales:'1,2,3,4,5,6,7',neighbor:'2',min_length:'2',threshold:'200',window:'3',drift_correction:false,efficiency_correction:false,calibration_element:'Al',max_degree:'3',tolerance:'0.5'}
 })
@@ -157,7 +161,7 @@ export function clearDocuments(){
   const s=spectrumBrowser
   cancelSpectrum()
   for(const doc of [...s.docs])release(doc.key)
-  s.docs=[];s.activeKey='';s.view=null;clearProcessing();s.failedFiles=[];s.notice='已清空全部文件'
+  s.docs=[];s.activeKey='';s.view=null;s.enabledStages.bg=false;s.enabledStages.ec=false;s.enabledStages.pf=false;s.enabledStages.dc=false;s.focusedStage=null;clearProcessing();s.failedFiles=[];s.notice='已清空全部文件'
 }
 // Only user events call this function: defaults, commit and rollback never enqueue work.
 export function updateSpectrumSelection(patch:Partial<Selection>){
@@ -307,6 +311,13 @@ export function toggleReferenceElement(element:string){
 export function toggleReferenceSpecies(id:string){const s=spectrumBrowser,group=s.references.find(g=>g.id===id);if(!group)return;s.selected=s.selected.includes(id)?s.selected.filter(v=>v!==id):[...s.selected,id];const active=s.references.filter(g=>g.element===group.element&&s.selected.includes(g.id));if(active.length)s.rememberedSpecies[group.element]=active.map(referenceKey)}
 export function cancelProcessing(){processingRevision++;processingController?.abort();cancelOperations(['processing']);spectrumBrowser.processingPending=false}
 export function clearProcessing(){cancelProcessing();spectrumBrowser.processingResult=null;spectrumBrowser.processingView='original';spectrumBrowser.processingError=''}
+export function resetProcessingStage(stage:ProcessingStage){
+  const p=spectrumBrowser.processing
+  if(stage==='bg'){p.order='6';p.max_iter='1000';p.epsilon='0.0001'}
+  else if(stage==='ec'){spectrumBrowser.efficiencyFile=null}
+  else if(stage==='pf'){p.wavelet='mexh';p.scales='1,2,3,4,5,6,7';p.neighbor='2';p.min_length='2';p.threshold='200';p.window='3'}
+  else if(stage==='dc'){p.calibration_element='Al';p.max_degree='3';p.tolerance='0.5'}
+}
 export function setProcessingTarget(value:string){
   const s=spectrumBrowser,split=value.indexOf(':')
   if(split<=0)return

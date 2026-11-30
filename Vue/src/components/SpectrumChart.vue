@@ -40,7 +40,7 @@ const visibleCurves = computed(() => [
 ])
 const peakCurves = computed(() => visibleCurves.value.map(curve => ({ ...curve, peaks: localPeakIndices(curve.ys) })))
 const hoverValues = computed(() => hover.value === null ? null : { x: spec.value.xs[hover.value]!, rows: visibleCurves.value.map(curve => ({ ...curve, value: curve.ys[hover.value!]! })) })
-function geometry() { const cv = canvas.value; if (!cv) return null; const rect = cv.getBoundingClientRect(); return { rect, left: 76, right: 28, top: showComparison.value || props.viewMode === 'elements' ? 62 : 38, bottom: 58, w: rect.width, h: rect.height } }
+function geometry() { const cv = canvas.value; if (!cv) return null; const rect = cv.getBoundingClientRect(); return { rect, left: 68, right: 18, top: showComparison.value || props.viewMode === 'elements' ? 62 : 38, bottom: 58, w: rect.width, h: rect.height } }
 function positionTooltip() {
   const g = geometry(), box = tooltip.value
   if (!g || !box || hover.value === null) return
@@ -131,7 +131,7 @@ function down(e: PointerEvent) {
   canvas.value?.setPointerCapture(e.pointerId)
 }
 function up(e: PointerEvent) { if (!drag.value || e.pointerId !== drag.value.pointerId) return; if (!drag.value.pan) { const dragSpan=Math.abs(drag.value.now-drag.value.start),currentSpan=view.value[1]-view.value[0]; if (dragSpan>currentSpan*.012) { if (drag.value.now>drag.value.start) clampView(drag.value.start,drag.value.now); else { const factor=Math.max(1.2,currentSpan/dragSpan),center=(drag.value.start+drag.value.now)/2; zoom(factor,center) } } } releaseDrag(); draw() }
-function key(e: KeyboardEvent) { if (e.key === '+' || e.key === '=') zoom(.65); else if (e.key === '-') zoom(1.5); else if (e.key === 'Home' || e.key === 'Escape') reset(); else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { const index = nearestNode(spec.value.xs, (view.value[0] + view.value[1]) / 2); hover.value = index === null || !visibleCurves.value.length ? null : Math.max(0, Math.min(spec.value.xs.length - 1, (hover.value ?? index) + (e.key === 'ArrowRight' ? 1 : -1))); hoverSeries.value = visibleCurves.value[0]?.id ?? ''; snapped.value = false; pointer = null } else return; e.preventDefault() }
+function key(e: KeyboardEvent) { if (e.ctrlKey || e.metaKey || e.altKey) return; if (e.key === '+' || e.key === '=') zoom(.65); else if (e.key === '-') zoom(1.5); else if (e.key === 'Home' || e.key === 'Escape') reset(); else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { const index = nearestNode(spec.value.xs, (view.value[0] + view.value[1]) / 2); hover.value = index === null || !visibleCurves.value.length ? null : Math.max(0, Math.min(spec.value.xs.length - 1, (hover.value ?? index) + (e.key === 'ArrowRight' ? 1 : -1))); hoverSeries.value = visibleCurves.value[0]?.id ?? ''; snapped.value = false; pointer = null } else return; e.preventDefault() }
 function toggle(id: string) { hidden.value = hidden.value.includes(id) ? hidden.value.filter(x => x !== id) : [...hidden.value, id] }
 function pngBlob(): Promise<Blob> {
   const cv = canvas.value

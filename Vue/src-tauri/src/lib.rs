@@ -83,6 +83,25 @@ fn open_output_directory(window: tauri::Window, path: String) -> Result<(), Stri
     }
 }
 
+fn normalize_ui_zoom(zoom: f64) -> Result<f64, String> {
+    if !zoom.is_finite() {
+        return Err("缩放比例必须为有效有限数值".into());
+    }
+    Ok((zoom * 100.0).round().clamp(80.0, 150.0) / 100.0)
+}
+
+#[tauri::command]
+fn set_ui_zoom(window: tauri::WebviewWindow, zoom: f64) -> Result<f64, String> {
+    if window.label() != "main" {
+        return Err("仅主窗口可调整界面缩放".into());
+    }
+    let clamped = normalize_ui_zoom(zoom)?;
+    window
+        .set_zoom(clamped)
+        .map_err(|error| format!("界面缩放应用失败：{error}"))?;
+    Ok(clamped)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -95,6 +114,7 @@ pub fn run() {
             greet,
             default_output_directory,
             open_output_directory,
+            set_ui_zoom,
             backend::backend_connect,
             env::bootstrap_python,
             env::use_python_for_env,
@@ -182,5 +202,29 @@ mod tests {
     fn strips_windows_unc_verbatim_prefix() {
         let stripped = super::strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\outputs"));
         assert_eq!(stripped, PathBuf::from(r"\\server\share\outputs"));
+    }
+
+    #[test]
+    fn normalizes_valid_ui_zoom_values() {
+        assert_eq!(super::normalize_ui_zoom(0.8).unwrap(), 0.8);
+        assert_eq!(super::normalize_ui_zoom(1.0).unwrap(), 1.0);
+        assert_eq!(super::normalize_ui_zoom(1.2).unwrap(), 1.2);
+        assert_eq!(super::normalize_ui_zoom(1.5).unwrap(), 1.5);
+    }
+
+    #[test]
+    fn clamps_and_rounds_ui_zoom_values() {
+        assert_eq!(super::normalize_ui_zoom(0.2).unwrap(), 0.8);
+        assert_eq!(super::normalize_ui_zoom(2.5).unwrap(), 1.5);
+        assert_eq!(super::normalize_ui_zoom(1.144).unwrap(), 1.14);
+        assert_eq!(super::normalize_ui_zoom(1.146).unwrap(), 1.15);
+        assert_eq!(super::normalize_ui_zoom(0.794).unwrap(), 0.8);
+    }
+
+    #[test]
+    fn rejects_non_finite_ui_zoom_values() {
+        assert!(super::normalize_ui_zoom(f64::NAN).is_err());
+        assert!(super::normalize_ui_zoom(f64::INFINITY).is_err());
+        assert!(super::normalize_ui_zoom(f64::NEG_INFINITY).is_err());
     }
 }
