@@ -57,17 +57,37 @@ class RealBackend:
         # 避免首次打开页面时引擎状态接口阻塞数秒。
         threading.Thread(target=self._prewarm, daemon=True).start()
 
+    SHUTDOWN_GRACE_SECONDS = 1.5
+
     def shutdown(self):
         with self._lock:
+            if self.__dict__.get('_shutdown_done'): return
+            self.__dict__['_shutdown_done'] = True
             jobs = list(self._jobs.values())
         for job in jobs:
-            if job.get('controller') and job['status'] not in TERMINAL_STATUSES:
-                self.cancel(job['job_id'])
-        deadline = time.monotonic() + 4
+            controller = job.get('controller')
+            if controller and job['status'] not in TERMINAL_STATUSES:
+                try: self.cancel(job['job_id'])
+                except Exception: pass
+        deadline = time.monotonic() + self.SHUTDOWN_GRACE_SECONDS
         while time.monotonic() < deadline:
             if all(job['status'] in TERMINAL_STATUSES for job in jobs): break
             time.sleep(.05)
-        self._persist_session()
+        for job in jobs:
+            controller = job.get('controller')
+            if controller and job['status'] not in TERMINAL_STATUSES:
+                try:
+                    controller.force_close()
+                    self._finish(job['job_id'], 'cancelled', error='服务关闭，已强制清理任务进程树')
+                except Exception as exc:
+                    try: self._finish(job['job_id'], 'failed', error=f'服务关闭清理失败：{exc}')
+                    except Exception: pass
+        for job in jobs:
+            try:
+                for q in list(job.get('subs') or []): q.close()
+            except Exception: pass
+        try: self._persist_session()
+        except Exception: pass
 
     def _prewarm(self) -> None:
         try:

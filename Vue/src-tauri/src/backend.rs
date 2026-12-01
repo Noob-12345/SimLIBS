@@ -12,11 +12,11 @@ mod win {
     use std::ffi::c_void;
     #[repr(C)] #[derive(Default)] struct Basic { process_time:i64, job_time:i64, flags:u32, min_set:usize, max_set:usize, active:u32, affinity:usize, priority:u32, scheduling:u32 }
     #[repr(C)] #[derive(Default)] struct Extended { basic:Basic, io:[u64;6], memory:[usize;4] }
-    #[link(name="kernel32")] extern "system" { fn CreateJobObjectW(a:*const c_void,b:*const u16)->isize; fn SetInformationJobObject(h:isize,c:u32,i:*const c_void,s:u32)->i32; fn AssignProcessToJobObject(h:isize,p:isize)->i32; fn CloseHandle(h:isize)->i32; }
+    #[link(name="kernel32")] extern "system" { fn CreateJobObjectW(a:*const c_void,b:*const u16)->isize; fn SetInformationJobObject(h:isize,c:u32,i:*const c_void,s:u32)->i32; fn AssignProcessToJobObject(h:isize,p:isize)->i32; fn CloseHandle(h:isize)->i32; fn TerminateJobObject(h:isize,exit_code:u32)->i32; }
     #[link(name="bcrypt")] extern "system" { fn BCryptGenRandom(h:isize,b:*mut u8,n:u32,f:u32)->i32; }
     pub fn token()->Result<String,String> { let mut bytes=[0u8;32]; if unsafe{BCryptGenRandom(0,bytes.as_mut_ptr(),32,2)}!=0 {return Err("无法生成会话凭证".into())}; Ok(bytes.iter().map(|b|format!("{b:02x}")).collect()) }
     pub fn attach(child:&std::process::Child)->Result<isize,String> { use std::os::windows::io::AsRawHandle; unsafe { let h=CreateJobObjectW(std::ptr::null(),std::ptr::null()); if h==0{return Err(std::io::Error::last_os_error().to_string())}; let mut info=Extended::default(); info.basic.flags=0x2000; if SetInformationJobObject(h,9,&info as *const _ as *const c_void,std::mem::size_of::<Extended>() as u32)==0 || AssignProcessToJobObject(h,child.as_raw_handle() as isize)==0 {CloseHandle(h);return Err(format!("专属进程树建立失败：{}",std::io::Error::last_os_error()))}; Ok(h) } }
-    pub fn close(h:isize) { if h!=0 {unsafe{CloseHandle(h);}} }
+    pub fn terminate_and_close(h:isize) { if h!=0 {unsafe{TerminateJobObject(h,1);CloseHandle(h);}} }
 }
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -26,9 +26,9 @@ impl Drop for Owned {
             let _=stream.set_write_timeout(Some(Duration::from_millis(300)));
             let _=write!(stream,"POST /api/shutdown HTTP/1.1\r\nHost: {address}\r\nX-SimLIBS-Token: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",self.connection.token);
         }}
-        let deadline=Instant::now()+Duration::from_secs(5);
+        let deadline=Instant::now()+Duration::from_millis(2500);
         while Instant::now()<deadline { if self.child.try_wait().ok().flatten().is_some(){break}; std::thread::sleep(Duration::from_millis(50)); }
-        #[cfg(windows)] win::close(self.job);
+        #[cfg(windows)] win::terminate_and_close(self.job);
         let _=self.child.kill(); let _=self.child.wait(); let _=fs::remove_file(&self.ready);
     }
 }
@@ -131,5 +131,31 @@ mod tests {
         assert!(!startup_evidence(&path).contains("private-token"));
         fs::remove_file(&path).unwrap();
         assert!(startup_evidence(&path).contains("未取得"));
+    }
+
+    #[test]
+    fn shutdown_is_idempotent_for_empty_and_taken_service() {
+        let service=Service::default();
+        shutdown(&service);
+        shutdown(&service);
+        assert!(service.lock().unwrap().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminate_job_object_reaps_owned_short_lived_child() {
+        let mut child=std::process::Command::new("cmd")
+            .args(["/C","ping","127.0.0.1","-n","30"])
+            .spawn()
+            .expect("spawn controlled child");
+        let job=win::attach(&child).expect("attach child to job object");
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while child.try_wait().ok().flatten().is_none() && Instant::now()<deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(child.try_wait().ok().flatten().is_none(), "child should still be running before termination");
+        win::terminate_and_close(job);
+        child.wait().expect("wait for terminated child");
+        assert!(child.try_wait().ok().flatten().is_some(), "terminated child must not remain");
     }
 }

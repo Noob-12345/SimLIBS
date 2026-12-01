@@ -255,12 +255,15 @@ def execute_conversion(sources, target, output, emit, cancelled, manifest_output
     output = Path(output).resolve(); output.mkdir(parents=True, exist_ok=True)
     manifest_root = Path(manifest_output).resolve() if manifest_output is not None else output
     manifest_root.mkdir(parents=True, exist_ok=True)
-    manifest = dict(kind='conversion',target=target,output_dir=str(output),requested=len(sources),merge=bool(merge),files=[],status='running')
+    manifest = dict(kind='conversion',target=target,output_dir=str(output),requested=1 if merge else len(sources),merge=bool(merge),files=[],status='running')
     path = manifest_root / 'manifest.json'; write_json(path, manifest)
     if merge:
         emit('progress',current=0,total=1,current_file=f'合并 {len(sources)} 个文件',completed=0,failed=0,message=f'合并转化 1/1 · {len(sources)} 个文件 → {target.upper()}')
-        try: result = convert_merge(sources, target, output)
-        except Exception as error: result = dict(input_name=','.join(s['name'] for s in sources),status='failed',error=str(error),target=target,merge=True)
+        if cancelled():
+            result = dict(input_name=','.join(s['name'] for s in sources),status='cancelled',error='用户取消，未执行',target=target,merge=True)
+        else:
+            try: result = convert_merge(sources, target, output)
+            except Exception as error: result = dict(input_name=','.join(s['name'] for s in sources),status='failed',error=str(error),target=target,merge=True)
         manifest['files'].append(result); write_json(path, manifest)
         emit('progress',current=1,total=1,current_file=result.get('input_name',''),completed=sum(f.get('status') == 'completed' for f in manifest['files']),failed=sum(f.get('status') == 'failed' for f in manifest['files']),message=f"{result.get('input_name','')}：{result['status']}")
     else:
@@ -271,9 +274,14 @@ def execute_conversion(sources, target, output, emit, cancelled, manifest_output
             except Exception as error: result = dict(input_name=source['name'],input_sha256=source['sha256'],status='failed',error=str(error),target=target)
             manifest['files'].append(result); write_json(path, manifest)
             emit('progress',current=index,total=len(sources),current_file=source['name'],completed=sum(f.get('status') == 'completed' for f in manifest['files']),failed=sum(f.get('status') == 'failed' for f in manifest['files']),message=f'{source["name"]}：{result["status"]}')
-    if len(manifest['files']) < len(sources):
+    if not merge and len(manifest['files']) < len(sources):
         for source in sources[len(manifest['files']):]: manifest['files'].append(dict(input_name=source['name'],input_sha256=source['sha256'],status='cancelled',error='用户取消，未执行'))
     done = sum(f['status']=='completed' for f in manifest['files'])
-    manifest.update(completed=done,failed=sum(f['status']=='failed' for f in manifest['files']),status='cancelled' if cancelled() else 'completed' if done==len(sources) else 'partial' if done else 'failed')
+    expected = 1 if merge else len(sources)
+    if cancelled(): status = 'cancelled'
+    elif done == expected: status = 'completed'
+    elif done: status = 'partial'
+    else: status = 'failed'
+    manifest.update(completed=done,failed=sum(f['status']=='failed' for f in manifest['files']),status=status)
     write_json(path, manifest)
     return str(path)

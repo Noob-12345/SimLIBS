@@ -94,6 +94,16 @@ class BrowserTests(unittest.TestCase):
         selected=select(document,{'start':3,'x':0,'y':[1,2],'unit':'nm'})
         self.assertEqual(selected['curves'][1]['ys'],[7,-8])
 
+    def test_avasoft8_unit_header_and_leading_text_column_are_detected(self):
+        avasoft=(b'Filename-->,a\nMode/Unit-->\nInt.time[ms]-->\nNrOfAverages-->\nSmoothing-->\nPixel\n400,-2\n401,3\n')
+        description=describe(parse(avasoft,'avasoft.csv'))['tables'][0]
+        self.assertEqual(description['recommended_unit'],'pixel');self.assertEqual(description['recommended_x'],0)
+        wavelength=(b'Filename-->,a\nMode/Unit-->\nInt.time[ms]-->\nNrOfAverages-->\nSmoothing-->\nWavelength [nm]\n400,-2\n401,3\n')
+        self.assertEqual(describe(parse(wavelength,'wavelength.csv'))['tables'][0]['recommended_unit'],'nm')
+        leading=parse(b'label,wavelength,intensity\nfoo,400,1\nbar,401,2\n','leading.csv')
+        description=describe(leading)['tables'][0]
+        self.assertEqual(description['recommended_x'],1);self.assertEqual(description['recommended_y'],[2])
+
     def test_xlsx_sheets_shared_strings_limits_and_explicit_columns(self):
         doc=parse(xlsx(),'selected.xlsx');self.assertEqual(len(doc['tables']),2)
         result=select(doc,{'sheet':1,'x':0,'y':[1],'unit':'nm'})

@@ -17,7 +17,7 @@ export interface ReferencePosition {wavelength_nm:number;wavelength_angstrom?:st
 export interface ReferenceGroup {id:string;element:string;species:string;label:string;xs:number[];positions:ReferencePosition[];source:string;sha256:string;original_unit:string;unit:string;count:number;unit_contract?:string;originKind?:'configured'|'user'|'nist';metadata?:Record<string,unknown>}
 interface ImportInfo {
   document:string;name:string;format:string;sha256:string;bytes:number;metadata:Record<string,unknown>
-  tables:{name:string;columns:string[];recommended_start:number;recommended_x:number;recommended_y:number[];preview:{line:number;values:string[]}[]}[]
+  tables:{name:string;columns:string[];recommended_start:number;recommended_x:number;recommended_y:number[];recommended_unit?:AxisUnit;preview:{line:number;values:string[]}[]}[]
   frames:{id:string;label:string;unit:string;nodes:number;curves:string[];metadata:Record<string,unknown>}[]
 }
 export interface ProcessingResult {algorithm:string;curve:string;parameters:Record<string,unknown>;source:{sha256:string;selection:Record<string,unknown>;unit:string};background:number[]|null;corrected:number[]|null;efficiency_corrected:number[]|null;efficiency_diagnostic?:Record<string,unknown>|null;iterations:number;converged:boolean;iteration_limit_reached:boolean;last_change:number|null;peaks:{index:number;x:number;intensity:number;original_intensity:number;corrected_x?:number}[];ridge_count:number;drift_model:{degree:number;coefficients:number[];matched_line_count:number;exp_wl:number[];theo_wl:number[];tolerance:number;max_degree:number;calibration_element?:string;calibration_source?:string;families?:string[];matched_pairs?:{exp_wl:number;theo_wl:number;experimental_intensity?:number;theoretical_intensity?:number;family?:string}[]}|null;corrected_xs:number[]|null;note:string;source_hashes:Record<string,string>;docKey?:string}
@@ -41,9 +41,15 @@ export function docColor(colorIndex:number,curveIndex=0,curveCount=1,dark=false)
 }
 export type ReferenceSource = '' | 'local' | 'nist'
 export type ProcessingStage = 'bg' | 'ec' | 'pf' | 'dc'
+export type SplitMode = 'none' | 'down' | 'left' | 'right'
 export const spectrumBrowser = reactive({
   docs:[] as LoadedDocument[], activeKey:'',
   view:null as [number,number]|null,
+  splitMode:'none' as SplitMode,
+  splitSyncAxis:false,
+  secondaryView:null as [number,number]|null,
+  secondaryDocKeys:[] as string[],
+  secondaryHiddenCurves:{} as Record<string,string[]>,
   // Draft selection fields, always describing the ACTIVE document.
   sheet:'0', start:'1', x:'0', ys:['1'] as string[], unit:'nm' as AxisUnit, duplicates:'error', frame:'', curves:[] as string[],
   referenceSource:'' as ReferenceSource,
@@ -54,6 +60,9 @@ export const spectrumBrowser = reactive({
   elementLoaded:{} as Record<string,('configured'|'nist'|'user')[]>,
   references:[] as ReferenceGroup[], selected:[] as string[], referenceIssues:[] as {file:string;error:string}[], nistPending:false, nistElement:'Fe', nistIssues:[] as {file:string;error:string}[], nistStatus:'', referencePending:false, referenceError:'', nistOk:null as boolean|null,
   addedElements:[] as string[], rememberedSpecies:{} as Record<string,string[]>,configuredIds:[] as string[],configuredLoaded:false,configuredCount:0,
+  // Stable per-element color slots for reference lines; allocated on first use
+  // and reset when the reference library is cleared.
+  elementColorSlots:{} as Record<string,number>,
   referencesExpanded:false,processingExpanded:false,paramsExpanded:false,sidebarCollapsed:false,
   pending:false, importing:false, error:'', notice:'', failedFiles:[] as {name:string;error:string}[],
   userElement:'',userSpecies:'',userUnit:'nm' as AxisUnit,userColumn:'0',
@@ -62,7 +71,9 @@ export const spectrumBrowser = reactive({
   confirmedStages:{bg:false,ec:false,pf:false,dc:false} as Record<ProcessingStage,boolean>,
   focusedStage:null as ProcessingStage|null,
   efficiencyFile:null as {name:string;raw_base64:string;diagnostics?:Record<string,unknown>}|null,
-  processing:{mode:'both',order:'6',epsilon:'0.0001',max_iter:'1000',wavelet:'mexh',scales:'1,2,3,4,5,6,7',neighbor:'2',min_length:'2',threshold:'200',window:'3',drift_correction:false,efficiency_correction:false,calibration_element:'Al',max_degree:'3',tolerance:'0.5'}
+  processing:{mode:'both',order:'6',epsilon:'0.0001',max_iter:'1000',wavelet:'mexh',scales:'1,2,3,4,5,6,7',neighbor:'2',min_length:'2',threshold:'200',window:'3',drift_correction:false,efficiency_correction:false,calibration_element:'Al',max_degree:'3',tolerance:'0.5'},
+  savedProcessing:{mode:'both',order:'6',epsilon:'0.0001',max_iter:'1000',wavelet:'mexh',scales:'1,2,3,4,5,6,7',neighbor:'2',min_length:'2',threshold:'200',window:'3',drift_correction:false,efficiency_correction:false,calibration_element:'Al',max_degree:'3',tolerance:'0.5'},
+  savedEfficiencyFile:null as {name:string;raw_base64:string;diagnostics?:Record<string,unknown>}|null
 })
 export const browserSelectionInfo=computed(()=>spectrumBrowser.docs.find(d=>d.key===spectrumBrowser.activeKey)?.info??null)
 export const activeDocument=computed(()=>spectrumBrowser.docs.find(d=>d.key===spectrumBrowser.activeKey)??null)
@@ -103,7 +114,7 @@ async function browserFiles(files:File[]):Promise<{name:string;bytes:Uint8Array}
 }
 function defaultSelection(info:ImportInfo):Selection{
   const selection:Selection={sheet:'0',start:'1',x:'0',ys:['1'],unit:'nm',duplicates:'error',frame:'',curves:[]}
-  if(info.tables.length){const t=info.tables[0]!;selection.start=String(t.recommended_start);selection.x=String(t.recommended_x);selection.ys=t.recommended_y.map(String)}
+  if(info.tables.length){const t=info.tables[0]!;selection.start=String(t.recommended_start);selection.x=String(t.recommended_x);selection.ys=t.recommended_y.map(String);const unit=t.recommended_unit;if(unit==='nm'||unit==='angstrom'||unit==='um'||unit==='pixel')selection.unit=unit}
   if(info.frames.length){const f=info.frames[0]!;selection.frame=f.id;selection.curves=[f.curves[0]!]}
   return selection
 }
@@ -112,7 +123,7 @@ function loadSelectionDraft(doc:LoadedDocument){
   s.sheet=selection.sheet;s.start=selection.start;s.x=selection.x;s.ys=[...selection.ys];s.unit=selection.unit
   s.duplicates=selection.duplicates;s.frame=selection.frame;s.curves=[...selection.curves]
 }
-export function sheetDefaults(){const t=browserSelectionInfo.value?.tables[Number(spectrumBrowser.sheet)];if(t){spectrumBrowser.start=String(t.recommended_start);spectrumBrowser.x=String(t.recommended_x);spectrumBrowser.ys=t.recommended_y.map(String)}}
+export function sheetDefaults(){const t=browserSelectionInfo.value?.tables[Number(spectrumBrowser.sheet)];if(t){spectrumBrowser.start=String(t.recommended_start);spectrumBrowser.x=String(t.recommended_x);spectrumBrowser.ys=t.recommended_y.map(String);const unit=t.recommended_unit;if(unit==='nm'||unit==='angstrom'||unit==='um'||unit==='pixel')spectrumBrowser.unit=unit}}
 export function frameDefaults(){const f=browserSelectionInfo.value?.frames.find(f=>f.id===spectrumBrowser.frame);if(f)spectrumBrowser.curves=[f.curves[0]!]}
 function snapshot():Selection{const s=spectrumBrowser;return{sheet:s.sheet,start:s.start,x:s.x,ys:[...s.ys],unit:s.unit,duplicates:s.duplicates,frame:s.frame,curves:[...s.curves]}}
 function optionsFrom(selection:Selection,info:ImportInfo){return info.frames.length?{frame:selection.frame,curves:selection.curves,duplicates:selection.duplicates}:{sheet:Number(selection.sheet),start:Number(selection.start),x:Number(selection.x),y:selection.ys.map(Number),unit:selection.unit,duplicates:selection.duplicates}}
@@ -153,7 +164,11 @@ export function toggleDocCurve(key:string,curveId:string){
 export function removeDocument(key:string){
   const s=spectrumBrowser,index=s.docs.findIndex(d=>d.key===key);if(index<0)return
   cancelSpectrum();release(key);s.docs.splice(index,1)
-  if(s.activeKey===key){s.activeKey=s.docs[Math.min(index,s.docs.length-1)]?.key??'';const next=activeDocument.value;if(next)loadSelectionDraft(next)}
+  s.secondaryDocKeys=s.secondaryDocKeys.filter(k=>k!==key)
+  delete s.secondaryHiddenCurves[key]
+  if(s.splitMode!=='none'&&s.secondaryDocKeys.length===0&&s.docs.length>0)s.secondaryDocKeys=[s.docs[0]!.key]
+  if(s.splitMode!=='none'&&s.docs.length===0)s.splitMode='none'
+  if(s.activeKey===key){s.activeKey=s.docs[Math.min(index,s.docs.length-1)]?.key??"";const next=activeDocument.value;if(next)loadSelectionDraft(next)}
   if(s.processingResult?.docKey===key||s.target?.docKey===key)clearProcessing()
   refitView();s.notice='已移除文件；其余文件保留'
 }
@@ -164,6 +179,30 @@ export function clearDocuments(){
   s.docs=[];s.activeKey='';s.view=null;s.enabledStages.bg=false;s.enabledStages.ec=false;s.enabledStages.pf=false;s.enabledStages.dc=false;s.focusedStage=null;clearProcessing();s.failedFiles=[];s.notice='已清空全部文件'
 }
 // Only user events call this function: defaults, commit and rollback never enqueue work.
+// Split panes keep independent file sets, curve visibility and zoom ranges so two
+// spectra can be compared without disturbing the primary pane's state.
+export function setSplitMode(mode:SplitMode){
+  const s=spectrumBrowser
+  if(mode===s.splitMode||mode==='none'){s.splitMode='none';return}
+  if(s.splitMode==='none'){
+    if(s.docs.length>=2){const other=s.docs.find(d=>d.key!==s.activeKey)??s.docs[0]!;s.secondaryDocKeys=[other.key]}
+    else if(s.docs.length===1)s.secondaryDocKeys=[s.docs[0]!.key]
+    s.secondaryView=s.splitSyncAxis&&s.view?[...s.view]:null
+  }
+  s.splitMode=mode
+}
+export function toggleSplitSyncAxis(){const s=spectrumBrowser;s.splitSyncAxis=!s.splitSyncAxis;if(s.splitSyncAxis&&s.view)s.secondaryView=[...s.view]}
+export function toggleSecondaryDocument(key:string){const s=spectrumBrowser,i=s.secondaryDocKeys.indexOf(key);if(i>=0){if(s.secondaryDocKeys.length>1)s.secondaryDocKeys.splice(i,1)}else s.secondaryDocKeys.push(key)}
+export function toggleSecondaryCurve(key:string,curveId:string){const s=spectrumBrowser,list=s.secondaryHiddenCurves[key]??[],next=list.includes(curveId)?list.filter(v=>v!==curveId):[...list,curveId];s.secondaryHiddenCurves[key]=next}
+export function swapSplitPanes(){
+  const s=spectrumBrowser,primaryKeys=s.docs.filter(d=>d.visible).map(d=>d.key)
+  s.docs.forEach(d=>{d.visible=s.secondaryDocKeys.includes(d.key)})
+  s.secondaryDocKeys=primaryKeys
+  const hidden={} as Record<string,string[]>
+  for(const [key,list] of Object.entries(s.secondaryHiddenCurves)){const doc=s.docs.find(d=>d.key===key);if(doc){hidden[key]=doc.hiddenCurves;doc.hiddenCurves=list}}
+  s.secondaryHiddenCurves=hidden
+  const tmp=s.view;s.view=s.secondaryView;s.secondaryView=tmp
+}
 export function updateSpectrumSelection(patch:Partial<Selection>){
   const s=spectrumBrowser;if(s.importing||!browserSelectionInfo.value)return
   Object.assign(s,patch)
@@ -280,6 +319,26 @@ export async function loadNistReferences(element=spectrumBrowser.nistElement){
   }catch(error){if(id===referenceRevision&&!signal.aborted){s.referenceError=String(error instanceof Error?error.message:error);s.nistOk=false;finishOperation(operation,'failed',{error:s.referenceError,detail:`NIST ${element} 加载失败`})}}finally{if(id===referenceRevision)s.nistPending=false}
 }
 export function clearReferences(){cancelReferences();const s=spectrumBrowser;s.references=[];s.selected=[];s.addedElements=[];s.rememberedSpecies={};s.elementLoaded={};s.configuredIds=[];s.configuredLoaded=false;s.configuredCount=0;s.referenceError='';s.referenceIssues=[];s.nistIssues=[];s.nistStatus='';s.nistOk=null;s.referenceSource=''}
+// High-contrast reference palette. The first 16 elements get widely separated
+// hues; beyond that, golden-angle stepping never repeats a nearby hue.
+const REFERENCE_ELEMENT_HUES=[210,14,142,282,340,184,42,252,98,312,0,164,228,72,268,28]
+function hexHsl(hex:string){const m=/^#([0-9a-f]{6})$/i.exec(hex.trim());if(!m)return{h:210,s:60,l:40};const n=parseInt(m[1]!,16),r=(n>>16&255)/255,g=(n>>8&255)/255,b=(n&255)/255,max=Math.max(r,g,b),min=Math.min(r,g,b),d=max-min;let h=0;if(d){if(max===r)h=((g-b)/d+6)%6;else if(max===g)h=(b-r)/d+2;else h=(r-g)/d+4;h*=60}const l=(max+min)/2,s=d===0?0:d/(1-Math.abs(2*l-1));return{h,s:s*100,l:l*100}}
+function romanStage(species:string){const table:Record<string,number>={I:1,II:2,III:3,IV:4,V:5,VI:6,VII:7,VIII:8,IX:9,X:10};const key=(/^\s*([IVX]+)\s*$/i.exec(species)?.[1]??'').toUpperCase();return (table[key]??1)-1}
+function ensureElementSlot(element:string){const slots=spectrumBrowser.elementColorSlots;if(!(element in slots))slots[element]=Object.keys(slots).length;return slots[element]!}
+export function referenceElementColor(element:string,dark=false):string{
+  const slot=ensureElementSlot(element)
+  const hue=slot<REFERENCE_ELEMENT_HUES.length?REFERENCE_ELEMENT_HUES[slot]:(210+slot*137.508)%360
+  const saturation=slot<REFERENCE_ELEMENT_HUES.length?68+(slot%3):72
+  const light=dark?66:40
+  return 'hsl('+hue.toFixed(1)+' '+saturation+'% '+light+'%)'
+}
+export function referenceGroupColor(group:Pick<ReferenceGroup,'element'|'species'>,dark=false):string{
+  const base=hexHsl(referenceElementColor(group.element,dark))
+  const idx=romanStage(group.species)
+  const hue=(base.h+idx*12)%360
+  const light=Math.max(28,Math.min(78,(dark?64:39)+idx*4))
+  return 'hsl('+hue.toFixed(0)+' '+base.s.toFixed(0)+'% '+light.toFixed(0)+'%)'
+}
 function referenceKey(g:ReferenceGroup){return JSON.stringify([g.originKind,g.source,g.element,g.species,g.original_unit,g.originKind==='user'?g.sha256:''])}
 export function addReferenceElement(element:string){
   const s=spectrumBrowser
@@ -318,6 +377,27 @@ export function resetProcessingStage(stage:ProcessingStage){
   else if(stage==='pf'){p.wavelet='mexh';p.scales='1,2,3,4,5,6,7';p.neighbor='2';p.min_length='2';p.threshold='200';p.window='3'}
   else if(stage==='dc'){p.calibration_element='Al';p.max_degree='3';p.tolerance='0.5'}
 }
+export function commitProcessingStage(stage:ProcessingStage){
+  const p=spectrumBrowser.processing,saved=spectrumBrowser.savedProcessing
+  if(stage==='bg')Object.assign(saved,{order:p.order,max_iter:p.max_iter,epsilon:p.epsilon})
+  else if(stage==='ec')spectrumBrowser.savedEfficiencyFile=spectrumBrowser.efficiencyFile
+  else if(stage==='pf')Object.assign(saved,{wavelet:p.wavelet,scales:p.scales,neighbor:p.neighbor,min_length:p.min_length,threshold:p.threshold,window:p.window})
+  else if(stage==='dc')Object.assign(saved,{calibration_element:p.calibration_element,max_degree:p.max_degree,tolerance:p.tolerance})
+}
+export function revertProcessingStage(stage:ProcessingStage){
+  const p=spectrumBrowser.processing,saved=spectrumBrowser.savedProcessing
+  if(stage==='bg')Object.assign(p,{order:saved.order,max_iter:saved.max_iter,epsilon:saved.epsilon})
+  else if(stage==='ec')spectrumBrowser.efficiencyFile=spectrumBrowser.savedEfficiencyFile
+  else if(stage==='pf')Object.assign(p,{wavelet:saved.wavelet,scales:saved.scales,neighbor:saved.neighbor,min_length:saved.min_length,threshold:saved.threshold,window:saved.window})
+  else if(stage==='dc')Object.assign(p,{calibration_element:saved.calibration_element,max_degree:saved.max_degree,tolerance:saved.tolerance})
+}
+export function isProcessingStageDirty(stage:ProcessingStage):boolean{
+  const p=spectrumBrowser.processing,saved=spectrumBrowser.savedProcessing
+  if(stage==='bg')return p.order!==saved.order||p.max_iter!==saved.max_iter||p.epsilon!==saved.epsilon
+  if(stage==='ec'){const current=spectrumBrowser.efficiencyFile,effective=spectrumBrowser.savedEfficiencyFile;return (current??null)!==(effective??null)}
+  if(stage==='pf')return p.wavelet!==saved.wavelet||p.scales!==saved.scales||p.neighbor!==saved.neighbor||p.min_length!==saved.min_length||p.threshold!==saved.threshold||p.window!==saved.window
+  return p.calibration_element!==saved.calibration_element||p.max_degree!==saved.max_degree||p.tolerance!==saved.tolerance
+}
 export function setProcessingTarget(value:string){
   const s=spectrumBrowser,split=value.indexOf(':')
   if(split<=0)return
@@ -325,7 +405,7 @@ export function setProcessingTarget(value:string){
   if(!s.docs.some(d=>d.key===docKey))return
   if(s.target?.docKey!==docKey||s.target.curve!==curve){s.target={docKey,curve};clearProcessing()}
 }
-export function processingParameters(){const s=spectrumBrowser,p=spectrumBrowser.processing;return{mode:p.mode,order:Number(p.order),epsilon:Number(p.epsilon),max_iter:Number(p.max_iter),wavelet:p.wavelet,scales:p.scales.split(/[ ,;]+/).filter(Boolean).map(Number),neighbor:Number(p.neighbor),min_length:Number(p.min_length),threshold:Number(p.threshold),window:Number(p.window),drift_correction:p.drift_correction,calibration_element:p.calibration_element.trim()||'Al',max_degree:Number(p.max_degree),tolerance:Number(p.tolerance),efficiency_correction:p.efficiency_correction===true,efficiency_snapshot:p.efficiency_correction===true?s.efficiencyFile:undefined}}
+export function processingParameters(){const s=spectrumBrowser,p=s.savedProcessing;return{mode:p.mode,order:Number(p.order),epsilon:Number(p.epsilon),max_iter:Number(p.max_iter),wavelet:p.wavelet,scales:p.scales.split(/[ ,;]+/).filter(Boolean).map(Number),neighbor:Number(p.neighbor),min_length:Number(p.min_length),threshold:Number(p.threshold),window:Number(p.window),drift_correction:p.drift_correction,calibration_element:p.calibration_element.trim()||'Al',max_degree:Number(p.max_degree),tolerance:Number(p.tolerance),efficiency_correction:p.efficiency_correction===true,efficiency_snapshot:p.efficiency_correction===true?s.savedEfficiencyFile:undefined}}
 export async function runProcessing(){
   const s=spectrumBrowser,doc=s.docs.find(d=>d.key===s.target?.docKey)
   if(!doc||!s.target)return

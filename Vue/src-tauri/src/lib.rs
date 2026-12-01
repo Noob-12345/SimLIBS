@@ -110,6 +110,13 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                if let Some(state) = window.app_handle().try_state::<backend::Service>() {
+                    backend::shutdown(state.inner());
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             greet,
             default_output_directory,
@@ -122,7 +129,11 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
-        .run(|app, event| {if matches!(event, tauri::RunEvent::Exit) {backend::shutdown(app.state::<backend::Service>().inner());}});
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) || matches!(event, tauri::RunEvent::ExitRequested { .. }) {
+                backend::shutdown(app.state::<backend::Service>().inner());
+            }
+        });
 }
 
 #[cfg(test)]

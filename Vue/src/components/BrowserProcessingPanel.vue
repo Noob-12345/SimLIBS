@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, reactive, ref, useId, watch } from 'vue'
+import { computed, nextTick, reactive, ref, useId, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
 import { isTauri } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -11,36 +11,34 @@ import {
   cancelProcessing,
   clearProcessing,
   setProcessingTarget,
-  processingParameters,
   resetProcessingStage,
+  commitProcessingStage,
+  revertProcessingStage,
+  isProcessingStageDirty,
   type ProcessingStage
 } from '../lib/spectrumBrowser'
 
 const STAGES: readonly ProcessingStage[] = ['bg', 'ec', 'pf', 'dc']
-const STAGE_META: Record<ProcessingStage, { code: string; label: string; title: string; caption: string }> = {
+const STAGE_META: Record<ProcessingStage, { code: string; label: string; title: string }> = {
   bg: {
     code: 'BG',
     label: '去背景',
     title: '去背景参数',
-    caption: '交替削峰基线估计 · 默认 6 阶 / 1000 次 / ε=1e-4'
   },
   ec: {
     code: 'EC',
     label: '效率校正',
     title: '效率校正参数',
-    caption: '真实强度 = 测量强度 / η(λ)，超界端点延伸（η > 0）'
   },
   pf: {
     code: 'PF',
     label: '小波寻峰',
     title: '小波寻峰参数',
-    caption: '连续小波脊线寻峰 · 尺度/邻域/窗口均按样本点解释'
   },
   dc: {
     code: 'DC',
     label: '漂移校正',
     title: '漂移校正参数',
-    caption: '谱线库多项式漂移校准 · 优先参考元素，不足回退有效族'
   }
 }
 
@@ -81,23 +79,31 @@ const rows = computed(() => result.value?.peaks.slice(page.value * pageSize, (pa
 // colon always splits it because document keys are uuid hex without colons.
 const targetOptions = computed(() => state.docs.flatMap(doc => doc.spectrum.curves.map(c => ({ value: doc.key + ':' + c.id, label: doc.name + ' · ' + c.label }))))
 const targetValue = computed(() => state.target ? state.target.docKey + ':' + state.target.curve : '')
-const resultDoc = computed(() => state.docs.find(d => d.key === result.value?.docKey))
 const resultOrphan = computed(() => !!result.value && !!result.value.docKey && !state.docs.some(d => d.key === result.value!.docKey))
 
-function canonical(value: Record<string, unknown>) {
-  const p = { ...value }
-  if (Array.isArray(p.scales)) p.scales = [...new Set(p.scales)].sort((a, b) => Number(a) - Number(b))
-  const drift = p.drift_correction === true
-  const hasBg = p.mode === 'background' || p.mode === 'both'
-  const hasPf = p.mode === 'peaks' || p.mode === 'both'
-  if (!drift) { delete p.max_degree; delete p.tolerance; delete p.calibration_element }
-  if (!hasBg) { delete p.order; delete p.epsilon; delete p.max_iter }
-  if (!hasPf && !drift) { delete p.wavelet; delete p.scales; delete p.neighbor; delete p.min_length; delete p.threshold; delete p.window }
-  if (p.efficiency_correction !== true) delete p.efficiency_snapshot
-  return JSON.stringify(Object.fromEntries(Object.entries(p).sort(([a], [b]) => a.localeCompare(b))))
+const hasUnsavedChanges = computed(() => STAGES.some(stage => isCommitted(stage) && isProcessingStageDirty(stage)))
+
+function formatEps(value: string): string {
+  const number = Number(value.trim())
+  if (!value.trim() || !Number.isFinite(number)) return value
+  if (number === 0) return '0'
+  const [mantissa, exponent] = number.toExponential().split('e')
+  return `${Number(mantissa)}e${Number(exponent)}`
 }
 
-const stale = computed(() => committedCount.value > 0 && !!result.value && canonical(processingParameters()) !== canonical(result.value.parameters))
+function stageCaption(stage: ProcessingStage): string {
+  const effective = isPendingSetup(stage) ? state.processing : state.savedProcessing
+  if (stage === 'bg') {
+    return `交替削峰基线估计 · ${effective.order} 阶 / ${effective.max_iter} 次 / ε=${formatEps(effective.epsilon)}`
+}
+  if (stage === 'ec') {
+    return `真实强度 = 测量强度 / η(λ) · ${state.savedEfficiencyFile?.name ?? '未选择标定文件'}`
+}
+  if (stage === 'pf') {
+    return `连续小波寻峰 · ${effective.wavelet} / 尺度 ${effective.scales} / 邻域 ${effective.neighbor} / 最短 ${effective.min_length} / 阈值 ${effective.threshold} / 窗口 ${effective.window}`
+}
+  return `谱线库多项式漂移校准 · ${effective.calibration_element || 'Al'} / ≤${effective.max_degree} 阶 / 容差 ±${effective.tolerance} nm`
+}
 const wavelets = ['mexh', 'morl', 'gaus1', 'gaus2'].map(value => ({ value, label: value }))
 const efficiencyDiagnostic = computed(() => state.processingResult?.efficiency_diagnostic)
 const views = computed(() => [
@@ -160,8 +166,11 @@ function syncCommittedFlags() {
   const bg = isCommitted('bg')
   const pf = isCommitted('pf')
   state.processing.mode = bg && pf ? 'both' : bg ? 'background' : pf ? 'peaks' : 'none'
+  state.savedProcessing.mode = state.processing.mode
   state.processing.efficiency_correction = isCommitted('ec')
+  state.savedProcessing.efficiency_correction = state.processing.efficiency_correction
   state.processing.drift_correction = isCommitted('dc')
+  state.savedProcessing.drift_correction = state.processing.drift_correction
 }
 
 async function run() {
@@ -195,6 +204,22 @@ function autoRun() {
   void run()
 }
 
+function saveStage(stage: ProcessingStage) {
+  const issue = validateStage(stage)
+  if (issue) {
+    stageErrors[stage] = issue
+    return
+  }
+  commitProcessingStage(stage)
+  stageErrors[stage] = ''
+  autoRun()
+}
+
+function revertStage(stage: ProcessingStage) {
+  revertProcessingStage(stage)
+  stageErrors[stage] = ''
+}
+
 function isReducedMotionPreferred(): boolean {
   return document.documentElement.dataset.reducedMotion === 'true' || window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
@@ -222,8 +247,6 @@ function toggleStage(stage: ProcessingStage) {
       return
     }
     if (wasCommitted) {
-      clearTimeout(paramTimer)
-      autoRun()
     }
     return
   }
@@ -238,7 +261,6 @@ function toggleStage(stage: ProcessingStage) {
     return
   }
 
-  clearTimeout(paramTimer)
   autoRun()
 }
 
@@ -252,7 +274,7 @@ function confirmStage(stage: ProcessingStage) {
   stageErrors[stage] = ''
   state.confirmedStages[stage] = true
   if (state.focusedStage === stage) state.focusedStage = null
-  clearTimeout(paramTimer)
+  commitProcessingStage(stage)
   autoRun()
 }
 
@@ -268,11 +290,9 @@ function resetStage(stage: ProcessingStage) {
   stageErrors[stage] = ''
   if (isCommitted(stage)) {
     if (stage === 'ec') {
-      stageErrors.ec = '已清除效率标定文件，请重新选择 CSV / XLSX 标定文件'
       return
     }
-    clearTimeout(paramTimer)
-    autoRun()
+    return
   }
 }
 
@@ -282,10 +302,7 @@ async function applyEfficiencyBytes(name: string, bytes: Uint8Array) {
   }
   state.efficiencyFile = { name, raw_base64: encodeBase64(bytes) }
   stageErrors.ec = ''
-  if (isCommitted('ec')) {
-    clearTimeout(paramTimer)
-    autoRun()
-  } else if (isPendingSetup('ec')) {
+  if (isPendingSetup('ec')) {
     await nextTick()
     ecConfirmBtn.value?.focus({ preventScroll: true })
   }
@@ -338,30 +355,17 @@ function clearEfficiencyFile() {
 function onTargetChange(value: string) {
   setProcessingTarget(value)
   if (committedCount.value > 0) {
-    clearTimeout(paramTimer)
     autoRun()
   }
 }
 
-// Per-stage debounced auto-run: edits inside a pending-setup stage never trigger backend runs,
-// and committed stages continue updating smoothly without leaking unconfirmed stages.
-let paramTimer: ReturnType<typeof setTimeout> | undefined
-function scheduleCommittedEdit(stage: ProcessingStage) {
-  stageErrors[stage] = ''
-  if (!isCommitted(stage)) return
-  clearTimeout(paramTimer)
-  paramTimer = setTimeout(() => autoRun(), 700)
-}
-
-watch(() => [state.processing.order, state.processing.max_iter, state.processing.epsilon], () => scheduleCommittedEdit('bg'), { flush: 'sync' })
+watch(() => [state.processing.order, state.processing.max_iter, state.processing.epsilon], () => { stageErrors.bg = '' }, { flush: 'sync' })
 watch(
   () => [state.processing.wavelet, state.processing.scales, state.processing.neighbor, state.processing.min_length, state.processing.threshold, state.processing.window],
-  () => scheduleCommittedEdit('pf'),
+  () => { stageErrors.pf = '' },
   { flush: 'sync' }
 )
-watch(() => [state.processing.calibration_element, state.processing.max_degree, state.processing.tolerance], () => scheduleCommittedEdit('dc'), { flush: 'sync' })
-
-onUnmounted(() => clearTimeout(paramTimer))
+watch(() => [state.processing.calibration_element, state.processing.max_degree, state.processing.tolerance], () => { stageErrors.dc = '' }, { flush: 'sync' })
 </script>
 <template>
   <section class="panel processing-panel">
@@ -435,10 +439,11 @@ onUnmounted(() => clearTimeout(paramTimer))
                     <strong>{{ STAGE_META[stage].title }}</strong>
                   </div>
                   <span v-if="isPendingSetup(stage)" class="pending-tag">首次使用 · 请确认</span>
+                  <span v-else-if="isCommitted(stage) && isProcessingStageDirty(stage)" class="stage-unsaved-tag">未保存</span>
                   <button v-else type="button" class="stage-reset-link" :disabled="state.processingPending" @click="resetStage(stage)">恢复默认</button>
                 </header>
 
-                <p class="stage-caption">{{ STAGE_META[stage].caption }}</p>
+                <p class="stage-caption">{{ stageCaption(stage) }}</p>
 
                 <div class="stage-fields">
                   <template v-if="stage === 'bg'">
@@ -517,6 +522,11 @@ onUnmounted(() => clearTimeout(paramTimer))
                     <span>确认并应用</span>
                   </button>
                 </footer>
+                <footer v-else-if="isCommitted(stage) && isProcessingStageDirty(stage)" class="stage-confirm-bar stage-save-bar">
+                  <button type="button" class="stage-reset-link stage-confirm-reset" :disabled="state.processingPending" @click="resetStage(stage)">恢复默认</button>
+                  <button type="button" class="btn sm stage-undo-btn" :disabled="state.processingPending" @click="revertStage(stage)">撤销修改</button>
+                  <button type="button" class="btn sm stage-confirm-btn" :disabled="state.processingPending" @click="saveStage(stage)">保存并应用</button>
+                </footer>
               </article>
             </fieldset>
           </div>
@@ -531,15 +541,7 @@ onUnmounted(() => clearTimeout(paramTimer))
 
         <template v-if="result">
           <ChoiceSelect v-model="state.processingView" label="主图／概览显示" :options="views" />
-          <p class="hint">
-            {{ resultDoc?.name ?? '已移除文件' }}
-            <span v-if="isCommitted('pf')"> · {{ result.peaks.length }} 个峰</span>
-            <span v-if="result.iterations && isCommitted('bg')"> · 背景 {{ result.iterations }} 次迭代</span>
-            <span v-if="result.iteration_limit_reached">（已到上限，未收敛）</span>
-            <span v-else-if="result.iterations && isCommitted('bg')">（面积停止条件已满足，不代表逐点收敛）</span>
-            <span v-if="result.drift_model"> · 漂移校正匹配 {{ result.drift_model.matched_line_count }} 条 · 阶数 {{ result.drift_model.degree }}</span>
-          </p>
-          <p v-if="stale" class="hint">参数已编辑；将自动重新处理。</p>
+          <p v-if="hasUnsavedChanges" class="hint">有未保存的参数修改，点击对应卡片「保存并应用」后生效。</p>
           <p v-if="resultOrphan" class="hint">所属文件已移除；结果仅保留显示，重新选择曲线后更新。</p>
           <details>
             <summary>{{ !isCommitted('pf') && isCommitted('dc') ? '漂移校正诊断与处理来源' : '峰表与处理来源' }}</summary>
@@ -690,6 +692,10 @@ onUnmounted(() => clearTimeout(paramTimer))
 .stage-cancel-btn{min-height:28px;padding:3px 9px;font-size:11px}
 .stage-confirm-btn{min-height:28px;padding:3px 10px;font-size:11px;font-weight:600;gap:4px;background:var(--stage-color);border-color:var(--stage-color);color:#fff}
 .stage-confirm-btn:hover:not(:disabled){background:var(--stage-color);border-color:var(--stage-color);filter:brightness(1.06)}
+:root[data-theme=dark] .stage-confirm-btn{color:#11151c}
+.stage-unsaved-tag{font-size:10px;font-weight:600;padding:2px 6px;border-radius:999px;color:var(--bad);background:color-mix(in srgb,var(--bad) 13%,var(--panel));border:1px solid color-mix(in srgb,var(--bad) 28%,var(--border));white-space:nowrap}
+.stage-save-bar{margin-top:10px;padding-top:9px;border-top:1px dashed color-mix(in srgb,var(--stage-color) 38%,var(--border))}
+.stage-undo-btn{min-height:28px;padding:3px 10px;font-size:11px;background:var(--panel-soft);color:var(--text);border:1px solid var(--border)}
 :root[data-theme=dark] .stage-confirm-btn{color:#11151c}
 
 .processing-actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}

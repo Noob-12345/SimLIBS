@@ -82,6 +82,22 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(header[26],'c25');self.assertEqual(header[27],'c26')
         self.assertEqual([r[1] for r in tables[0]['rows']][6][27],'26.0')
 
+    def test_merge_execute_conversion_completed_and_cancel(self):
+        a=source(name='a.csv');b=source(raw=b'wave,c\n400,5\n401,6\n',name='b.csv',options={'start':2,'x':0,'y':[1],'unit':'nm'})
+        with tempfile.TemporaryDirectory() as temp:
+            output=Path(temp)/'output';manifest_dir=Path(temp)/'manifest';events=[]
+            manifest=execute_conversion([a,b],'csv',output,lambda *a,**k:events.append((a,k)),lambda:False,manifest_output=manifest_dir,merge=True)
+            m=json.loads(Path(manifest).read_text(encoding='utf-8'))
+            self.assertEqual(m['status'],'completed');self.assertEqual(m['requested'],1);self.assertEqual(len(m['files']),1)
+            self.assertEqual(m['files'][0]['status'],'completed');self.assertNotIn('cancelled',[f['status'] for f in m['files']])
+            self.assertEqual([p.suffix for p in output.iterdir()],['.csv']);self.assertEqual([p.suffix for p in output.iterdir() if p.suffix=='.json'],[])
+            progress=[event for event in events if event[0][0]=='progress'];self.assertEqual([item[1]['total'] for item in progress],[1,1])
+        with tempfile.TemporaryDirectory() as temp:
+            manifest=execute_conversion([a,b],'csv',Path(temp)/'output',lambda *a,**k:None,lambda:True,manifest_output=Path(temp)/'manifest',merge=True)
+            m=json.loads(Path(manifest).read_text(encoding='utf-8'))
+            self.assertEqual(m['status'],'cancelled');self.assertEqual(len(m['files']),1);self.assertEqual(m['files'][0]['status'],'cancelled')
+            self.assertEqual(m['files'][0]['error'],'用户取消，未执行')
+
     def test_binary_original_profiles_roundtrip_and_unsupported_fail(self):
         from simlibs_ui.spectrum_sif import decode
         if not REF.exists():self.skipTest('public fixtures unavailable')

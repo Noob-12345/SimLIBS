@@ -124,16 +124,17 @@ def _describe(table):
     columns=[(header[i].strip() if header and i<len(header) and str(header[i]).strip() else '列'+str(i+1)) for i in range(width)]
     recommended_unit='nm'
     for line,row in body:
-        label=str(row[0]).strip().lower().replace(' ','') if row else ''
-        if label in ('Wavelength[nm]','Wavelength','Pixel'):
-            recommended_unit='pixel' if label=='Pixel' else 'nm';break
+        if not row: continue
+        label=str(row[0]).strip().lower().replace('[','(').replace(']',')').replace(' ','')
+        if label in ('wavelength(nm)','wavelength','pixel'):
+            recommended_unit='pixel' if label=='pixel' else 'nm';break
     def finite(row,indices):
         return len(indices) and all(i<len(row) and _number(row[i]) is not None for i in indices)
     def next_body(idx):
         for line,row in body[idx+1:]:
             if row and not _row_blank(row):return row
         return None
-    recommended_start=None;recommended_y=[]
+    recommended_start=None;recommended_x=0;recommended_y=[]
     for idx,(line,row) in enumerate(body):
         if not row or _row_blank(row):continue
         if filename_row is not None:
@@ -148,9 +149,9 @@ def _describe(table):
         if not ycols:continue
         nxt=next_body(idx)
         if nxt is None or finite(nxt,[xc]+ycols):
-            recommended_start=line;recommended_y=ycols[:16];break
+            recommended_start=line;recommended_x=xc;recommended_y=ycols[:16];break
     converted=table.get('conversion')
-    return dict(name=table['name'],columns=columns,recommended_start=recommended_start or 1,recommended_x=0 if recommended_y or not width else 0,
+    return dict(name=table['name'],columns=columns,recommended_start=recommended_start or 1,recommended_x=recommended_x,
                 recommended_y=recommended_y or ([1] if width>1 else []),recommended_unit=recommended_unit,
                 preview=[dict(line=n,values=r) for n,r in rows[:12]])
 def parse(data,name):
