@@ -247,7 +247,7 @@ class Handler(BaseHTTPRequestHandler):
                 req=ConversionRequest.from_api(body)
                 try:sources=SPECTRUM_BROWSER.conversion_snapshot(req.documents)
                 except ValueError as error:raise ApiError(400,str(error),'conversion_input') from error
-                self._json({'job_id':BACKEND.start_convert(sources,req.target)})
+                self._json({'job_id':BACKEND.start_convert(sources,req.target,req.merge)})
             elif len(parts) == 4 and parts[1] == "jobs" and parts[3] == "cancel":
                 ok = BACKEND.cancel(parts[2])
                 self._json({"cancelled": bool(ok)})

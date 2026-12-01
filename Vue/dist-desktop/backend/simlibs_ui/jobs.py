@@ -91,6 +91,9 @@ class JobController:
         if kind == 'convert':
             from .spectrum_conversion import MAX_FILES, target_format, validate_measurement
             target_format(payload.get('target'))
+            merge = bool(payload.get('merge'))
+            if merge and payload.get('target') not in ('csv', 'xlsx'):
+                raise ValueError('多文件合并转化仅支持 CSV 或 XLSX 格式')
             sources=payload.get('sources')
             if not isinstance(sources,list) or not 1<=len(sources)<=MAX_FILES:raise ValueError('转换需选择1 到 100 个文件')
             for source in sources:validate_measurement(source['measurement'])

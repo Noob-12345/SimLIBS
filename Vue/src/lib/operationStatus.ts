@@ -4,7 +4,7 @@ export type OperationKind = 'import' | 'selection' | 'reference-local' | 'refere
 export type OperationState = 'running' | 'completed' | 'failed' | 'cancelled'
 export interface OperationRecord {
   id: string; kind: OperationKind; state: OperationState; label: string; detail?: string
-  count?: number; element?: string; target?: string; progress?: number; error?: string
+  count?: number; element?: string; target?: string; merge?: boolean; progress?: number; error?: string
   startedAt: number; endedAt?: number
 }
 export const operations = reactive<OperationRecord[]>([])

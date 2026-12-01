@@ -363,14 +363,16 @@ class RealBackend:
         summary = f'{axis} {req.start:g}→{req.end:g} · {req.frames} 帧 · {req.params.summary()} · {comp_txt}'
         return self._launch('扫描动画', 'scan', payload, summary, settings=settings)
 
-    def start_convert(self, sources, target):
+    def start_convert(self, sources, target, merge=False):
         from backend_api import MAX_CONVERSION_FILES
         if not isinstance(sources, list) or not 1 <= len(sources) <= MAX_CONVERSION_FILES:
             raise ApiError(400, '转换需选择1 到 100 个已打开文件', 'validation')
         from simlibs_ui.spectrum_conversion import target_format
         target_format(target)
-        summary=f'文件转化 · {len(sources)} 个文件 → {target.upper()}'
-        return self._launch('文件转化', 'convert', {'sources':sources,'target':target}, summary, settings=self._settings)
+        if merge and target not in ('csv', 'xlsx'):
+            raise ApiError(400, '多文件合并转化仅支持 CSV 或 XLSX 格式', 'validation')
+        summary=f'文件转化 · {len(sources)} 个文件 → {target.upper()}' if not merge else f'文件转化 · 合并 {len(sources)} 个文件 → 1 个 {target.upper()}'
+        return self._launch('文件转化', 'convert', {'sources':sources,'target':target,'merge':bool(merge)}, summary, settings=self._settings)
 
     def _launch(self, kind_label: str, worker_kind: str, payload: Dict[str, Any], summary: str, *, settings=None) -> str:
         from simlibs_ui.jobs import JobController

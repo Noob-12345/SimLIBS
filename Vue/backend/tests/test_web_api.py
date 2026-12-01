@@ -15,6 +15,12 @@ class WebAPITests(unittest.TestCase):
     def test_display_budget_is_separate_from_physical_limit(self):
         self.assertEqual(backend_api.MAX_PREVIEW_POINTS,200000)
         self.assertEqual(backend_api.MAX_SINGLE_POINTS,200000)
+    def test_conversion_request_whitelist_merge_and_target(self):
+        req=backend_api.ConversionRequest.from_api({'documents':['a'*32],'target':'csv','merge':True})
+        self.assertEqual(req.merge,True)
+        with self.assertRaises(backend_api.ApiError):backend_api.ConversionRequest.from_api({'documents':['a'*32],'target':'raw8','merge':True})
+        with self.assertRaises(backend_api.ApiError):backend_api.ConversionRequest.from_api({'documents':['a'*32],'target':'csv','merge':'yes'})
+        with self.assertRaises(backend_api.ApiError):backend_api.ConversionRequest.from_api({'documents':['a'*32],'target':'csv','extra':1})
 
     def test_flux_defaults_validation_and_three_operations_forwarding(self):
         base={'te':1.,'ne':1e17,'resolution':1000,'low_w':650.,'up_w':660.,'max_ion_charge':2,'mode':'static'}

@@ -107,17 +107,52 @@ def _number(value):
     return out if math.isfinite(out) else None
 
 
+def _row_blank(row):
+    return not any(str(v).strip() for v in row)
+
+
 def _describe(table):
-    rows=table['rows'];header=None;start=None;width=max((len(r) for _,r in rows if r and not r[0].strip().startswith(('#','//'))),default=0)
-    for line,row in rows:
-        if sum(_number(v) is not None for v in row)>=2:start=line;break
-        if row and not (row[0].strip().startswith(('#','//'))):header=row
-    columns=[(header[i].strip() if header and i<len(header) and header[i].strip() else '列 '+str(i+1)) for i in range(width)]
+    """Adaptive table description: AvaSoft 8's 6-row metadata header must not be mistaken for data."""
+    rows=table['rows']
+    body=[(line,row) for line,row in rows if not (row and str(row[0]).lstrip().startswith(('#','//')))]
+    width=max((len(r) for _,r in body if r and not _row_blank(r)),default=0)
+    header=None;filename_row=None
+    for line,row in body:
+        if row and str(row[0]).strip()=='Filename-->':filename_row=row;break
+        if header is None and row and not _row_blank(row) and any(_number(v) is None and str(v).strip() for v in row):header=row
+    if filename_row is not None:header=filename_row
+    columns=[(header[i].strip() if header and i<len(header) and str(header[i]).strip() else '列'+str(i+1)) for i in range(width)]
+    recommended_unit='nm'
+    for line,row in body:
+        label=str(row[0]).strip().lower().replace(' ','') if row else ''
+        if label in ('Wavelength[nm]','Wavelength','Pixel'):
+            recommended_unit='pixel' if label=='Pixel' else 'nm';break
+    def finite(row,indices):
+        return len(indices) and all(i<len(row) and _number(row[i]) is not None for i in indices)
+    def next_body(idx):
+        for line,row in body[idx+1:]:
+            if row and not _row_blank(row):return row
+        return None
+    recommended_start=None;recommended_y=[]
+    for idx,(line,row) in enumerate(body):
+        if not row or _row_blank(row):continue
+        if filename_row is not None:
+            if not row or _number(row[0]) is None:continue
+            xc=0
+        else:
+            xc=0
+            if _number(row[xc]) is None:
+                xc=next((i for i in range(1,len(row)) if _number(row[i]) is not None),None)
+            if xc is None:continue
+        ycols=[i for i in range(len(row)) if i!=xc and _number(row[i]) is not None]
+        if not ycols:continue
+        nxt=next_body(idx)
+        if nxt is None or finite(nxt,[xc]+ycols):
+            recommended_start=line;recommended_y=ycols[:16];break
     converted=table.get('conversion')
-    return dict(name=table['name'],columns=columns,recommended_start=start or 1,recommended_x=0,
-                recommended_y=list(range(1,width)) if converted else [1] if width>1 else [],preview=[dict(line=n,values=r) for n,r in rows[:12]])
-
-
+    return dict(name=table['name'],columns=columns,recommended_start=recommended_start or 1,recommended_x=0 if recommended_y or not width else 0,
+                recommended_y=recommended_y or ([1] if width>1 else []),recommended_unit=recommended_unit,
+                preview=[dict(line=n,values=r) for n,r in rows[:12]])
 def parse(data,name):
     if not data or len(data)>MAX_BYTES:raise ValueError('文件为空或超过32MB')
     if data.startswith(MAGIC):document=decode_sif(data)
@@ -173,7 +208,7 @@ def select(document,options):
     else:
         index=int(options.get('sheet',0))
         if not 0<=index<len(document['tables']):raise ValueError('工作表不存在')
-        table=document['tables'][index];desc=_describe(table);converted=table.get('conversion');start=int(options.get('start',desc['recommended_start']));xc=int(options.get('x',0));yc=options.get('y',desc['recommended_y']);unit=options.get('unit',converted.get('unit','nm') if converted else 'nm')
+        table=document['tables'][index];desc=_describe(table);converted=table.get('conversion');start=int(options.get('start',desc['recommended_start']));xc=int(options.get('x',0));yc=options.get('y',desc['recommended_y']);unit=options.get('unit',converted.get('unit',desc.get('recommended_unit','nm')) if converted else desc.get('recommended_unit','nm'))
         if unit not in ('nm','angstrom','um','pixel'):raise ValueError('轴单位须为nm/angstrom/um/pixel')
         if not isinstance(yc,list) or not 1<=len(yc)<=16 or xc in yc or len(set(yc))!=len(yc):raise ValueError('波长/强度列须不同且不重复')
         if min([xc]+yc)<0 or max([xc]+yc)>=len(desc['columns']):raise ValueError('所选列越界')

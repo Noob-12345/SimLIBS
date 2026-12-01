@@ -7,7 +7,7 @@ import { savedPreferences } from './preferences'
 import { finishOperation, startOperation, updateOperation } from './operationStatus'
 export type ConversionTarget='raw8'|'csv'|'sif'|'xlsx'
 export type ConversionPhase='idle'|'converting'|'completed'|'failed'
-export const conversion = reactive({open:false,pending:false,phase:'idle' as ConversionPhase,error:'',outputDir:'',outputDirError:'',openDirError:'',target:'csv' as ConversionTarget,selected:[] as string[],jobId:'',progress:0,currentFile:'',completed:0,failed:0,total:0,files:[] as Array<{input_name:string;output_name?:string;status:string;error?:string;bytes?:number}>})
+export const conversion = reactive({open:false,pending:false,phase:'idle' as ConversionPhase,error:'',outputDir:'',outputDirError:'',openDirError:'',target:'csv' as ConversionTarget,merge:false as boolean,selected:[] as string[],jobId:'',progress:0,currentFile:'',completed:0,failed:0,total:0,files:[] as Array<{input_name:string;output_name?:string;status:string;error?:string;bytes?:number}>})
 export const conversionTargets=[{value:'raw8' as const,label:'RAW8',detail:'Avantes 二进制光谱'},{value:'csv' as const,label:'CSV',detail:'通用逗号分隔数据'},{value:'sif' as const,label:'SIF',detail:'Andor 多通道光谱'},{value:'xlsx' as const,label:'XLSX',detail:'Excel 工作簿'}]
 export const conversionDocs=computed(()=>spectrumBrowser.docs)
 export const conversionOutputDir=computed(()=>conversion.outputDir || savedPreferences.value.outputDirectory)
@@ -21,7 +21,7 @@ function syncJob(task:any){
   conversion.outputDir=typeof data.output_dir==='string'&&data.output_dir.trim()?data.output_dir:conversion.outputDir
   conversion.total=Number(data.requested??conversion.total);conversion.completed=Number(data.completed??conversion.completed);conversion.failed=Number(data.failed??conversion.failed);conversion.currentFile=String(data.current_file??conversion.currentFile??'');conversion.files=Array.isArray(data.files)?data.files:conversion.files
   conversion.progress=Number.isFinite(task.progress)?task.progress:conversion.total?Math.round((conversion.completed+conversion.failed)/conversion.total*100):0
-  if(task.status==='completed'){conversion.phase='completed';conversion.pending=false;updateOperation(operationId,{label:'文件转化已完成',detail:conversion.completed+' 个文件已生成',progress:100});finishOperation(operationId,'completed',{detail:conversion.completed+' 个文件已生成'})}
+  if(task.status==='completed'){const doneText=conversion.merge?'1 个合并文件已生成':conversion.completed+' 个文件已生成';conversion.phase='completed';conversion.pending=false;updateOperation(operationId,{label:'文件转化已完成',detail:doneText,progress:100});finishOperation(operationId,'completed',{detail:doneText})}
   else if(task.status==='failed'||task.status==='cancelled'){conversion.phase='failed';conversion.pending=false;if(!conversion.error)conversion.error=task.error||(task.status==='cancelled'?'任务已取消，已生成文件保留':'转换任务失败，请查看逐文件原因');finishOperation(operationId,'failed',{detail:conversion.error,error:conversion.error})}
   else{conversion.phase='converting';conversion.pending=false;updateOperation(operationId,{label:'正在转化 '+(conversion.completed+conversion.failed)+'/'+conversion.total+' 个文件',detail:conversion.currentFile||'正在处理',progress:conversion.progress})}
 }
@@ -58,8 +58,9 @@ export async function startConversion(){
   if(conversion.pending||conversion.phase==='converting'||!conversion.selected.length)return
   const documents=conversionDocs.value.filter(d=>conversion.selected.includes(d.key)).map(d=>d.key), target=conversion.target
   if(!documents.length)return
-  conversion.pending=true;conversion.phase='converting';conversion.error='';conversion.openDirError='';conversion.total=documents.length;operationId=startOperation('conversion','正在提交 '+documents.length+' 个文件转换…',{count:documents.length,target:target.toUpperCase()})
-  try{const result=await request<{job_id:string}>('/convert',{documents,target});conversion.jobId=result.job_id;registerConversionJob(result.job_id,documents.length,target,conversionOutputDir.value,syncJob);updateOperation(operationId,{label:'正在转化 0/'+documents.length+' 个文件',detail:'任务已提交'});return result.job_id}
+  const merge=conversion.merge
+  conversion.pending=true;conversion.phase='converting';conversion.error='';conversion.openDirError='';conversion.total=documents.length;operationId=startOperation('conversion',merge?'正在提交合并转化 '+documents.length+' 个文件…':'正在提交 '+documents.length+' 个文件转换…',{count:documents.length,target:target.toUpperCase(),merge})
+  try{const result=await request<{job_id:string}>('/convert',{documents,target,merge});conversion.jobId=result.job_id;registerConversionJob(result.job_id,documents.length,target,conversionOutputDir.value,syncJob);updateOperation(operationId,{label:merge?'正在合并转化 0/'+documents.length+' 个文件':'正在转化 0/'+documents.length+' 个文件',detail:'任务已提交'});return result.job_id}
   catch(error){conversion.phase='failed';conversion.error=String(error instanceof Error?error.message:error);finishOperation(operationId,'failed',{detail:'文件转换提交失败',error:conversion.error});return undefined}
   finally{conversion.pending=false}
 }

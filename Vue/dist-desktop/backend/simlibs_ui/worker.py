@@ -24,7 +24,10 @@ def execute(request, emit, cancelled):
         (directory/'conversion-job').touch()
         # The task directory keeps the request/events/private manifest. Converted
         # files themselves belong in the user's validated Settings.output folder.
-        return execute_conversion(sources,request['target'],settings.output,emit,cancelled,directory/'result')
+        merge=bool(request.get('merge'))
+        if merge and request['target'] not in ('csv', 'xlsx'):
+            raise ValueError('多文件合并转化仅支持 CSV 或 XLSX 格式')
+        return execute_conversion(sources,request['target'],settings.output,emit,cancelled,directory/'result',merge=merge)
     if kind == 'advanced':
         from .advanced import simulate
         p = Parameters.from_dict(request['parameters'])
