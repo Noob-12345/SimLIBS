@@ -1,6 +1,8 @@
 ﻿# SimLIBS Vue 项目协作约定
 
-> 2026-11-20 现行角色规则：升级为固定 designer / plan / code / review 四角色工作流。Antigravity (`agy`，当前 Pane: `w3:pB`) 担任 designer，主要负责前端 UI/UX 与外观视觉设计；当用户提出涉及界面外观、版式、视觉规范等设计任务时，由 designer 先行设计并输出设计方案（`design.md`）移交给 plan，再由 plan 拆步派工给 code 实现及自测、review 独立代码审查，最终由 designer 负责视觉与交互验收（`designer-acceptance.md`）。非外观设计任务由 plan 统筹、code 实现、review 独立技术审查。此规则覆盖历史“两角色”“三角色”“plan 最终验收”“仅由 review 验收”表述。下方带日期的任务段落只记录当时事实，不代表当前任务或当前产品状态；业务现状以最新任务证据与实际代码为准。
+> 2026-11-27 现行工作流规则（Orca `/orchestration` 三角色）：由 Orca 编排替代历史 Herdr 多窗交接。当前 Coordinator（Antigravity）担任 **plan（兼设计）**，负责需求澄清、设计/技术方案、拆步授权、派工与最终汇报；独立 Orca Worker `codex` 担任 **code**（实现、自测、构建与 `implementation.md`，每步最多 3 个业务文件）；独立 Orca Worker `antigravity` 担任 **review**（独立审查与 `review.md`，不修改业务代码）。**每次初始化工作流或新拉起对象时，必须通过 `orca chat rename`（或终端型 `orca terminal rename`）将各对话标签重命名为对应职责名（如 `Plan`、`Code`、`Review`），不改动项目或工作区名。** 默认共享 `D:\LIBS\SimLIBS` 串行交接，详见 `.ai-workflow/orca-three-role/workflow.md` 与 `prompts.md`。此规则覆盖下方历史 Herdr 两/三/四角色表述；历史带日期段落保留为事实记录。
+
+> 2026-11-20 历史角色规则（Herdr）：升级为固定 designer / plan / code / review 四角色工作流。Antigravity (`agy`，当前 Pane: `w3:pB`) 担任 designer，主要负责前端 UI/UX 与外观视觉设计；当用户提出涉及界面外观、版式、视觉规范等设计任务时，由 designer 先行设计并输出设计方案（`design.md`）移交给 plan，再由 plan 拆步派工给 code 实现及自测、review 独立代码审查，最终由 designer 负责视觉与交互验收（`designer-acceptance.md`）。非外观设计任务由 plan 统筹、code 实现、review 独立技术审查。此规则覆盖历史“两角色”“三角色”“plan 最终验收”“仅由 review 验收”表述。下方带日期的任务段落只记录当时事实，不代表当前任务或当前产品状态；业务现状以最新任务证据与实际代码为准。
 
 
 2026-10-14 当前任务 `.ai-workflow/20261014-advanced-batch-scan/`：用户已授权在真实后端基础上优化批量/扫描竞态并实现高级单次。高级页已替换历史占位，采用有限能级 LTE slab 自吸收与明确未标定的参数化元素响应/等离子体条件，独立任务、三谱共同尺度和完整导出；功能原理见根目录 PROJECT_FUNCTIONS_AND_PRINCIPLES.md。code 完成实现、自测与根目录正式交付后以本轮 code-ready/files 冻结交 plan；最终验收仅由原 plan 写 review。每步最多3业务文件、源 UI/源库/线库只读、自然长页面和根目录交付约定不变。以下历史“占位/未接引擎/冻结”仅表示对应旧任务当时状态，不能覆盖本轮授权和当前事实。
