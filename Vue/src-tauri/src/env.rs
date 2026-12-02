@@ -5,7 +5,7 @@
 // long step streams its child output into state_dir/bootstrap.log so failures
 // carry bounded evidence instead of silent exits.
 use serde::Serialize;
-use std::{fs, io::{Read, Seek, Write}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::Mutex, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{ffi::OsString, fs, io::{Read, Seek, Write}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::Mutex, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const PYTHON_SPEC: &str = "3.11";
@@ -13,6 +13,11 @@ const WINGET_PACKAGE: &str = "Python.Python.3.11";
 // Same import surface the backend diagnostics check; server.py fails at import
 // time when any of these is missing, so the probe must pass before relaunch.
 const IMPORT_PROBE: &str = "import numpy,pandas,scipy,matplotlib,PIL,requests,bs4,selenium,webdriver_manager";
+
+const TUNA_PYPI_INDEX: &str = "https://pypi.tuna.tsinghua.edu.cn/simple";
+const TUNA_PYPI_HOST: &str = "pypi.tuna.tsinghua.edu.cn";
+const TUNA_CONDA_MAIN: &str = "https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/main";
+const TUNA_CONDA_MSYS2: &str = "https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/msys2";
 
 #[derive(Clone, Serialize)]
 pub struct EnvProgress { pub phase: String, pub detail: String, pub state: String }
@@ -211,15 +216,49 @@ fn resolve_managed_python(directory: &Path) -> Result<PathBuf, String> {
     Err(format!("托管环境解释器未生成：已检查 {checked}；请核对引导日志 {}", directory.join("bootstrap.log").display()))
 }
 
+
+fn pip_install_args(requirements: &Path, use_tuna: bool) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "-m".into(), "pip".into(), "install".into(), "--disable-pip-version-check".into(), "--no-input".into(),
+    ];
+    if use_tuna {
+        args.extend(["-i".into(), TUNA_PYPI_INDEX.into(), "--trusted-host".into(), TUNA_PYPI_HOST.into()]);
+    }
+    args.extend(["-r".into(), requirements.as_os_str().into()]);
+    args
+}
+
+fn conda_create_args(managed: &Path, use_tuna: bool) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "create".into(), "--quiet".into(), "--yes".into(), "-p".into(), managed.as_os_str().into(),
+        format!("python={PYTHON_SPEC}").into(),
+    ];
+    if use_tuna {
+        args.extend(["--override-channels".into(), "-c".into(), TUNA_CONDA_MAIN.into(), "-c".into(), TUNA_CONDA_MSYS2.into()]);
+    }
+    args
+}
+
+fn conda_install_pip_args(managed: &Path, use_tuna: bool) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "install".into(), "--quiet".into(), "--yes".into(), "-p".into(), managed.as_os_str().into(), "pip".into(),
+    ];
+    if use_tuna {
+        args.extend(["--override-channels".into(), "-c".into(), TUNA_CONDA_MAIN.into(), "-c".into(), TUNA_CONDA_MSYS2.into()]);
+    }
+    args
+}
+
+
 fn bootstrap_flow(app: &AppHandle, source: Option<PathBuf>) -> Result<Outcome, String> {
     let directory = crate::backend::state_dir(app)?;
-    fs::create_dir_all(&directory).map_err(|e| format!("应用数据目录创建失败：{e}"))?;
+    fs::create_dir_all(&directory).map_err(|e| format!("应用数据目录创建失败：{}", e))?;
     let managed = directory.join("runtime").join("simlibs-env");
     let requirements = crate::backend::resources(app)?.join("requirements.txt");
     if !requirements.is_file() { return Err(format!("backend 资源缺少 requirements.txt：{}", requirements.display())) }
     // A partial or broken managed environment is our own artifact; rebuild it from scratch.
     if managed.exists() { let _ = fs::remove_dir_all(&managed); }
-    fs::create_dir_all(directory.join("runtime")).map_err(|e| format!("托管环境目录创建失败：{e}"))?;
+    fs::create_dir_all(directory.join("runtime")).map_err(|e| format!("托管环境目录创建失败：{}", e))?;
     let mut from_base: Option<PathBuf> = None;
     match source {
         Some(base) => from_base = Some(base),
@@ -228,15 +267,26 @@ fn bootstrap_flow(app: &AppHandle, source: Option<PathBuf>) -> Result<Outcome, S
             if let Some(conda) = find_conda() {
                 emit(app, "conda", &format!("使用 conda：{}；正在创建专用环境（可能需要几分钟）…", conda.display()), "running");
                 let mut command = Command::new(&conda);
-                command.args(["create", "--quiet", "--yes", "-p"]).arg(&managed).arg(format!("python={PYTHON_SPEC}"));
-                run_logged(command, &directory, "创建 conda 环境", Duration::from_secs(600))?;
+                command.args(conda_create_args(&managed, true));
+                if let Err(_) = run_logged(command, &directory, "创建 conda 环境（清华镜像源）", Duration::from_secs(600)) {
+                    let _ = fs::remove_dir_all(&managed);
+                    emit(app, "conda", "清华镜像源创建 conda 环境未成功，正在自动回退默认源重试…", "running");
+                    let mut command = Command::new(&conda);
+                    command.args(conda_create_args(&managed, false));
+                    run_logged(command, &directory, "创建 conda 环境（默认源）", Duration::from_secs(600))?;
+                }
                 let python = resolve_managed_python(&directory)?;
                 let mut pip_check = Command::new(&python); pip_check.args(["-m", "pip", "--version"]);
                 if capture(pip_check, Duration::from_secs(30)).is_none() {
                     emit(app, "conda", "conda 环境缺少 pip；正在补装…", "running");
                     let mut command = Command::new(&conda);
-                    command.args(["install", "--quiet", "--yes", "-p"]).arg(&managed).arg("pip");
-                    run_logged(command, &directory, "补装 pip", Duration::from_secs(300))?;
+                    command.args(conda_install_pip_args(&managed, true));
+                    if let Err(_) = run_logged(command, &directory, "补装 pip（清华镜像源）", Duration::from_secs(300)) {
+                        emit(app, "conda", "清华镜像源补装 pip 未成功，正在自动回退默认源重试…", "running");
+                        let mut command = Command::new(&conda);
+                        command.args(conda_install_pip_args(&managed, false));
+                        run_logged(command, &directory, "补装 pip（默认源）", Duration::from_secs(300))?;
+                    }
                 }
             } else if let Some(installed) = locate_installed_python() {
                 emit(app, "venv", &format!("检测到本机 Python：{}；正在创建托管虚拟环境…", installed.display()), "running");
@@ -270,10 +320,15 @@ fn bootstrap_flow(app: &AppHandle, source: Option<PathBuf>) -> Result<Outcome, S
         }
     }
     let python = resolve_managed_python(&directory)?;
-    emit(app, "pip", "正在按已验证版本安装后端依赖（首次安装需要几分钟，请保持网络可用）…", "running");
+    emit(app, "pip", "正在使用清华大学镜像源安装后端依赖（请保持网络可用）…", "running");
     let mut command = Command::new(&python);
-    command.args(["-m", "pip", "install", "--disable-pip-version-check", "--no-input", "-r"]).arg(&requirements);
-    run_logged(command, &directory, "安装依赖", Duration::from_secs(1200))?;
+    command.args(pip_install_args(&requirements, true));
+    if let Err(_) = run_logged(command, &directory, "安装依赖（清华镜像源）", Duration::from_secs(1200)) {
+        emit(app, "pip", "清华镜像源安装未成功，正在自动回退官方 PyPI 源重试…", "running");
+        let mut command = Command::new(&python);
+        command.args(pip_install_args(&requirements, false));
+        run_logged(command, &directory, "安装依赖（官方源）", Duration::from_secs(1200))?;
+    }
     emit(app, "verify", "正在验证后端依赖导入…", "running");
     probe_imports(&python)?;
     emit(app, "done", "托管 Python 环境已就绪。", "done");
@@ -352,4 +407,34 @@ mod tests {
         assert!(!is_windows_apps_stub(Path::new(r"C:\Users\alice\AppData\Local\Programs\Python\Python311\python.exe")));
         assert!(!is_windows_apps_stub(Path::new(r"D:\Anaconda3\python.exe")));
     }
+
+    #[test]
+
+    fn pip_install_args_prefers_tuna_then_falls_back() {
+        let req = Path::new(r"C:\temp\requirements.txt");
+        let tuna = pip_install_args(req, true);
+        let expected_tuna: Vec<OsString> = vec!["-m".into(), "pip".into(), "install".into(), "--disable-pip-version-check".into(), "--no-input".into(), "-i".into(), TUNA_PYPI_INDEX.into(), "--trusted-host".into(), TUNA_PYPI_HOST.into(), "-r".into(), req.as_os_str().into()];
+        assert_eq!(tuna, expected_tuna);
+        let fallback = pip_install_args(req, false);
+        let expected_fallback: Vec<OsString> = vec!["-m".into(), "pip".into(), "install".into(), "--disable-pip-version-check".into(), "--no-input".into(), "-r".into(), req.as_os_str().into()];
+        assert_eq!(fallback, expected_fallback);
+    }
+
+    #[test]
+    fn conda_args_prefer_tuna_then_fall_back() {
+        let managed = Path::new(r"C:\temp\env");
+        let create_tuna = conda_create_args(managed, true);
+        let expected_create_tuna: Vec<OsString> = vec!["create".into(), "--quiet".into(), "--yes".into(), "-p".into(), managed.as_os_str().into(), format!("python={PYTHON_SPEC}").into(), "--override-channels".into(), "-c".into(), TUNA_CONDA_MAIN.into(), "-c".into(), TUNA_CONDA_MSYS2.into()];
+        assert_eq!(create_tuna, expected_create_tuna);
+        let create_fallback = conda_create_args(managed, false);
+        let expected_create_fallback: Vec<OsString> = vec!["create".into(), "--quiet".into(), "--yes".into(), "-p".into(), managed.as_os_str().into(), format!("python={PYTHON_SPEC}").into()];
+        assert_eq!(create_fallback, expected_create_fallback);
+        let pip_tuna = conda_install_pip_args(managed, true);
+        let expected_pip_tuna: Vec<OsString> = vec!["install".into(), "--quiet".into(), "--yes".into(), "-p".into(), managed.as_os_str().into(), "pip".into(), "--override-channels".into(), "-c".into(), TUNA_CONDA_MAIN.into(), "-c".into(), TUNA_CONDA_MSYS2.into()];
+        assert_eq!(pip_tuna, expected_pip_tuna);
+        let pip_fallback = conda_install_pip_args(managed, false);
+        let expected_pip_fallback: Vec<OsString> = vec!["install".into(), "--quiet".into(), "--yes".into(), "-p".into(), managed.as_os_str().into(), "pip".into()];
+        assert_eq!(pip_fallback, expected_pip_fallback);
+    }
+
 }
