@@ -1,8 +1,10 @@
 from pathlib import Path
 import sys
 import unittest
+import threading
 from unittest.mock import patch
 from simlibs_ui.models import Parameters, ELEMENTS
+from simlibs_ui.settings import Settings
 
 WEB_ROOT=Path(__file__).resolve().parents[1]/'web'
 if str(WEB_ROOT) not in sys.path:sys.path.insert(0,str(WEB_ROOT))
@@ -15,12 +17,19 @@ class WebAPITests(unittest.TestCase):
     def test_display_budget_is_separate_from_physical_limit(self):
         self.assertEqual(backend_api.MAX_PREVIEW_POINTS,200000)
         self.assertEqual(backend_api.MAX_SINGLE_POINTS,200000)
+    def test_conversion_request_whitelist_merge_and_target(self):
+        req=backend_api.ConversionRequest.from_api({'documents':['a'*32],'target':'csv','merge':True})
+        self.assertEqual(req.merge,True)
+        with self.assertRaises(backend_api.ApiError):backend_api.ConversionRequest.from_api({'documents':['a'*32],'target':'raw8','merge':True})
+        with self.assertRaises(backend_api.ApiError):backend_api.ConversionRequest.from_api({'documents':['a'*32],'target':'csv','merge':'yes'})
+        with self.assertRaises(backend_api.ApiError):backend_api.ConversionRequest.from_api({'documents':['a'*32],'target':'csv','extra':1})
 
     def test_flux_defaults_validation_and_three_operations_forwarding(self):
         base={'te':1.,'ne':1e17,'resolution':1000,'low_w':650.,'up_w':660.,'max_ion_charge':2,'mode':'static'}
         self.assertEqual(getattr(backend_api.CommonParams.from_api(base),'intensity_scale',None),'photon')
         with self.assertRaises(backend_api.ApiError):backend_api.CommonParams.from_api(dict(base,intensity_scale='watts'))
         backend=RealBackend.__new__(RealBackend)
+        backend._settings=Settings()
         with self.assertRaises(backend_api.ApiError):backend_api.CommonParams.from_api(dict(base,max_ion_charge=3))
         for scale in ('photon','energy'):
             params=dict(base,intensity_scale=scale)
@@ -92,4 +101,25 @@ class WebAPITests(unittest.TestCase):
         self.assertIn('cm^-3',title,'导出标题不能使用当前字体缺失的上标负号')
 
 
+    def test_shutdown_force_closes_unfinished_controller_and_closes_sse(self):
+        class FakeController:
+            def __init__(self):self.force_close_calls=0
+            @property
+            def busy(self):return True
+            def cancel(self):pass
+            def force_close(self):self.force_close_calls+=1
+        class FakeQueue:
+            def __init__(self):self.closed=False
+            def push(self,event):pass
+            def close(self):self.closed=True
+        controller=FakeController();queue=FakeQueue()
+        backend=RealBackend.__new__(RealBackend);backend._lock=threading.Lock();backend._jobs={}
+        backend._jobs['job']={'job_id':'job','kind':'单次模拟','status':'running','events':[],'subs':[queue],'controller':controller,'t0':0.0}
+        with patch.object(RealBackend,'SHUTDOWN_GRACE_SECONDS',.01),patch.object(backend,'_persist_session') as persist:
+            backend.shutdown();backend.shutdown()
+        self.assertEqual(controller.force_close_calls,1)
+        self.assertEqual(backend._jobs['job']['status'],'cancelled')
+        self.assertTrue(queue.closed);self.assertTrue(persist.called)
+
 if __name__=='__main__':unittest.main()
+

@@ -14,6 +14,20 @@ def execute(request, emit, cancelled):
     kind = request['kind']
     settings = Settings(**request['settings']).validated()
     directory = Path(request['directory'])
+    if kind == 'convert':
+        from .spectrum_conversion import execute_conversion
+        sources=[]
+        for file in request['source_files']:
+            path=Path(file).resolve()
+            if path.parent != (directory/'staging').resolve():raise ValueError('转换快照不属于本任务')
+            sources.append(json.loads(path.read_text(encoding='utf-8')))
+        (directory/'conversion-job').touch()
+        # The task directory keeps the request/events/private manifest. Converted
+        # files themselves belong in the user's validated Settings.output folder.
+        merge=bool(request.get('merge'))
+        if merge and request['target'] not in ('csv', 'xlsx'):
+            raise ValueError('多文件合并转化仅支持 CSV 或 XLSX 格式')
+        return execute_conversion(sources,request['target'],settings.output,emit,cancelled,directory/'result',merge=merge)
     if kind == 'advanced':
         from .advanced import simulate
         p = Parameters.from_dict(request['parameters'])

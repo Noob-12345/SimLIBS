@@ -9,6 +9,7 @@
     "dialog:allow-open",
     "dialog:allow-save",
     "fs:allow-read-text-file",
+    "fs:allow-read-file",
     "fs:allow-write-text-file",
     "fs:allow-write-file",
     "fs:allow-stat",
@@ -18,7 +19,8 @@
       { "url": "https://physics.nist.gov/PhysRefData/Handbook/Tables/findinglist.htm" },
       { "url": "https://www.nist.gov/pml/atomic-spectra-database" },
       { "url": "https://stark-b.obspm.fr/" },
-      { "url": "https://scholar.google.com/" }
+      { "url": "https://scholar.google.com/" },
+      { "url": "https://www.python.org/downloads/" }
     ] }
   ]
 }

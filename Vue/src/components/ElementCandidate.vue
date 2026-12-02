@@ -9,7 +9,7 @@ function close() { open.value = false; active.value = -1 }
 function show() {
   if (props.disabled || !candidates.value.length) return
   const rect = input.value?.getBoundingClientRect(), height = Math.min(180, candidates.value.length * 30 + 8)
-  const clip = root.value?.closest('.single-controls-wrap')?.getBoundingClientRect()
+  const clip = root.value?.closest('[data-scroll-pane="controls"], .single-controls-wrap, .browser-sidebar-controls')?.getBoundingClientRect()
   if (rect) {
     const below = Math.min(window.innerHeight, clip?.bottom ?? window.innerHeight) - rect.bottom
     const upper = rect.top - Math.max(0, clip?.top ?? 0)

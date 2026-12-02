@@ -1,0 +1,436 @@
+import { computed, markRaw, reactive } from 'vue'
+import { isTauri } from '@tauri-apps/api/core'
+import { open } from '@tauri-apps/plugin-dialog'
+import { readFile, stat } from '@tauri-apps/plugin-fs'
+import { request } from './backend'
+import { cancelOperations, finishOperation, startOperation } from './operationStatus'
+
+export const MAX_FILE_BYTES = 32_000_000
+export const MAX_NODES = 1_000_000, MAX_VALUES = 4_000_000
+export type AxisUnit = 'nm' | 'angstrom' | 'um' | 'pixel'
+export interface Measurement {
+  name: string; format: string; sha256: string; unit: 'nm' | 'pixel'; nodes: number; xs: number[]
+  curves: {id:string;label:string;ys:number[]}[]; provenance: Record<string,unknown>
+}
+export interface ReferenceState {line:number;role:string;aki?:string;aki_unit:string;energy?:string;energy_unit:string;configuration?:string;term?:string;j?:string;g?:string;intensity?:string;wavelength_angstrom?:string;line_ref?:string;aki_ref?:string}
+export interface ReferencePosition {wavelength_nm:number;wavelength_angstrom?:string;records:{states:ReferenceState[]}[]}
+export interface ReferenceGroup {id:string;element:string;species:string;label:string;xs:number[];positions:ReferencePosition[];source:string;sha256:string;original_unit:string;unit:string;count:number;unit_contract?:string;originKind?:'configured'|'user'|'nist';metadata?:Record<string,unknown>}
+interface ImportInfo {
+  document:string;name:string;format:string;sha256:string;bytes:number;metadata:Record<string,unknown>
+  tables:{name:string;columns:string[];recommended_start:number;recommended_x:number;recommended_y:number[];recommended_unit?:AxisUnit;preview:{line:number;values:string[]}[]}[]
+  frames:{id:string;label:string;unit:string;nodes:number;curves:string[];metadata:Record<string,unknown>}[]
+}
+export interface ProcessingResult {algorithm:string;curve:string;parameters:Record<string,unknown>;source:{sha256:string;selection:Record<string,unknown>;unit:string};background:number[]|null;corrected:number[]|null;efficiency_corrected:number[]|null;efficiency_diagnostic?:Record<string,unknown>|null;iterations:number;converged:boolean;iteration_limit_reached:boolean;last_change:number|null;peaks:{index:number;x:number;intensity:number;original_intensity:number;corrected_x?:number}[];ridge_count:number;drift_model:{degree:number;coefficients:number[];matched_line_count:number;exp_wl:number[];theo_wl:number[];tolerance:number;max_degree:number;calibration_element?:string;calibration_source?:string;families?:string[];matched_pairs?:{exp_wl:number;theo_wl:number;experimental_intensity?:number;theoretical_intensity?:number;family?:string}[]}|null;corrected_xs:number[]|null;note:string;source_hashes:Record<string,string>;docKey?:string}
+interface Selection {sheet:string;start:string;x:string;ys:string[];unit:AxisUnit;duplicates:string;frame:string;curves:string[]}
+// One loaded file: its own server document, committed selection, visibility and
+// per-curve hiding. Heavy payloads stay raw; the wrapper stays reactive so
+// visibility/error toggles update the UI.
+export interface LoadedDocument {
+  key:string;name:string;format:string;sha256:string
+  info:ImportInfo;spectrum:Measurement;selection:Selection
+  visible:boolean;hiddenCurves:string[];colorIndex:number;selectionError:string
+}
+// File colors come from this hue cycle; curves within one file use lightness
+// shades of the file hue (see docColor). Deleting a file never reassigns others.
+export const DOC_HUES = [210,24,150,285,350,185,55,255,105,325,0,225,75,300,170,40]
+export function docColor(colorIndex:number,curveIndex=0,curveCount=1,dark=false):string{
+  const hue=DOC_HUES[colorIndex%DOC_HUES.length]!
+  const spread=curveCount>1?(curveIndex-(curveCount-1)/2)*9:0
+  const light=Math.max(25,Math.min(82,(dark?69:39)+spread))
+  return 'hsl('+hue+' 68% '+light+'%)'
+}
+export type ReferenceSource = '' | 'local' | 'nist'
+export type ProcessingStage = 'bg' | 'ec' | 'pf' | 'dc'
+export type SplitMode = 'none' | 'down' | 'left' | 'right'
+export const spectrumBrowser = reactive({
+  docs:[] as LoadedDocument[], activeKey:'',
+  view:null as [number,number]|null,
+  splitMode:'none' as SplitMode,
+  splitSyncAxis:false,
+  secondaryView:null as [number,number]|null,
+  secondaryDocKeys:[] as string[],
+  secondaryHiddenCurves:{} as Record<string,string[]>,
+  // Draft selection fields, always describing the ACTIVE document.
+  sheet:'0', start:'1', x:'0', ys:['1'] as string[], unit:'nm' as AxisUnit, duplicates:'error', frame:'', curves:[] as string[],
+  referenceSource:'' as ReferenceSource,
+  // Per-element, per-source explicit loads: an element shows a source's lines
+  // only after the user explicitly loaded it there (NIST chip click / local add
+  // form); user CSV groups stay visible in both modes. Switching modes never
+  // adds or drops lines by itself, and both sources' history is kept side by side.
+  elementLoaded:{} as Record<string,('configured'|'nist'|'user')[]>,
+  references:[] as ReferenceGroup[], selected:[] as string[], referenceIssues:[] as {file:string;error:string}[], nistPending:false, nistElement:'Fe', nistIssues:[] as {file:string;error:string}[], nistStatus:'', referencePending:false, referenceError:'', nistOk:null as boolean|null,
+  addedElements:[] as string[], rememberedSpecies:{} as Record<string,string[]>,configuredIds:[] as string[],configuredLoaded:false,configuredCount:0,
+  referencesExpanded:false,processingExpanded:false,paramsExpanded:false,sidebarCollapsed:false,
+  pending:false, importing:false, error:'', notice:'', failedFiles:[] as {name:string;error:string}[],
+  userElement:'',userSpecies:'',userUnit:'nm' as AxisUnit,userColumn:'0',
+  target:null as {docKey:string;curve:string}|null,processingPending:false,processingError:'',processingResult:null as ProcessingResult|null,processingView:'original',
+  enabledStages:{bg:false,ec:false,pf:false,dc:false} as Record<ProcessingStage,boolean>,
+  confirmedStages:{bg:false,ec:false,pf:false,dc:false} as Record<ProcessingStage,boolean>,
+  focusedStage:null as ProcessingStage|null,
+  efficiencyFile:null as {name:string;raw_base64:string;diagnostics?:Record<string,unknown>}|null,
+  processing:{mode:'both',order:'6',epsilon:'0.0001',max_iter:'1000',wavelet:'mexh',scales:'1,2,3,4,5,6,7',neighbor:'2',min_length:'2',threshold:'200',window:'3',drift_correction:false,efficiency_correction:false,calibration_element:'Al',max_degree:'3',tolerance:'0.5'},
+  savedProcessing:{mode:'both',order:'6',epsilon:'0.0001',max_iter:'1000',wavelet:'mexh',scales:'1,2,3,4,5,6,7',neighbor:'2',min_length:'2',threshold:'200',window:'3',drift_correction:false,efficiency_correction:false,calibration_element:'Al',max_degree:'3',tolerance:'0.5'},
+  savedEfficiencyFile:null as {name:string;raw_base64:string;diagnostics?:Record<string,unknown>}|null
+})
+export const browserSelectionInfo=computed(()=>spectrumBrowser.docs.find(d=>d.key===spectrumBrowser.activeKey)?.info??null)
+export const activeDocument=computed(()=>spectrumBrowser.docs.find(d=>d.key===spectrumBrowser.activeKey)??null)
+export const primaryUnit=computed<'nm'|'pixel'|null>(()=>spectrumBrowser.docs.find(d=>d.visible)?.spectrum.unit??null)
+let revision=0, referenceRevision=0, controller:AbortController|undefined, referenceController:AbortController|undefined
+let selectionTimer:ReturnType<typeof setTimeout>|undefined, pendingSelectionOperation: string | undefined
+let processingRevision=0,processingController:AbortController|undefined
+let colorCounter=0
+// Stable per-element color slots for reference lines; allocated on first use
+// and reset when the reference library is cleared. A plain Map avoids writing
+// to the reactive state object during Vue render/computed evaluation.
+const elementColorSlots=new Map<string,number>()
+const api=<T>(action:string,body:unknown,signal?:AbortSignal)=>request<T>('/spectrum-browser/'+action,body,true,signal)
+const fileName=(path:string)=>path.split(/[\\/]/).pop()||'selected-file'
+async function selectedBytes():Promise<{name:string;bytes:Uint8Array}[]|null>{
+  if(!isTauri())return null
+  const paths=await open({multiple:true,directory:false,title:'选择测量光谱（可多选）',filters:[{name:'光谱文件',extensions:['csv','xlsx','sif','raw','raw8','roh','trm','abs','ref','drk']}]})
+  if(!paths)return null
+  const list=Array.isArray(paths)?paths:[paths]
+  const out:{name:string;bytes:Uint8Array}[]=[]
+  for(const path of list){
+    const info=await stat(path)
+    if(!info.isFile||info.size>MAX_FILE_BYTES||info.size===0)throw Error(`${fileName(path)}：请选择不超过32MB的非空文件`)
+    out.push({name:fileName(path),bytes:await readFile(path)})
+  }
+  return out
+}
+function base64(bytes:Uint8Array){
+  if(!bytes.length||bytes.length>MAX_FILE_BYTES)throw Error('文件为空或超过32MB')
+  let binary='';for(let i=0;i<bytes.length;i+=16384)binary+=String.fromCharCode(...bytes.subarray(i,i+16384))
+  return btoa(binary)
+}
+function validate(measurement:Measurement){
+  if(measurement.xs.length>MAX_NODES||measurement.xs.length*(measurement.curves.length+1)>MAX_VALUES)throw Error('测量节点超过限制')
+  if(measurement.curves.some(c=>c.ys.length!==measurement.xs.length))throw Error('曲线与轴长度不一致')
+  return markRaw(measurement)
+}
+async function browserFiles(files:File[]):Promise<{name:string;bytes:Uint8Array}[]>{
+  const out:{name:string;bytes:Uint8Array}[]=[]
+  for(const file of files){if(file.size===0||file.size>MAX_FILE_BYTES)throw Error(`${file.name}：请选择不超过32MB的非空文件`);out.push({name:file.name,bytes:new Uint8Array(await file.arrayBuffer())})}
+  return out
+}
+function defaultSelection(info:ImportInfo):Selection{
+  const selection:Selection={sheet:'0',start:'1',x:'0',ys:['1'],unit:'nm',duplicates:'error',frame:'',curves:[]}
+  if(info.tables.length){const t=info.tables[0]!;selection.start=String(t.recommended_start);selection.x=String(t.recommended_x);selection.ys=t.recommended_y.map(String);const unit=t.recommended_unit;if(unit==='nm'||unit==='angstrom'||unit==='um'||unit==='pixel')selection.unit=unit}
+  if(info.frames.length){const f=info.frames[0]!;selection.frame=f.id;selection.curves=[f.curves[0]!]}
+  return selection
+}
+function loadSelectionDraft(doc:LoadedDocument){
+  const s=spectrumBrowser;const selection=doc.selection
+  s.sheet=selection.sheet;s.start=selection.start;s.x=selection.x;s.ys=[...selection.ys];s.unit=selection.unit
+  s.duplicates=selection.duplicates;s.frame=selection.frame;s.curves=[...selection.curves]
+}
+export function sheetDefaults(){const t=browserSelectionInfo.value?.tables[Number(spectrumBrowser.sheet)];if(t){spectrumBrowser.start=String(t.recommended_start);spectrumBrowser.x=String(t.recommended_x);spectrumBrowser.ys=t.recommended_y.map(String);const unit=t.recommended_unit;if(unit==='nm'||unit==='angstrom'||unit==='um'||unit==='pixel')spectrumBrowser.unit=unit}}
+export function frameDefaults(){const f=browserSelectionInfo.value?.frames.find(f=>f.id===spectrumBrowser.frame);if(f)spectrumBrowser.curves=[f.curves[0]!]}
+function snapshot():Selection{const s=spectrumBrowser;return{sheet:s.sheet,start:s.start,x:s.x,ys:[...s.ys],unit:s.unit,duplicates:s.duplicates,frame:s.frame,curves:[...s.curves]}}
+function optionsFrom(selection:Selection,info:ImportInfo){return info.frames.length?{frame:selection.frame,curves:selection.curves,duplicates:selection.duplicates}:{sheet:Number(selection.sheet),start:Number(selection.start),x:Number(selection.x),y:selection.ys.map(Number),unit:selection.unit,duplicates:selection.duplicates}}
+function release(target:ImportInfo|string){const document=typeof target==='string'?target:target?.document;if(document)void api('release',{document}).catch(()=>{})}
+function clearSelectionTimer(){clearTimeout(selectionTimer);selectionTimer=undefined}
+// X fit: union of the visible documents' wavelength ranges for the primary unit.
+export function refitView(){
+  const s=spectrumBrowser,unit=primaryUnit.value
+  const docs=s.docs.filter(d=>d.visible&&d.spectrum.unit===unit)
+  if(!docs.length){s.view=null;return}
+  const low=Math.min(...docs.map(d=>d.spectrum.xs[0]!)),high=Math.max(...docs.map(d=>d.spectrum.xs[d.spectrum.xs.length-1]!))
+  s.view=low<high?[low,high]:null
+}
+function addDocument(info:ImportInfo,measurement:Measurement,selection:Selection){
+  const s=spectrumBrowser
+  const previous=s.docs.find(d=>d.sha256===info.sha256)
+  const doc=reactive<LoadedDocument>({
+    key:info.document,name:info.name,format:info.format,sha256:info.sha256,
+    info:markRaw(info),spectrum:validate(measurement),selection:markRaw(selection),
+    visible:previous?.visible??true,hiddenCurves:previous?previous.hiddenCurves.filter(id=>measurement.curves.some(c=>c.id===id)):[],
+    colorIndex:previous?.colorIndex??colorCounter++%DOC_HUES.length,selectionError:''
+  })
+  if(previous){release(previous.key);s.docs.splice(s.docs.indexOf(previous),1)}
+  s.docs.push(doc);s.activeKey=doc.key;loadSelectionDraft(doc);clearProcessing();refitView()
+}
+export function setActiveDocument(key:string){
+  const doc=spectrumBrowser.docs.find(d=>d.key===key);if(!doc||key===spectrumBrowser.activeKey)return
+  spectrumBrowser.activeKey=key;loadSelectionDraft(doc)
+}
+export function toggleDocumentVisible(key:string){
+  const doc=spectrumBrowser.docs.find(d=>d.key===key);if(!doc)return
+  doc.visible=!doc.visible;refitView()
+}
+export function toggleDocCurve(key:string,curveId:string){
+  const doc=spectrumBrowser.docs.find(d=>d.key===key);if(!doc)return
+  doc.hiddenCurves=doc.hiddenCurves.includes(curveId)?doc.hiddenCurves.filter(v=>v!==curveId):[...doc.hiddenCurves,curveId]
+}
+export function removeDocument(key:string){
+  const s=spectrumBrowser,index=s.docs.findIndex(d=>d.key===key);if(index<0)return
+  cancelSpectrum();release(key);s.docs.splice(index,1)
+  s.secondaryDocKeys=s.secondaryDocKeys.filter(k=>k!==key)
+  delete s.secondaryHiddenCurves[key]
+  if(s.splitMode!=='none'&&s.secondaryDocKeys.length===0&&s.docs.length>0)s.secondaryDocKeys=[s.docs[0]!.key]
+  if(s.splitMode!=='none'&&s.docs.length===0)s.splitMode='none'
+  if(s.activeKey===key){s.activeKey=s.docs[Math.min(index,s.docs.length-1)]?.key??"";const next=activeDocument.value;if(next)loadSelectionDraft(next)}
+  if(s.processingResult?.docKey===key||s.target?.docKey===key)clearProcessing()
+  refitView();s.notice='已移除文件；其余文件保留'
+}
+export function clearDocuments(){
+  const s=spectrumBrowser
+  cancelSpectrum()
+  for(const doc of [...s.docs])release(doc.key)
+  s.docs=[];s.activeKey='';s.view=null;s.splitMode='none';s.splitSyncAxis=false;s.secondaryView=null;s.secondaryDocKeys=[];s.secondaryHiddenCurves={};s.enabledStages.bg=false;s.enabledStages.ec=false;s.enabledStages.pf=false;s.enabledStages.dc=false;s.focusedStage=null;clearProcessing();s.failedFiles=[];s.notice='已清空全部文件'
+}
+// Only user events call this function: defaults, commit and rollback never enqueue work.
+// Split panes keep independent file sets, curve visibility and zoom ranges so two
+// spectra can be compared without disturbing the primary pane's state.
+export function setSplitMode(mode:SplitMode){
+  const s=spectrumBrowser
+  if(mode===s.splitMode||mode==='none'){s.splitMode='none';return}
+  if(s.splitMode==='none'){
+    if(s.docs.length>=2){const other=s.docs.find(d=>d.key!==s.activeKey)??s.docs[0]!;s.secondaryDocKeys=[other.key]}
+    else if(s.docs.length===1)s.secondaryDocKeys=[s.docs[0]!.key]
+    s.secondaryView=s.splitSyncAxis&&s.view?[...s.view]:null
+  }
+  s.splitMode=mode
+}
+export function toggleSplitSyncAxis(){const s=spectrumBrowser;s.splitSyncAxis=!s.splitSyncAxis;if(s.splitSyncAxis){if(s.view)s.secondaryView=[s.view[0],s.view[1]];else if(s.secondaryView)s.secondaryView=null}}
+export function toggleSecondaryDocument(key:string){const s=spectrumBrowser,i=s.secondaryDocKeys.indexOf(key);if(i>=0){if(s.secondaryDocKeys.length>1)s.secondaryDocKeys.splice(i,1)}else s.secondaryDocKeys.push(key)}
+export function toggleSecondaryCurve(key:string,curveId:string){const s=spectrumBrowser,list=s.secondaryHiddenCurves[key]??[],next=list.includes(curveId)?list.filter(v=>v!==curveId):[...list,curveId];s.secondaryHiddenCurves[key]=next}
+export function swapSplitPanes(){
+  const s=spectrumBrowser,primaryKeys=s.docs.filter(d=>d.visible).map(d=>d.key)
+  s.docs.forEach(d=>{d.visible=s.secondaryDocKeys.includes(d.key)})
+  s.secondaryDocKeys=primaryKeys
+  const hidden={} as Record<string,string[]>
+  for(const [key,list] of Object.entries(s.secondaryHiddenCurves)){const doc=s.docs.find(d=>d.key===key);if(doc){hidden[key]=doc.hiddenCurves;doc.hiddenCurves=list}}
+  s.secondaryHiddenCurves=hidden
+  const tmp=s.view;s.view=s.secondaryView;s.secondaryView=tmp
+}
+export function updateSpectrumSelection(patch:Partial<Selection>){
+  const s=spectrumBrowser;if(s.importing||!browserSelectionInfo.value)return
+  Object.assign(s,patch)
+  if(patch.sheet!==undefined)sheetDefaults()
+  if(patch.frame!==undefined)frameDefaults()
+  if(patch.x!==undefined)s.ys=s.ys.filter(y=>y!==s.x)
+  clearSelectionTimer();revision++;controller?.abort();s.pending=true;s.error='';pendingSelectionOperation=startOperation('selection','正在更新光谱选择…',{detail:activeDocument.value?.name})
+  selectionTimer=setTimeout(()=>{selectionTimer=undefined;void applySpectrum()},patch.start!==undefined?220:0)
+}
+export function disposeSpectrumSelection(){
+  clearSelectionTimer()
+  if(spectrumBrowser.pending)cancelSpectrum()
+}
+export function cancelSpectrum(){clearSelectionTimer();revision++;controller?.abort();pendingSelectionOperation=undefined;cancelOperations(['import','selection']);const s=spectrumBrowser;s.pending=false;s.importing=false;s.error='';s.notice=s.docs.length?'已取消；已加载文件保留':'已取消'}
+export async function importSpectrum(files?:File|File[]){
+  clearSelectionTimer()
+  cancelOperations(['import','selection'],'已被新的导入请求替代');pendingSelectionOperation=undefined
+  const id=++revision;controller?.abort();controller=new AbortController();const signal=controller.signal,s=spectrumBrowser,operation=startOperation('import','正在导入测量光谱…')
+  s.pending=true;s.importing=true;s.error='';s.notice=''
+  try{
+    let chosen:{name:string;bytes:Uint8Array}[]
+    if(files)chosen=await browserFiles(Array.isArray(files)?files:[files])
+    else{const picked=await selectedBytes();if(id!==revision)return;if(!picked){finishOperation(operation,'cancelled',{detail:'未选择文件'});return}chosen=picked}
+    if(id!==revision)return
+    s.failedFiles=[];let loaded=0
+    // Serial on purpose: the backend allows two concurrent browser requests.
+    for(const item of chosen){
+      if(id!==revision)return
+      try{
+        const info=await api<ImportInfo>('import',{name:item.name,data:base64(item.bytes)},signal)
+        if(id!==revision){release(info);return}
+        const selection=defaultSelection(info)
+        const measurement=await api<Measurement>('select',{document:info.document,options:optionsFrom(selection,info)},signal)
+        if(id!==revision){release(info);return}
+        addDocument(info,measurement,selection);loaded++
+      }catch(error){
+        if(id!==revision)return
+        if(signal.aborted)return
+        s.failedFiles.push({name:item.name,error:String(error instanceof Error?error.message:error)})
+      }
+    }
+    s.notice=loaded?`${loaded} 个文件已加载`+(s.failedFiles.length?`，${s.failedFiles.length} 个失败`:''):(s.failedFiles.length?'全部文件读取失败':'')
+    finishOperation(operation,loaded&&!s.failedFiles.length?'completed':'failed',{count:loaded,detail:chosen.length?s.notice:'未选择文件',error:s.failedFiles.length?s.failedFiles.map(f=>f.name+'：'+f.error).join('；'):!chosen.length?'未选择文件':undefined})
+  }catch(error){if(id===revision&&!signal.aborted){s.error=String(error instanceof Error?error.message:error);finishOperation(operation,'failed',{detail:'导入失败',error:s.error})}}
+  finally{if(id===revision){s.pending=false;s.importing=false}}
+}
+function retainView(result:Measurement,oldUnit:string|undefined){
+  const s=spectrumBrowser;if(!s.view)return
+  const low=result.xs[0]!,high=result.xs[result.xs.length-1]!
+  if(oldUnit!==result.unit||s.view[1]<=low||s.view[0]>=high){s.view=null;return}
+  s.view=[Math.max(low,s.view[0]),Math.min(high,s.view[1])]
+}
+export async function applySpectrum(){
+  clearSelectionTimer()
+  const s=spectrumBrowser,doc=activeDocument.value;if(!doc||s.importing)return
+  const id=++revision;controller?.abort();controller=new AbortController();const signal=controller.signal;s.pending=true;s.error=''
+  const selection=snapshot(),oldUnit=doc.spectrum.unit,operation=pendingSelectionOperation??startOperation('selection','正在更新光谱选择…',{detail:doc.name});pendingSelectionOperation=undefined
+  try{
+    const result=await api<Measurement>('select',{document:doc.key,options:optionsFrom(selection,doc.info)},signal)
+    if(id===revision){doc.selection=markRaw(selection);doc.spectrum=validate(result);doc.selectionError='';retainView(result,oldUnit);s.notice='';finishOperation(operation,'completed',{detail:`${doc.name} 选择已更新`})}
+  }catch(error){
+    if(id===revision&&!signal.aborted){doc.selectionError=String(error instanceof Error?error.message:error);s.error='';finishOperation(operation,'failed',{detail:'光谱选择更新失败',error:doc.selectionError})}
+  }finally{if(id===revision)s.pending=false}
+}
+export async function loadReferences(file?:File,user=false){
+  cancelOperations(['reference-local','reference-nist','reference-user'],'已被新的参考请求替代')
+  const id=++referenceRevision;referenceController?.abort();referenceController=new AbortController();const signal=referenceController.signal,s=spectrumBrowser,operation=startOperation(user?'reference-user':'reference-local',user?'正在加载用户参考谱线…':'正在加载本地谱线参考数据…');s.referencePending=true;s.nistPending=false;s.referenceError=''
+  try{
+    let body:Record<string,unknown>={}
+    if(user){const chosen=file?{name:file.name,bytes:new Uint8Array(await file.arrayBuffer())}:await selectedBytesReference();if(id!==referenceRevision)return;if(!chosen){finishOperation(operation,'cancelled',{detail:'未选择参考文件'});return}body={name:chosen.name,data:base64(chosen.bytes),options:{unit:s.userUnit,column:Number(s.userColumn),...(s.userElement.trim()?{element:s.userElement.trim()}:{}),...(s.userSpecies.trim()?{species:s.userSpecies.trim()}:{})}}}
+    const result=await api<{groups:ReferenceGroup[];issues:{file:string;error:string}[]}>('references',body,signal)
+    if(id!==referenceRevision)return
+    if(!result.groups.length)throw Error('没有可读取的谱线位置；上次成功数据保留')
+    const incoming=result.groups.map(g=>({...g,id:(user?'user:':'configured:')+g.id,originKind:user?'user' as const:'configured' as const}))
+    const active=new Set(s.references.filter(g=>s.selected.includes(g.id)).map(referenceKey))
+    const groups=user?[...s.references,...incoming]:[...s.references.filter(g=>!s.configuredIds.includes(g.id)),...incoming]
+    const unique=[...new Map(groups.map(g=>[g.id,g])).values()];if(unique.reduce((n,g)=>n+g.count,0)>100000)throw Error('合并参考线超过100000，请先清空参考库');s.references=markRaw(unique);s.referenceIssues=result.issues
+    if(!user){s.configuredIds=incoming.map(g=>g.id);s.configuredLoaded=true;s.configuredCount=incoming.reduce((n,g)=>n+g.count,0)}
+    s.addedElements=s.addedElements.filter(element=>unique.some(g=>g.element===element))
+    s.selected=unique.filter(g=>s.addedElements.includes(g.element)&&active.has(referenceKey(g))).map(g=>g.id)
+    for(const element of s.addedElements)s.rememberedSpecies[element]=(s.rememberedSpecies[element]??[]).filter(key=>unique.some(g=>g.element===element&&referenceKey(g)===key))
+    finishOperation(operation,'completed',{detail:user?'用户参考谱线已加载':'本地谱线库已加载',count:incoming.reduce((n,g)=>n+g.count,0)})
+  }catch(error){if(id===referenceRevision&&!signal.aborted){s.referenceError=String(error instanceof Error?error.message:error);finishOperation(operation,'failed',{error:s.referenceError,detail:'参考谱线加载失败'})}}
+  finally{if(id===referenceRevision)s.referencePending=false}
+}
+// Reference CSVs stay single-file; reuse the same dialog without multi-select.
+async function selectedBytesReference():Promise<{name:string;bytes:Uint8Array}|null>{
+  if(!isTauri())return null
+  const path=await open({multiple:false,directory:false,title:'选择参考谱线 CSV',filters:[{name:'参考谱线',extensions:['csv']}]})
+  if(!path||typeof path!=='string')return null
+  const info=await stat(path)
+  if(!info.isFile||info.size>MAX_FILE_BYTES||info.size===0)throw Error('请选择不超过32MB的非空文件')
+  return{name:fileName(path),bytes:await readFile(path)}
+}
+export function cancelReferences(){referenceRevision++;referenceController?.abort();cancelOperations(['reference-local','reference-nist','reference-user']);spectrumBrowser.referencePending=false;spectrumBrowser.nistPending=false}
+export async function loadNistReferences(element=spectrumBrowser.nistElement){
+  cancelOperations(['reference-local','reference-nist','reference-user'],'已被新的参考请求替代')
+  const id=++referenceRevision;referenceController?.abort();referenceController=new AbortController();const signal=referenceController.signal,s=spectrumBrowser,operation=startOperation('reference-nist',`正在从 NIST 加载 ${element}…`,{element});s.referencePending=false;s.nistPending=true;s.referenceError='';s.nistElement=element
+  try{
+    const result=await api<{groups:ReferenceGroup[];issues:{file:string;error:string}[]}>('references',{source:'nist',element},signal);if(id!==referenceRevision)return
+    if(!result.groups.length)throw Error('NIST未返回可用Persistent Lines：'+(result.issues?.map(x=>x.error).join('; ')||'无有效表'))
+    const nist:ReferenceGroup[]=result.groups.map(g=>({...g,originKind:'nist' as const,id:'nist:'+g.id}))
+    const previous=s.references.filter(g=>g.originKind==='nist'&&g.element===element)
+    const old=s.references.filter(g=>!previous.includes(g))
+    // Mark this element as explicitly loaded from the online source; earlier
+    // selections (e.g. local lines) stay untouched for their own mode.
+    s.elementLoaded[element]=[...new Set<('configured'|'nist'|'user')>([...(s.elementLoaded[element]??[]),'nist'])]
+    const selectedKeys=new Set(s.references.filter(g=>s.selected.includes(g.id)).map(referenceKey))
+    const merged=[...old,...nist];if(merged.reduce((n,g)=>n+g.count,0)>100000)throw Error('合并参考线超过100000，请先清空参考库')
+    s.references=markRaw(merged);s.nistIssues=result.issues;s.nistStatus=element+' 可用态：'+nist.map(g=>g.species).join(' / ');s.addedElements=s.addedElements.includes(element)?s.addedElements:[...s.addedElements,element];s.nistOk=true
+    s.selected=merged.filter(g=>selectedKeys.has(referenceKey(g))||nist.includes(g)&&!previous.some(p=>p.species===g.species)).map(g=>g.id)
+    s.rememberedSpecies[element]=merged.filter(g=>g.element===element&&s.selected.includes(g.id)).map(referenceKey)
+    finishOperation(operation,'completed',{detail:`NIST ${element} 谱线已加载`,count:nist.reduce((n,g)=>n+g.count,0)})
+  }catch(error){if(id===referenceRevision&&!signal.aborted){s.referenceError=String(error instanceof Error?error.message:error);s.nistOk=false;finishOperation(operation,'failed',{error:s.referenceError,detail:`NIST ${element} 加载失败`})}}finally{if(id===referenceRevision)s.nistPending=false}
+}
+export function clearReferences(){cancelReferences();const s=spectrumBrowser;s.references=[];s.selected=[];s.addedElements=[];s.rememberedSpecies={};s.elementLoaded={};s.configuredIds=[];s.configuredLoaded=false;s.configuredCount=0;s.referenceError='';s.referenceIssues=[];s.nistIssues=[];s.nistStatus='';s.nistOk=null;s.referenceSource=''}
+// High-contrast reference palette. The first 16 elements get widely separated
+// hues; beyond that, golden-angle stepping never repeats a nearby hue.
+const REFERENCE_ELEMENT_HUES=[210,14,142,282,340,184,42,252,98,312,0,164,228,72,268,28]
+function romanStage(species:string){const table:Record<string,number>={I:1,II:2,III:3,IV:4,V:5,VI:6,VII:7,VIII:8,IX:9,X:10};const key=(/^\s*([IVX]+)\s*$/i.exec(species)?.[1]??'').toUpperCase();return (table[key]??1)-1}
+function ensureElementSlot(element:string){if(!elementColorSlots.has(element))elementColorSlots.set(element,elementColorSlots.size);return elementColorSlots.get(element)!}
+// Pure numeric slot computation; both the element color and the group color
+// derive from this so the canvas never falls back to a default hue.
+export function referenceElementHsl(element:string,dark=false):{h:number;s:number;l:number}{
+  const slot=ensureElementSlot(element)
+  const hue=slot<REFERENCE_ELEMENT_HUES.length?REFERENCE_ELEMENT_HUES[slot]:(210+slot*137.508)%360
+  const saturation=slot<REFERENCE_ELEMENT_HUES.length?68+(slot%3):72
+  const light=dark?66:40
+  return{h:hue,s:saturation,l:light}
+}
+export function referenceElementColor(element:string,dark=false):string{
+  const {h,s,l}=referenceElementHsl(element,dark)
+  return 'hsl('+h.toFixed(1)+' '+s+'% '+l+'%)'
+}
+export function referenceGroupColor(group:Pick<ReferenceGroup,'element'|'species'>,dark=false):string{
+  const base=referenceElementHsl(group.element,dark)
+  const idx=romanStage(group.species)
+  const hue=(base.h+idx*12)%360
+  const light=Math.max(28,Math.min(78,(dark?64:39)+idx*4))
+  return 'hsl('+hue.toFixed(0)+' '+base.s.toFixed(0)+'% '+light.toFixed(0)+'%)'
+}
+function referenceKey(g:ReferenceGroup){return JSON.stringify([g.originKind,g.source,g.element,g.species,g.original_unit,g.originKind==='user'?g.sha256:''])}
+export function addReferenceElement(element:string){
+  const s=spectrumBrowser
+  const kinds=s.referenceSource==='nist'?['nist','user']:['configured','user']
+  const groups=s.references.filter(g=>g.element===element&&(g.originKind==='user'||kinds.includes(g.originKind??'')))
+  if(!groups.length)return
+  for(const g of groups)if(g.originKind){const loaded=s.elementLoaded[element]??[];if(!loaded.includes(g.originKind))s.elementLoaded[element]=[...loaded,g.originKind as 'configured'|'nist'|'user']}
+  if(!s.addedElements.includes(element))s.addedElements.push(element)
+  for(const g of groups)if(!s.selected.includes(g.id))s.selected.push(g.id)
+  s.rememberedSpecies[element]=[...new Set([...(s.rememberedSpecies[element]??[]),...groups.map(referenceKey)])]
+}
+// Lines display once their (element, source) pair has been explicitly loaded:
+// user CSVs always display, and loaded lines stay visible no matter which
+// library's workflow is active — switching modes never hides loaded history,
+// and never adds lines from a source the user did not explicitly load.
+export function setReferenceSource(source:ReferenceSource){spectrumBrowser.referenceSource=source}
+export function sourceAllowed(group:ReferenceGroup){
+  if(group.originKind==='user')return true
+  return (spectrumBrowser.elementLoaded[group.element]??[]).includes(group.originKind as 'configured'|'nist')
+}
+export function clearReferenceSource(){spectrumBrowser.referenceSource=''}
+export function toggleReferenceElement(element:string){
+  const s=spectrumBrowser,kinds=s.referenceSource==='nist'?['nist','user']:['configured','user']
+  const groups=s.references.filter(g=>g.element===element&&kinds.includes(g.originKind??''))
+  const selected=groups.filter(g=>s.selected.includes(g.id))
+  if(selected.length){s.rememberedSpecies[element]=selected.map(referenceKey);s.selected=s.selected.filter(id=>!groups.some(g=>g.id===id))}
+  else{const previous=s.rememberedSpecies[element],remembered=previous?.length?groups.filter(g=>previous.includes(referenceKey(g))):[],targets=remembered.length?remembered:groups;s.selected=[...new Set([...s.selected,...targets.map(g=>g.id)])]}
+}
+export function toggleReferenceSpecies(id:string){const s=spectrumBrowser,group=s.references.find(g=>g.id===id);if(!group)return;s.selected=s.selected.includes(id)?s.selected.filter(v=>v!==id):[...s.selected,id];const active=s.references.filter(g=>g.element===group.element&&s.selected.includes(g.id));if(active.length)s.rememberedSpecies[group.element]=active.map(referenceKey)}
+export function cancelProcessing(){processingRevision++;processingController?.abort();cancelOperations(['processing']);spectrumBrowser.processingPending=false}
+export function clearProcessing(){cancelProcessing();spectrumBrowser.processingResult=null;spectrumBrowser.processingView='original';spectrumBrowser.processingError=''}
+export function resetProcessingStage(stage:ProcessingStage){
+  const p=spectrumBrowser.processing
+  if(stage==='bg'){p.order='6';p.max_iter='1000';p.epsilon='0.0001'}
+  else if(stage==='ec'){spectrumBrowser.efficiencyFile=null}
+  else if(stage==='pf'){p.wavelet='mexh';p.scales='1,2,3,4,5,6,7';p.neighbor='2';p.min_length='2';p.threshold='200';p.window='3'}
+  else if(stage==='dc'){p.calibration_element='Al';p.max_degree='3';p.tolerance='0.5'}
+}
+export function commitProcessingStage(stage:ProcessingStage){
+  const p=spectrumBrowser.processing,saved=spectrumBrowser.savedProcessing
+  if(stage==='bg')Object.assign(saved,{order:p.order,max_iter:p.max_iter,epsilon:p.epsilon})
+  else if(stage==='ec')spectrumBrowser.savedEfficiencyFile=spectrumBrowser.efficiencyFile
+  else if(stage==='pf')Object.assign(saved,{wavelet:p.wavelet,scales:p.scales,neighbor:p.neighbor,min_length:p.min_length,threshold:p.threshold,window:p.window})
+  else if(stage==='dc')Object.assign(saved,{calibration_element:p.calibration_element,max_degree:p.max_degree,tolerance:p.tolerance})
+}
+export function revertProcessingStage(stage:ProcessingStage){
+  const p=spectrumBrowser.processing,saved=spectrumBrowser.savedProcessing
+  if(stage==='bg')Object.assign(p,{order:saved.order,max_iter:saved.max_iter,epsilon:saved.epsilon})
+  else if(stage==='ec')spectrumBrowser.efficiencyFile=spectrumBrowser.savedEfficiencyFile
+  else if(stage==='pf')Object.assign(p,{wavelet:saved.wavelet,scales:saved.scales,neighbor:saved.neighbor,min_length:saved.min_length,threshold:saved.threshold,window:saved.window})
+  else if(stage==='dc')Object.assign(p,{calibration_element:saved.calibration_element,max_degree:saved.max_degree,tolerance:saved.tolerance})
+}
+export function isProcessingStageDirty(stage:ProcessingStage):boolean{
+  const p=spectrumBrowser.processing,saved=spectrumBrowser.savedProcessing
+  if(stage==='bg')return p.order!==saved.order||p.max_iter!==saved.max_iter||p.epsilon!==saved.epsilon
+  if(stage==='ec'){const current=spectrumBrowser.efficiencyFile,effective=spectrumBrowser.savedEfficiencyFile;return (current??null)!==(effective??null)}
+  if(stage==='pf')return p.wavelet!==saved.wavelet||p.scales!==saved.scales||p.neighbor!==saved.neighbor||p.min_length!==saved.min_length||p.threshold!==saved.threshold||p.window!==saved.window
+  return p.calibration_element!==saved.calibration_element||p.max_degree!==saved.max_degree||p.tolerance!==saved.tolerance
+}
+export function setProcessingTarget(value:string){
+  const s=spectrumBrowser,split=value.indexOf(':')
+  if(split<=0)return
+  const docKey=value.slice(0,split),curve=value.slice(split+1)
+  if(!s.docs.some(d=>d.key===docKey))return
+  if(s.target?.docKey!==docKey||s.target.curve!==curve){s.target={docKey,curve};clearProcessing()}
+}
+export function processingParameters(){const s=spectrumBrowser,p=s.savedProcessing;return{mode:p.mode,order:Number(p.order),epsilon:Number(p.epsilon),max_iter:Number(p.max_iter),wavelet:p.wavelet,scales:p.scales.split(/[ ,;]+/).filter(Boolean).map(Number),neighbor:Number(p.neighbor),min_length:Number(p.min_length),threshold:Number(p.threshold),window:Number(p.window),drift_correction:p.drift_correction,calibration_element:p.calibration_element.trim()||'Al',max_degree:Number(p.max_degree),tolerance:Number(p.tolerance),efficiency_correction:p.efficiency_correction===true,efficiency_snapshot:p.efficiency_correction===true?s.savedEfficiencyFile:undefined}}
+export async function runProcessing(){
+  const s=spectrumBrowser,doc=s.docs.find(d=>d.key===s.target?.docKey)
+  if(!doc||!s.target)return
+  const id=++processingRevision;processingController?.abort();processingController=new AbortController();const signal=processingController.signal
+  const parameters=processingParameters(),spectrum=doc.spectrum,curve=s.target.curve,operation=startOperation('processing','正在进行光谱预处理计算…',{detail:doc.name})
+  s.processingPending=true;s.processingError=''
+  try{
+    const body:Record<string,unknown>={document:doc.key,options:optionsFrom(doc.selection,doc.info),curve,parameters}
+    if(parameters.drift_correction){
+      // Theoretical positions for drift matching: every selected, allowed
+      // reference group's wavelengths, sorted and deduplicated.
+      const seen=new Set<string>()
+      const positions:number[]=[]
+      for(const g of s.references)if(s.selected.includes(g.id)&&sourceAllowed(g))for(const v of g.xs){const key=v.toFixed(9);if(!seen.has(key)){seen.add(key);positions.push(v)}}
+      body.reference_xs=positions.sort((a,b)=>a-b)
+    }
+    const result=await api<ProcessingResult>('process',body,signal)
+    if(id===processingRevision&&doc.spectrum===spectrum&&s.target?.curve===curve){s.processingResult=markRaw({...result,docKey:doc.key});s.processingView=result.corrected?'corrected':'original';finishOperation(operation,'completed',{detail:'预处理计算完成',count:result.peaks.length})}
+    else finishOperation(operation,'cancelled',{detail:'处理输入已变化，旧结果未应用'})
+  }catch(error){if(id===processingRevision&&!signal.aborted){s.processingError=String(error instanceof Error?error.message:error);finishOperation(operation,'failed',{detail:'预处理计算失败',error:s.processingError})}}
+  finally{if(id===processingRevision)s.processingPending=false}
+}

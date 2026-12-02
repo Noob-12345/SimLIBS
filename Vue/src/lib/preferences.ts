@@ -1,17 +1,27 @@
 import { computed, reactive, ref, watch } from 'vue'
-import { isTauri } from '@tauri-apps/api/core'
+import { invoke, isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { defaultOutputDirectory, ensureDefaultOutputDirectory } from './outputDirectory'
 export type ThemeMode = 'light' | 'dark' | 'system'
 export type Palette = 'amber' | 'ocean' | 'violet' | 'forest' | 'rose'
-export interface Preferences { mode: ThemeMode; palette: Palette; reducedMotion: boolean; endpoint: string; backendToken: string; pythonPath: string; driverPath: string; outputDirectory: string }
+export const UI_ZOOM_MIN = 80
+export const UI_ZOOM_MAX = 150
+export const UI_ZOOM_STEP = 10
+export function clampUiZoom(value: unknown): number {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return 100
+  const num = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(num)) return 100
+  const snapped = Math.round(num / UI_ZOOM_STEP) * UI_ZOOM_STEP
+  return Math.max(UI_ZOOM_MIN, Math.min(UI_ZOOM_MAX, snapped))
+}
+export interface Preferences { mode: ThemeMode; palette: Palette; uiZoom: number; reducedMotion: boolean; endpoint: string; backendToken: string; pythonPath: string; driverPath: string; outputDirectory: string }
 const key = 'simlibs-vue-preferences-v1'
-const defaults: Preferences = { mode: 'light', palette: 'amber', reducedMotion: false, endpoint: '', backendToken: '', pythonPath: '', driverPath: '', outputDirectory: defaultOutputDirectory }
+const defaults: Preferences = { mode: 'light', palette: 'amber', uiZoom: 100, reducedMotion: false, endpoint: '', backendToken: '', pythonPath: '', driverPath: '', outputDirectory: defaultOutputDirectory }
 export const palettes: { id: Palette; label: string; color: string; dark: string; text: string }[] = [
   { id: 'amber', label: '琥珀', color: '#e5a327', dark: '#efbb58', text: '#94600d' }, { id: 'ocean', label: '海蓝', color: '#73b1e4', dark: '#83bff0', text: '#326a96' }, { id: 'violet', label: '鸢尾', color: '#ac92da', dark: '#bda1ee', text: '#7250a0' }, { id: 'forest', label: '松绿', color: '#80b9a1', dark: '#85c9ac', text: '#386b55' }, { id: 'rose', label: '蔷薇', color: '#da92a0', dark: '#eea6b4', text: '#965367' }
 ]
 export const storageMessage = ref('')
-function load(): Preferences { try { const raw = JSON.parse(localStorage.getItem(key) || '{}') as Partial<Preferences>; return { mode: ['light','dark','system'].includes(raw.mode ?? '') ? raw.mode! : 'light', palette: palettes.some(p => p.id === raw.palette) ? raw.palette! : 'amber', reducedMotion: raw.reducedMotion === true, endpoint: typeof raw.endpoint === 'string' && raw.endpoint !== 'http://127.0.0.1:8517' ? raw.endpoint : defaults.endpoint, backendToken: typeof raw.backendToken === 'string' ? raw.backendToken : '', pythonPath: typeof raw.pythonPath === 'string' ? raw.pythonPath : '', driverPath: typeof raw.driverPath === 'string' ? raw.driverPath : '', outputDirectory: typeof raw.outputDirectory === 'string' && raw.outputDirectory.trim() ? raw.outputDirectory : defaultOutputDirectory } } catch { storageMessage.value = '本地偏好无法读取，已采用默认外观'; return { ...defaults } } }
+function load(): Preferences { try { const raw = JSON.parse(localStorage.getItem(key) || '{}') as Partial<Preferences>; return { mode: ['light','dark','system'].includes(raw.mode ?? '') ? raw.mode! : 'light', palette: palettes.some(p => p.id === raw.palette) ? raw.palette! : 'amber', uiZoom: clampUiZoom(raw.uiZoom), reducedMotion: raw.reducedMotion === true, endpoint: typeof raw.endpoint === 'string' && raw.endpoint !== 'http://127.0.0.1:8517' ? raw.endpoint : defaults.endpoint, backendToken: typeof raw.backendToken === 'string' ? raw.backendToken : '', pythonPath: typeof raw.pythonPath === 'string' ? raw.pythonPath : '', driverPath: typeof raw.driverPath === 'string' ? raw.driverPath : '', outputDirectory: typeof raw.outputDirectory === 'string' && raw.outputDirectory.trim() ? raw.outputDirectory : defaultOutputDirectory } } catch { storageMessage.value = '本地偏好无法读取，已采用默认外观'; return { ...defaults } } }
 export const outputDirectoryError = ref('')
 void ensureDefaultOutputDirectory().then(path => { if (savedPreferences.value.outputDirectory === defaultOutputDirectory) savedPreferences.value = {...savedPreferences.value, outputDirectory: path}; if (preferences.outputDirectory === defaultOutputDirectory) preferences.outputDirectory = path }).catch(() => { outputDirectoryError.value = '默认输出目录无法创建，请检查目录权限' })
 export const savedPreferences = ref(load())
@@ -86,9 +96,70 @@ export function setThemeMode(mode: ThemeMode) {
   preferences.mode = mode
   try { const next = { ...savedPreferences.value, mode }; localStorage.setItem(key, JSON.stringify(next)); savedPreferences.value = next; storageMessage.value = '' } catch { storageMessage.value = '主题仅在当前应用生效，本地保存失败' }
 }
+export const zoomHud = reactive({ visible: false, percent: preferences.uiZoom, hint: '默认比例' })
+let zoomBusy = false, zoomRevision = 0, requestedZoom = preferences.uiZoom
+let zoomHudTimer: ReturnType<typeof setTimeout> | undefined
+function showZoomHud(percent: number, hint: string) {
+  zoomHud.percent = percent
+  zoomHud.hint = hint
+  zoomHud.visible = true
+  clearTimeout(zoomHudTimer)
+  zoomHudTimer = setTimeout(() => { if (!disposed) zoomHud.visible = false }, 1400)
+}
+async function syncNativeZoom() {
+  if (zoomBusy || disposed || !isTauri()) return
+  zoomBusy = true
+  try {
+    while (!disposed) {
+      const revision = zoomRevision, zoom = requestedZoom / 100
+      try { await invoke('set_ui_zoom', { zoom }) }
+      catch { /* keep UI interactive if native zoom fails */ }
+      if (revision === zoomRevision) break
+    }
+  } finally { zoomBusy = false }
+}
+function applyUiZoom(percent: number) {
+  const root = document.documentElement
+  requestedZoom = percent
+  if (isTauri()) {
+    root.style.zoom = ''
+    root.style.setProperty('--ui-zoom', '1')
+    zoomRevision++
+    void syncNativeZoom()
+  } else {
+    const factor = percent / 100
+    root.style.zoom = String(factor)
+    root.style.setProperty('--ui-zoom', String(factor))
+  }
+}
+const stopZoom = watch(() => preferences.uiZoom, percent => { applyUiZoom(clampUiZoom(percent)) }, { immediate: true, flush: 'sync' })
+function persistUiZoom(percent: number) {
+  preferences.uiZoom = percent
+  try { const next = { ...savedPreferences.value, uiZoom: percent }; localStorage.setItem(key, JSON.stringify(next)); savedPreferences.value = next; storageMessage.value = '' }
+  catch { storageMessage.value = '缩放比例仅在当前应用生效，本地保存失败' }
+}
+export function setUiZoom(percent: number, showHud = false) {
+  const next = clampUiZoom(percent)
+  persistUiZoom(next)
+  if (showHud) showZoomHud(next, next === 100 ? '默认比例' : 'Ctrl+0 重置')
+}
+export function stepUiZoom(deltaSteps: number, showHud = false) {
+  const current = clampUiZoom(preferences.uiZoom)
+  const next = clampUiZoom(current + deltaSteps * UI_ZOOM_STEP)
+  const atLimit = next === current && deltaSteps !== 0
+  if (!atLimit) persistUiZoom(next)
+  if (showHud) {
+    const hint = atLimit ? (deltaSteps > 0 ? '已达上限' : '已达下限') : next === 100 ? '默认比例' : 'Ctrl+0 重置'
+    showZoomHud(next, hint)
+  }
+}
+export function resetUiZoom(showHud = false) {
+  persistUiZoom(100)
+  if (showHud) showZoomHud(100, '默认比例')
+}
 export function setPalette(palette: Palette) {
   if (!palettes.some(option => option.id === palette)) return
   preferences.palette = palette
   try { const next = { ...savedPreferences.value, palette }; localStorage.setItem(key, JSON.stringify(next)); savedPreferences.value = next; storageMessage.value = '' } catch { storageMessage.value = '配色仅在当前应用生效，本地保存失败' }
 }
-export function disposePreferences() { disposed = true; appearanceRevision++; clearAppearanceTimers(); appearancePhase.value = 'idle'; stopNative(); stop(); media.removeEventListener('change', listener); reduceMedia.removeEventListener('change', reduceListener) }
+export function disposePreferences() { disposed = true; appearanceRevision++; clearAppearanceTimers(); clearTimeout(zoomHudTimer); zoomHud.visible = false; appearancePhase.value = 'idle'; stopNative(); stopZoom(); stop(); media.removeEventListener('change', listener); reduceMedia.removeEventListener('change', reduceListener) }

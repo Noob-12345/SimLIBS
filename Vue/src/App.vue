@@ -1,10 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { isTauri } from '@tauri-apps/api/core'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import AppIcon from './components/AppIcon.vue'
 import ThemeMenu from './components/ThemeMenu.vue'
 import RuntimeStatus from './components/RuntimeStatus.vue'
+import EnvironmentSetup from './components/EnvironmentSetup.vue'
+import { installEnvironmentSetup, uninstallEnvironmentSetup } from './lib/environment'
 import SinglePage from './pages/SinglePage.vue'
+import SpectrumBrowserPage from './pages/SpectrumBrowserPage.vue'
 import BatchPage from './pages/BatchPage.vue'
 import ScanPage from './pages/ScanPage.vue'
 import JobsPage from './pages/JobsPage.vue'
@@ -12,16 +16,29 @@ import SettingsPage from './pages/SettingsPage.vue'
 import AdvancedPage from './pages/AdvancedPage.vue'
 import LinksPage from './pages/LinksPage.vue'
 import { disposeTimers, page, tasks, refreshTasks } from './lib/workbench'
-import { appearancePhase, disposePreferences, nativeThemeError, preferences, setPalette, setThemeMode } from './lib/preferences'
+import { operations, runningOperations } from './lib/operationStatus'
+import { appearancePhase, disposePreferences, nativeThemeError, preferences, resetUiZoom, setPalette, setThemeMode, stepUiZoom, zoomHud } from './lib/preferences'
 import { connectBackend, service } from './lib/backend'
 import { savedPreferences } from './lib/preferences'
 import type { Page } from './lib/model'
-import { installAutoHideScrollbar } from './lib/useSynchronizedScroll'
+import { installIdleScrollbarAutoHide } from './lib/useSynchronizedScroll'
 import './styles.css'
-let disposeScrollbar: (() => void) | undefined
-onMounted(() => { disposeScrollbar = installAutoHideScrollbar(document.documentElement) })
-onUnmounted(() => disposeScrollbar?.())
+let scrollbarIdle: { wake: () => void; dispose: () => void } | undefined
+function onZoomKeydown(event: KeyboardEvent) {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return
+  if (event.key === '+' || event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd') {
+    event.preventDefault(); event.stopPropagation(); stepUiZoom(1, true)
+  } else if (event.key === '-' || event.key === '_' || event.code === 'Minus' || event.code === 'NumpadSubtract') {
+    event.preventDefault(); event.stopPropagation(); stepUiZoom(-1, true)
+  } else if (event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0') {
+    event.preventDefault(); event.stopPropagation(); resetUiZoom(true)
+  }
+}
+watch(page, () => { if (window.scrollY) window.scrollTo(0, 0); scrollbarIdle?.wake() })
+onMounted(() => { scrollbarIdle = installIdleScrollbarAutoHide(1200); installEnvironmentSetup(); window.addEventListener('keydown', onZoomKeydown, { capture: true }) })
+onUnmounted(() => { window.removeEventListener('keydown', onZoomKeydown, true); scrollbarIdle?.dispose(); uninstallEnvironmentSetup() })
 const pages: { id: Page; label: string; subtitle: string }[] = [
+  { id: 'spectrum-browser', label: '光谱浏览', subtitle: '' },
   { id: 'single', label: '单次模拟', subtitle: '' },
   { id: 'batch', label: '批量模拟', subtitle: '' },
   { id: 'scan', label: '参数扫描', subtitle: '' },
@@ -32,23 +49,22 @@ const pages: { id: Page; label: string; subtitle: string }[] = [
 ]
 const current = computed(() => pages.find(p => p.id === page.value)!)
 const taskStatus = computed(() => {
-  const running = tasks.filter(task => task.status === 'running')
-  const candidates = running.length ? running : tasks.filter(task => ['completed', 'failed', 'cancelled'].includes(task.status))
-  const target = candidates.reduce<(typeof tasks)[number] | undefined>((latest, task) => {
-    const time = running.length ? task.startedAt : task.endedAt ?? task.startedAt
-    const latestTime = latest ? (running.length ? latest.startedAt : latest.endedAt ?? latest.startedAt) : -Infinity
-    return !latest || time > latestTime ? task : latest
-  }, undefined)
+  const taskRunning = tasks.filter(task => task.status === 'running')
+  const running = [...runningOperations.value.map(operation => ({ operation, startedAt: operation.startedAt })), ...taskRunning.map(task => ({ task, startedAt: task.startedAt }))]
+  if (running.length) {
+    const latest = running.sort((a, b) => b.startedAt - a.startedAt)[0]!
+    const destination = 'operation' in latest ? '光谱浏览' : latest.task!.kind === 'convert' ? '光谱浏览' : pages.find(item => item.id === latest.task!.kind)!.label
+    const label = 'operation' in latest ? latest.operation!.label : latest.task!.summary || '任务进行中'
+    return { status: 'running' as const, count: running.length, icon: 'jobs', targetPage: 'operation' in latest ? 'spectrum-browser' as Page : latest.task!.kind === 'convert' ? 'spectrum-browser' as Page : latest.task!.kind, label: label + '，前往' + destination }
+  }
+  const terminalOperations = operations.filter(operation => operation.state !== 'running')
+  const terminalTasks = tasks.filter(task => ['completed', 'failed', 'cancelled'].includes(task.status))
+  const candidates = [...terminalOperations.map(operation => ({ state: operation.state, time: operation.endedAt ?? operation.startedAt, icon: operation.state === 'completed' ? 'check' : operation.state === 'failed' ? 'close' : 'pause', text: operation.state === 'completed' ? '已完成' : operation.state === 'failed' ? '失败' : '已取消', label: operation.error || operation.detail || operation.label, targetPage: 'spectrum-browser' as Page })), ...terminalTasks.map(task => ({ state: task.status, time: task.endedAt ?? task.startedAt, icon: task.status === 'completed' ? 'check' : task.status === 'failed' ? 'close' : 'pause', text: task.status === 'completed' ? '已完成' : task.status === 'failed' ? '失败' : '已取消', label: task.summary, targetPage: task.kind === 'convert' ? 'spectrum-browser' as Page : task.kind }))]
+  const target = candidates.sort((a, b) => b.time - a.time)[0]
   if (!target) return null
-  const state = {
-    running: { icon: 'jobs', text: '进行中' }, completed: { icon: 'check', text: '已完成' },
-    failed: { icon: 'close', text: '失败' }, cancelled: { icon: 'pause', text: '已取消' }
-  }[target.status]
-  const destination = pages.find(item => item.id === target.kind)!.label
-  return { target, count: running.length, icon: state.icon,
-    label: running.length ? String(running.length) + ' 项任务进行中，前往' + destination : '最近 1 项任务' + state.text + '，前往' + destination }
+  return { status: target.state, count: 0, icon: target.icon, targetPage: target.targetPage, label: target.label + '；' + target.text + '，前往' + (target.targetPage === 'spectrum-browser' ? '光谱浏览' : pages.find(item => item.id === target.targetPage)!.label) }
 })
-function goToTask() { if (taskStatus.value) page.value = taskStatus.value.target.kind }
+function goToTask() { if (taskStatus.value) page.value = taskStatus.value.targetPage }
 const repositoryUrl = 'https://github.com/Noob-12345/SimLIBS'
 const repositoryOpening = ref(false), repositoryError = ref('')
 async function openRepository() {
@@ -70,11 +86,12 @@ onUnmounted(() => { disposeTimers(); disposePreferences() })
       <RuntimeStatus />
     </aside>
     <main class="main-shell">
-      <header class="topbar"><h1 class="topbar-title"><span class="topbar-context">工作空间 <span aria-hidden="true">/</span></span><span class="topbar-current">{{ current.label }}</span></h1><div><div class="topbar-actions"><button v-if="taskStatus" type="button" :class="['icon-btn', 'task-status-button', 'task-status-' + taskStatus.target.status]" :title="taskStatus.label" :aria-label="taskStatus.label" @click="goToTask"><AppIcon :name="taskStatus.icon" :size="18" /><span v-if="taskStatus.count > 1" class="task-status-count" aria-hidden="true">{{ taskStatus.count > 99 ? '99+' : taskStatus.count }}</span></button><ThemeMenu :mode="preferences.mode" :palette="preferences.palette" @select="setThemeMode" @palette="setPalette" /><div class="repository-control"><button type="button" class="icon-btn theme-trigger" aria-label="打开 GitHub 项目" title="GitHub 项目" :disabled="repositoryOpening" @click="openRepository"><AppIcon name="github" :size="18" /></button><p v-if="repositoryError" class="repository-feedback" role="status">{{ repositoryError }}</p></div></div></div></header>
+      <header class="topbar"><h1 class="topbar-title"><span class="topbar-context">工作空间 <span aria-hidden="true">/</span></span><span class="topbar-current">{{ current.label }}</span></h1><div><div class="topbar-actions"><button v-if="taskStatus" type="button" :class="['icon-btn', 'task-status-button', 'task-status-' + taskStatus.status]" :title="taskStatus.label" :aria-label="taskStatus.label" @click="goToTask"><AppIcon :name="taskStatus.icon" :size="18" /><span v-if="taskStatus.count > 1" class="task-status-count" aria-hidden="true">{{ taskStatus.count > 99 ? '99+' : taskStatus.count }}</span></button><ThemeMenu :mode="preferences.mode" :palette="preferences.palette" @select="setThemeMode" @palette="setPalette" /><div class="repository-control"><button type="button" class="icon-btn theme-trigger" aria-label="打开 GitHub 项目" title="GitHub 项目" :disabled="repositoryOpening" @click="openRepository"><AppIcon name="github" :size="18" /></button><p v-if="repositoryError" class="repository-feedback" role="status">{{ repositoryError }}</p></div></div></div></header>
       <div class="workspace"><p v-if="service.error" class="error-text" role="alert">{{ service.error }}</p><p v-if="nativeThemeError" class="error-text" role="alert">{{ nativeThemeError }}</p>
-        <Transition name="page" mode="out-in"><SinglePage v-if="page === 'single'" /><BatchPage v-else-if="page === 'batch'" /><ScanPage v-else-if="page === 'scan'" /><AdvancedPage v-else-if="page === 'advanced'" /><LinksPage v-else-if="page === 'links'" /><JobsPage v-else-if="page === 'jobs'" /><SettingsPage v-else /></Transition>
+        <EnvironmentSetup v-if="isTauri()" />
+        <Transition name="page" mode="out-in"><SpectrumBrowserPage v-if="page === 'spectrum-browser'" /><SinglePage v-else-if="page === 'single'" /><BatchPage v-else-if="page === 'batch'" /><ScanPage v-else-if="page === 'scan'" /><AdvancedPage v-else-if="page === 'advanced'" /><LinksPage v-else-if="page === 'links'" /><JobsPage v-else-if="page === 'jobs'" /><SettingsPage v-else /></Transition>
       </div>
     </main>
   </div>
-  <Teleport to="body"><div :class="['theme-veil', { 'is-blurring': appearancePhase === 'blurring' }]" :data-phase="appearancePhase" aria-hidden="true" /></Teleport>
+  <Teleport to="body"><div :class="['theme-veil', { 'is-blurring': appearancePhase === 'blurring' }]" :data-phase="appearancePhase" aria-hidden="true" /><Transition name="zoom-hud"><div v-if="zoomHud.visible" class="zoom-hud" role="status" aria-live="polite"><AppIcon name="monitor" :size="14" /><strong class="mono">{{ zoomHud.percent }}%</strong><span>{{ zoomHud.hint }}</span></div></Transition></Teleport>
 </template>

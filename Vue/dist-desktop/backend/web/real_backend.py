@@ -57,17 +57,37 @@ class RealBackend:
         # 避免首次打开页面时引擎状态接口阻塞数秒。
         threading.Thread(target=self._prewarm, daemon=True).start()
 
+    SHUTDOWN_GRACE_SECONDS = 1.5
+
     def shutdown(self):
         with self._lock:
+            if self.__dict__.get('_shutdown_done'): return
+            self.__dict__['_shutdown_done'] = True
             jobs = list(self._jobs.values())
         for job in jobs:
-            if job.get('controller') and job['status'] not in TERMINAL_STATUSES:
-                self.cancel(job['job_id'])
-        deadline = time.monotonic() + 4
+            controller = job.get('controller')
+            if controller and job['status'] not in TERMINAL_STATUSES:
+                try: self.cancel(job['job_id'])
+                except Exception: pass
+        deadline = time.monotonic() + self.SHUTDOWN_GRACE_SECONDS
         while time.monotonic() < deadline:
             if all(job['status'] in TERMINAL_STATUSES for job in jobs): break
             time.sleep(.05)
-        self._persist_session()
+        for job in jobs:
+            controller = job.get('controller')
+            if controller and job['status'] not in TERMINAL_STATUSES:
+                try:
+                    controller.force_close()
+                    self._finish(job['job_id'], 'cancelled', error='服务关闭，已强制清理任务进程树')
+                except Exception as exc:
+                    try: self._finish(job['job_id'], 'failed', error=f'服务关闭清理失败：{exc}')
+                    except Exception: pass
+        for job in jobs:
+            try:
+                for q in list(job.get('subs') or []): q.close()
+            except Exception: pass
+        try: self._persist_session()
+        except Exception: pass
 
     def _prewarm(self) -> None:
         try:
@@ -363,6 +383,17 @@ class RealBackend:
         summary = f'{axis} {req.start:g}→{req.end:g} · {req.frames} 帧 · {req.params.summary()} · {comp_txt}'
         return self._launch('扫描动画', 'scan', payload, summary, settings=settings)
 
+    def start_convert(self, sources, target, merge=False):
+        from backend_api import MAX_CONVERSION_FILES
+        if not isinstance(sources, list) or not 1 <= len(sources) <= MAX_CONVERSION_FILES:
+            raise ApiError(400, '转换需选择1 到 100 个已打开文件', 'validation')
+        from simlibs_ui.spectrum_conversion import target_format
+        target_format(target)
+        if merge and target not in ('csv', 'xlsx'):
+            raise ApiError(400, '多文件合并转化仅支持 CSV 或 XLSX 格式', 'validation')
+        summary=f'文件转化 · {len(sources)} 个文件 → {target.upper()}' if not merge else f'文件转化 · 合并 {len(sources)} 个文件 → 1 个 {target.upper()}'
+        return self._launch('文件转化', 'convert', {'sources':sources,'target':target,'merge':bool(merge)}, summary, settings=self._settings)
+
     def _launch(self, kind_label: str, worker_kind: str, payload: Dict[str, Any], summary: str, *, settings=None) -> str:
         from simlibs_ui.jobs import JobController
         controller = JobController(settings or self._settings)
@@ -378,6 +409,7 @@ class RealBackend:
             'created': datetime.now().strftime('%m-%d %H:%M'), 'created_at': datetime.now().isoformat(),
             'expected_result_path': str(controller.directory/'result'/'manifest.json'),
             'events': [], 'subs': [], 'controller': controller,
+            'output_dir': str((settings or self._settings).output),
             't0': time.monotonic(), 'result_path': None, 'manifest': None,
         }
         with self._lock:
@@ -392,12 +424,16 @@ class RealBackend:
     # ------------------------------------------------------------------
     def _emit(self, jid: str, ev_type: str, message: str = '', level: str = 'info',
               status: Optional[str] = None, progress: Optional[float] = None,
-              final: bool = False) -> None:
+              final: bool = False, current_file: Optional[str] = None,
+              completed: Optional[int] = None, failed: Optional[int] = None,
+              total: Optional[int] = None) -> None:
         with self._lock:
             job = self._jobs[jid]
             ev = JobEvent(seq=len(job['events']), ts=datetime.now().strftime('%H:%M:%S'),
                           job_id=jid, type=ev_type, message=message, level=level,
-                          status=status, progress=progress, final=final)
+                          status=status, progress=progress, final=final,
+                          current_file=current_file, completed=completed,
+                          failed=failed, total=total)
             job['events'].append(ev)
             for q in list(job['subs']):
                 q.push(ev)
@@ -426,9 +462,10 @@ class RealBackend:
                     pct = None
                     if isinstance(current, (int, float)) and isinstance(total, (int, float)) and total:
                         pct = round(current / total * 100, 1)
-                    self._emit(job_id, 'log', message=m.get('message', ''), level='info', progress=pct)
+                    details = dict(current_file=m.get('current_file'), completed=m.get('completed'), failed=m.get('failed'), total=total)
+                    self._emit(job_id, 'log', message=m.get('message', ''), level='info', progress=pct, **details)
                     if pct is not None:
-                        self._emit(job_id, 'progress', progress=pct)
+                        self._emit(job_id, 'progress', progress=pct, **details)
                 elif event == 'success':
                     with self._lock:
                         job['result_path'] = m.get('path')
@@ -458,6 +495,13 @@ class RealBackend:
             job['result_path'] = controller.result_path or job['result_path']
             job['duration'] = f'{time.monotonic() - job["t0"]:.1f} s'
             origin = (job['manifest'] or {}).get('origin') or {}
+        if job['kind'] == '文件转化':
+            manifest = job['manifest'] or {}
+            done = manifest.get('completed', 0); total = manifest.get('requested', 0)
+            self._emit(job_id, 'log', message=f'文件转化 {done}/{total} 成功 · 输出目录：{manifest.get("output_dir", "")}', progress=100)
+            failed = manifest.get('status') != 'completed'
+            self._finish(job_id, 'failed' if failed else 'completed', error=(f'部分成功：{done}/{total}，请查看逐文件原因' if done else '全部文件转化失败，请查看逐文件原因') if failed else None)
+            return
         # 数据路径证据先于完成日志：实际 R 警告与展宽/计算位置
         if origin.get('resolution_warning'):
             self._emit(job_id, 'log', message=f"[warn] {origin['resolution_warning']}", level='warn')
@@ -512,6 +556,22 @@ class RealBackend:
 
     def _job_view(self, job: Dict[str, Any]) -> Dict[str, Any]:
         view={k:job.get(k) for k in ('job_id','kind','status','summary','progress','duration','error','created','created_at','resume_from')}
+        if job.get('kind') == '文件转化':
+            manifest_path=Path(job.get('result_path') or job.get('expected_result_path') or '')
+            try:
+                if manifest_path.is_file() and manifest_path.stat().st_size <= 2_000_000:
+                    manifest=json.loads(manifest_path.read_text(encoding='utf-8'))
+                    if manifest.get('kind')=='conversion':view['conversion']=manifest
+            except (OSError,ValueError):pass
+            if 'conversion' not in view:
+                view['conversion']={'kind':'conversion','output_dir':job.get('output_dir',''),'files':[],'status':job['status']}
+            event = next((ev for ev in reversed(job.get('events', [])) if getattr(ev, 'type', '') == 'progress'), None)
+            if event is not None:
+                conversion = view['conversion']
+                if event.current_file is not None: conversion['current_file'] = event.current_file
+                if event.completed is not None: conversion['completed'] = event.completed
+                if event.failed is not None: conversion['failed'] = event.failed
+                if event.total is not None: conversion['requested'] = event.total
         if job.get('events'):
             for ev in reversed(job['events']):
                 msg = ev.message if hasattr(ev, 'message') else ev.get('message', '') if isinstance(ev, dict) else ''

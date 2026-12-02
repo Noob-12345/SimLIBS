@@ -30,6 +30,7 @@ MAX_BATCH_CELLS = 5_000_000     # 批量光谱单元上限
 DEFAULT_RESAMPLE_STEP = 0.005   # static 默认网格 [nm]
 
 TERMINAL_STATUSES = ("completed", "failed", "cancelled")
+MAX_CONVERSION_FILES = 100
 
 
 class ApiError(Exception):
@@ -43,6 +44,30 @@ class ApiError(Exception):
 
     def to_dict(self) -> Dict[str, Any]:
         return {"error": {"code": self.code, "message": self.message}}
+
+
+@dataclass
+class ConversionRequest:
+    documents: List[str]
+    target: str
+    merge: bool = False
+
+    @staticmethod
+    def from_api(raw: Any) -> 'ConversionRequest':
+        import re
+        if not isinstance(raw, dict) or set(raw) not in ({'documents', 'target'}, {'documents', 'target', 'merge'}):
+            raise ApiError(400, '文件转化只接受documents、target和可选merge，不接受路径或文件名', 'validation')
+        keys = raw['documents']
+        if not isinstance(keys, list) or not 1 <= len(keys) <= MAX_CONVERSION_FILES or any(not isinstance(key, str) or not re.fullmatch('[0-9a-f]{32}', key) for key in keys) or len(set(keys)) != len(keys):
+            raise ApiError(400, 'documents须为1 到 100 个不重复的 document key', 'validation')
+        if not isinstance(raw['target'], str) or raw['target'] not in ('csv', 'xlsx', 'sif', 'raw8'):
+            raise ApiError(400, '目标格式须为raw8/csv/sif/xlsx', 'validation')
+        merge = raw.get('merge', False)
+        if not isinstance(merge, bool):
+            raise ApiError(400, 'merge必须为布尔值', 'validation')
+        if merge and raw['target'] not in ('csv', 'xlsx'):
+            raise ApiError(400, '多文件合并转化仅支持 CSV 或 XLSX 格式', 'validation')
+        return ConversionRequest(keys, raw['target'], merge)
 
 
 # ======================================================================
@@ -421,6 +446,10 @@ class JobEvent:
     level: str = "info"              # info | ok | warn | error
     status: Optional[str] = None     # queued | running | completed | failed | cancelled
     progress: Optional[float] = None # 0~100
+    current_file: Optional[str] = None
+    completed: Optional[int] = None
+    failed: Optional[int] = None
+    total: Optional[int] = None
     final: bool = False              # 终态事件（SSE 收到后可断开）
 
     def to_dict(self) -> Dict[str, Any]:
@@ -428,6 +457,8 @@ class JobEvent:
             "seq": self.seq, "ts": self.ts, "job_id": self.job_id, "type": self.type,
             "message": self.message, "level": self.level,
             "status": self.status, "progress": self.progress, "final": self.final,
+            "current_file": self.current_file, "completed": self.completed,
+            "failed": self.failed, "total": self.total,
         }
 
 
@@ -484,6 +515,7 @@ class SimlibsBackend(Protocol):
     def start_single(self, req: SingleRequest) -> str: ...
     def start_batch(self, req: BatchRequest) -> str: ...
     def start_scan(self, req: ScanRequest) -> str: ...
+    def start_convert(self, sources: List[Dict[str, Any]], target: str, merge: bool = False) -> str: ...
     def cancel(self, job_id: str) -> bool: ...
     def list_jobs(self) -> List[Dict[str, Any]]: ...
     def get_job(self, job_id: str) -> Dict[str, Any]: ...
