@@ -20,7 +20,35 @@ pub struct EnvProgress { pub phase: String, pub detail: String, pub state: Strin
 pub struct Bootstrap { pub running: bool, pub last: Option<EnvProgress> }
 pub type BootstrapState = Mutex<Bootstrap>;
 
-pub fn managed_python(directory: &Path) -> PathBuf { directory.join("runtime").join("simlibs-env").join("python.exe") }
+// The managed environment is created either as a conda prefix (python.exe at
+// the prefix root) or as a Windows venv (python.exe under Scripts/). Resolving
+// both layouts keeps bootstrap and launch in sync after creation.
+pub fn managed_python_paths(directory: &Path) -> [PathBuf; 2] {
+    let managed = directory.join("runtime").join("simlibs-env");
+    [managed.join("python.exe"), managed.join("Scripts").join("python.exe")]
+}
+
+pub fn managed_python(directory: &Path) -> PathBuf {
+    managed_python_paths(directory).into_iter().find(|path| path.is_file()).unwrap_or_else(|| managed_python_paths(directory)[0].clone())
+}
+
+pub fn is_managed_python(directory: &Path, path: &Path) -> bool {
+    managed_python_paths(directory).iter().any(|candidate| paths_equal_ignore_case(candidate, path))
+}
+
+fn paths_equal_ignore_case(a: &Path, b: &Path) -> bool {
+    // Windows treats paths case-insensitively; compare full path text so a
+    // saved config value written with different casing still matches.
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+// Microsoft Store ships zero-byte python.exe placeholders under
+// %LOCALAPPDATA%\Microsoft\WindowsApps that cannot execute; they must never
+// be treated as a usable interpreter.
+pub fn is_windows_apps_stub(path: &Path) -> bool {
+    let text: String = path.to_string_lossy().chars().map(|c| if c == '/' { '\\' } else { c }).collect();
+    text.to_ascii_lowercase().contains("microsoft\\windowsapps")
+}
 
 fn emit(app: &AppHandle, phase: &str, detail: &str, state: &str) {
     let progress = EnvProgress { phase: phase.into(), detail: detail.into(), state: state.into() };
@@ -116,29 +144,77 @@ fn find_winget() -> Option<PathBuf> {
     candidates.into_iter().find(|path| { let mut command = Command::new(path); command.arg("--version"); capture(command, Duration::from_secs(20)).is_some() })
 }
 
+// A real, runnable interpreter must be Python >= 3.10 (simLIBS-2.0.3 syntax)
+// and must not be a Microsoft Store zero-byte placeholder.
+fn python_version_ok(python: &Path) -> bool {
+    let mut command = Command::new(python);
+    command.args(["-B", "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"]);
+    capture(command, Duration::from_secs(10)).is_some()
+}
+
+fn accept_candidate(candidate: PathBuf) -> Option<PathBuf> {
+    if is_windows_apps_stub(&candidate) || !candidate.is_file() { return None }
+    if python_version_ok(&candidate) { Some(candidate) } else { None }
+}
+
 fn locate_installed_python() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    // 1. Standard per-user and per-machine Python 3.11 install locations.
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let base = PathBuf::from(&local).join("Programs").join("Python");
-        let direct = base.join("Python311").join("python.exe");
-        if direct.is_file() { return Some(direct) }
-        if let Ok(entries) = fs::read_dir(&base) { for entry in entries.flatten() { let candidate = entry.path().join("python.exe"); if candidate.is_file() { return Some(candidate) } } }
+        candidates.push(PathBuf::from(&local).join("Programs").join("Python").join("Python311").join("python.exe"));
     }
-    let machine = PathBuf::from(r"C:\Program Files\Python311\python.exe");
-    if machine.is_file() { return Some(machine) }
-    let mut command = Command::new("py"); command.args(["-3.11", "-c", "import sys;print(sys.executable)"]);
-    capture(command, Duration::from_secs(20)).and_then(|text| {
-        let path = PathBuf::from(text.lines().next().unwrap_or("").trim());
-        if path.is_file() { Some(path) } else { None }
-    })
+    candidates.push(PathBuf::from(r"C:\Program Files\Python311\python.exe"));
+    // 2. The py launcher's pinned 3.11.
+    if let Some(text) = capture({ let mut command = Command::new("py"); command.args(["-3.11", "-c", "import sys;print(sys.executable)"]); command }, Duration::from_secs(20)) {
+        candidates.push(PathBuf::from(text.lines().next().unwrap_or("").trim()));
+    }
+    // 3. Scanned Python3* directories, newest first.
+    let mut scanned: Vec<PathBuf> = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        scanned.push(PathBuf::from(&local).join("Programs").join("Python"));
+    }
+    scanned.push(PathBuf::from(r"C:\Program Files"));
+    scanned.push(Path::new(r"C:\").to_path_buf());
+    for root in scanned {
+        if !root.is_dir() { continue }
+        let mut dirs: Vec<(u32, PathBuf)> = match fs::read_dir(&root) {
+            Ok(entries) => entries.flatten().filter_map(|entry| {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                let version = name.trim_start_matches("Python3").parse::<u32>().ok();
+                if name.starts_with("Python3") && path.is_dir() { Some((version.unwrap_or(0), path)) } else { None }
+            }).collect(),
+            Err(_) => Vec::new(),
+        };
+        dirs.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_version, dir) in dirs { candidates.push(dir.join("python.exe")) }
+    }
+    // 4. py -3 and PATH python, skipping WindowsApps stubs.
+    if let Some(text) = capture({ let mut command = Command::new("py"); command.args(["-3", "-c", "import sys;print(sys.executable)"]); command }, Duration::from_secs(20)) {
+        candidates.push(PathBuf::from(text.lines().next().unwrap_or("").trim()));
+    }
+    if let Some(text) = capture({ let mut command = Command::new("where"); command.arg("python"); command }, Duration::from_secs(10)) {
+        for line in text.lines() { candidates.push(PathBuf::from(line.trim())) }
+    }
+    for candidate in candidates { if let Some(accepted) = accept_candidate(candidate) { return Some(accepted) } }
+    None
 }
 
 enum Outcome { Done, WaitingManual }
+
+// After conda create or python -m venv, re-resolve the interpreter so the real
+// generated path (conda prefix root or Windows Scripts/) is used for pip.
+fn resolve_managed_python(directory: &Path) -> Result<PathBuf, String> {
+    let python = managed_python(directory);
+    if python.is_file() { return Ok(python) }
+    let checked = managed_python_paths(directory).iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("；");
+    Err(format!("托管环境解释器未生成：已检查 {checked}；请核对引导日志 {}", directory.join("bootstrap.log").display()))
+}
 
 fn bootstrap_flow(app: &AppHandle, source: Option<PathBuf>) -> Result<Outcome, String> {
     let directory = crate::backend::state_dir(app)?;
     fs::create_dir_all(&directory).map_err(|e| format!("应用数据目录创建失败：{e}"))?;
     let managed = directory.join("runtime").join("simlibs-env");
-    let python = managed_python(&directory);
     let requirements = crate::backend::resources(app)?.join("requirements.txt");
     if !requirements.is_file() { return Err(format!("backend 资源缺少 requirements.txt：{}", requirements.display())) }
     // A partial or broken managed environment is our own artifact; rebuild it from scratch.
@@ -154,6 +230,7 @@ fn bootstrap_flow(app: &AppHandle, source: Option<PathBuf>) -> Result<Outcome, S
                 let mut command = Command::new(&conda);
                 command.args(["create", "--quiet", "--yes", "-p"]).arg(&managed).arg(format!("python={PYTHON_SPEC}"));
                 run_logged(command, &directory, "创建 conda 环境", Duration::from_secs(600))?;
+                let python = resolve_managed_python(&directory)?;
                 let mut pip_check = Command::new(&python); pip_check.args(["-m", "pip", "--version"]);
                 if capture(pip_check, Duration::from_secs(30)).is_none() {
                     emit(app, "conda", "conda 环境缺少 pip；正在补装…", "running");
@@ -161,8 +238,11 @@ fn bootstrap_flow(app: &AppHandle, source: Option<PathBuf>) -> Result<Outcome, S
                     command.args(["install", "--quiet", "--yes", "-p"]).arg(&managed).arg("pip");
                     run_logged(command, &directory, "补装 pip", Duration::from_secs(300))?;
                 }
+            } else if let Some(installed) = locate_installed_python() {
+                emit(app, "venv", &format!("检测到本机 Python：{}；正在创建托管虚拟环境…", installed.display()), "running");
+                from_base = Some(installed);
             } else {
-                emit(app, "winget", "未找到 conda；正在检测 winget…", "running");
+                emit(app, "winget", "未找到 conda 或已安装的 Python；正在检测 winget…", "running");
                 match find_winget() {
                     Some(winget) => {
                         emit(app, "winget", &format!("使用 winget 安装 Python {PYTHON_SPEC}（需要联网，可能需要几分钟）…"), "running");
@@ -181,7 +261,15 @@ fn bootstrap_flow(app: &AppHandle, source: Option<PathBuf>) -> Result<Outcome, S
         emit(app, "venv", &format!("正在从 {} 创建托管虚拟环境…", base.display()), "running");
         let mut command = Command::new(&base); command.arg("-m").arg("venv").arg(&managed);
         run_logged(command, &directory, "创建虚拟环境", Duration::from_secs(300))?;
+        let python = resolve_managed_python(&directory)?;
+        let mut pip_check = Command::new(&python); pip_check.args(["-m", "pip", "--version"]);
+        if capture(pip_check, Duration::from_secs(30)).is_none() {
+            emit(app, "venv", "虚拟环境缺少 pip；正在通过 ensurepip 补齐…", "running");
+            let mut command = Command::new(&python); command.args(["-m", "ensurepip", "--upgrade"]);
+            run_logged(command, &directory, "补齐 pip", Duration::from_secs(120))?;
+        }
     }
+    let python = resolve_managed_python(&directory)?;
     emit(app, "pip", "正在按已验证版本安装后端依赖（首次安装需要几分钟，请保持网络可用）…", "running");
     let mut command = Command::new(&python);
     command.args(["-m", "pip", "install", "--disable-pip-version-check", "--no-input", "-r"]).arg(&requirements);
@@ -223,4 +311,45 @@ pub fn env_status(window: tauri::Window, state: tauri::State<'_, BootstrapState>
     if window.label() != "main" { return Err("仅主窗口可读取环境状态".into()) }
     let guard = state.lock().map_err(|e| e.to_string())?;
     Ok(guard.last.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn touch(path: &Path) {
+        if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+        let _ = fs::write(path, b"python");
+    }
+
+    #[test]
+    fn managed_python_follows_conda_and_venv_layouts() {
+        let dir = std::env::temp_dir().join(format!("simlibs-managed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // Empty directory falls back to the conda layout placeholder.
+        assert_eq!(managed_python(&dir), dir.join("runtime").join("simlibs-env").join("python.exe"));
+        // conda layout: python.exe at the prefix root.
+        let conda = dir.join("runtime").join("simlibs-env").join("python.exe");
+        touch(&conda);
+        assert_eq!(managed_python(&dir), conda);
+        assert!(is_managed_python(&dir, &conda));
+        // Windows venv layout: python.exe under Scripts/.
+        let _ = fs::remove_dir_all(dir.join("runtime").join("simlibs-env"));
+        let venv = dir.join("runtime").join("simlibs-env").join("Scripts").join("python.exe");
+        touch(&venv);
+        assert_eq!(managed_python(&dir), venv);
+        assert!(is_managed_python(&dir, &venv));
+        // Windows paths are matched case-insensitively.
+        assert!(is_managed_python(&dir, &PathBuf::from(dir.join("runtime").join("SIMLIBS-ENV").join("scripts").join("PYTHON.EXE"))));
+        assert!(!is_managed_python(&dir, &dir.join("runtime").join("simlibs-env").join("python3.exe")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_apps_stub_detection_skips_only_store_placeholders() {
+        assert!(is_windows_apps_stub(Path::new(r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\python.exe")));
+        assert!(is_windows_apps_stub(Path::new(r"c:\users\alice\appdata\local\microsoft\windowsapps\python.exe")));
+        assert!(!is_windows_apps_stub(Path::new(r"C:\Users\alice\AppData\Local\Programs\Python\Python311\python.exe")));
+        assert!(!is_windows_apps_stub(Path::new(r"D:\Anaconda3\python.exe")));
+    }
 }

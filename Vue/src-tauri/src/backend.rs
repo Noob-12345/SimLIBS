@@ -75,7 +75,7 @@ fn launch(app:tauri::AppHandle,state:Service,python:Option<String>,restart:bool)
         if let Some(saved)=fs::read_to_string(&config).ok().and_then(|s|serde_json::from_str::<String>(&s).ok()).filter(|s|!s.trim().is_empty()) {
             // A saved managed-environment path that no longer exists re-enters the
             // default chain instead of erroring, so bootstrap can recreate it.
-            if std::path::Path::new(&saved)==managed && !managed.is_file() { stale_managed=true } else { explicit=Some(saved) }
+            if crate::env::is_managed_python(&directory, std::path::Path::new(&saved)) && !std::path::Path::new(&saved).is_file() { stale_managed=true } else { explicit=Some(saved) }
         }
     }
     let selected=match &explicit {
@@ -90,7 +90,7 @@ fn launch(app:tauri::AppHandle,state:Service,python:Option<String>,restart:bool)
     // the probe for testing the bootstrap path on developer machines.
     if explicit.is_none() || stale_managed {
         let forced=std::env::var("SIMLIBS_FORCE_BOOTSTRAP").map(|v|v.trim()=="1").unwrap_or(false);
-        let managed_selected=std::path::Path::new(&selected)==managed;
+        let managed_selected=crate::env::is_managed_python(&directory, std::path::Path::new(&selected));
         let usable=(!forced && selected!="python" && crate::env::probe_imports(std::path::Path::new(&selected)).is_ok()) || (forced && managed_selected);
         if !usable {return Err(format!("PYTHON_ENV_MISSING：没有找到可用的 Python {} 及后端依赖环境（尝试：{selected}）；可自动创建托管环境，或在界面中手动选择解释器。", crate::env::PYTHON_SPEC))}
     }

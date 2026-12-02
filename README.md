@@ -168,4 +168,4 @@ SimLIBS/
 - **Marcin Kastek**（以及导师 **Paweł Gąsior**，IPPLM）— 光谱模拟原始仓库 **[MKastek/simLIBS](https://github.com/MKastek/simLIBS)** 原作者
 - **梁杏围师姐**
 - **彭军师兄**
-- **华师激光小组全体成员**
+- **华师激光光谱小组的全体成员**

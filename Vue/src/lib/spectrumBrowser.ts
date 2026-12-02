@@ -60,9 +60,6 @@ export const spectrumBrowser = reactive({
   elementLoaded:{} as Record<string,('configured'|'nist'|'user')[]>,
   references:[] as ReferenceGroup[], selected:[] as string[], referenceIssues:[] as {file:string;error:string}[], nistPending:false, nistElement:'Fe', nistIssues:[] as {file:string;error:string}[], nistStatus:'', referencePending:false, referenceError:'', nistOk:null as boolean|null,
   addedElements:[] as string[], rememberedSpecies:{} as Record<string,string[]>,configuredIds:[] as string[],configuredLoaded:false,configuredCount:0,
-  // Stable per-element color slots for reference lines; allocated on first use
-  // and reset when the reference library is cleared.
-  elementColorSlots:{} as Record<string,number>,
   referencesExpanded:false,processingExpanded:false,paramsExpanded:false,sidebarCollapsed:false,
   pending:false, importing:false, error:'', notice:'', failedFiles:[] as {name:string;error:string}[],
   userElement:'',userSpecies:'',userUnit:'nm' as AxisUnit,userColumn:'0',
@@ -82,6 +79,10 @@ let revision=0, referenceRevision=0, controller:AbortController|undefined, refer
 let selectionTimer:ReturnType<typeof setTimeout>|undefined, pendingSelectionOperation: string | undefined
 let processingRevision=0,processingController:AbortController|undefined
 let colorCounter=0
+// Stable per-element color slots for reference lines; allocated on first use
+// and reset when the reference library is cleared. A plain Map avoids writing
+// to the reactive state object during Vue render/computed evaluation.
+const elementColorSlots=new Map<string,number>()
 const api=<T>(action:string,body:unknown,signal?:AbortSignal)=>request<T>('/spectrum-browser/'+action,body,true,signal)
 const fileName=(path:string)=>path.split(/[\\/]/).pop()||'selected-file'
 async function selectedBytes():Promise<{name:string;bytes:Uint8Array}[]|null>{
@@ -176,7 +177,7 @@ export function clearDocuments(){
   const s=spectrumBrowser
   cancelSpectrum()
   for(const doc of [...s.docs])release(doc.key)
-  s.docs=[];s.activeKey='';s.view=null;s.enabledStages.bg=false;s.enabledStages.ec=false;s.enabledStages.pf=false;s.enabledStages.dc=false;s.focusedStage=null;clearProcessing();s.failedFiles=[];s.notice='已清空全部文件'
+  s.docs=[];s.activeKey='';s.view=null;s.splitMode='none';s.splitSyncAxis=false;s.secondaryView=null;s.secondaryDocKeys=[];s.secondaryHiddenCurves={};s.enabledStages.bg=false;s.enabledStages.ec=false;s.enabledStages.pf=false;s.enabledStages.dc=false;s.focusedStage=null;clearProcessing();s.failedFiles=[];s.notice='已清空全部文件'
 }
 // Only user events call this function: defaults, commit and rollback never enqueue work.
 // Split panes keep independent file sets, curve visibility and zoom ranges so two
@@ -191,7 +192,7 @@ export function setSplitMode(mode:SplitMode){
   }
   s.splitMode=mode
 }
-export function toggleSplitSyncAxis(){const s=spectrumBrowser;s.splitSyncAxis=!s.splitSyncAxis;if(s.splitSyncAxis&&s.view)s.secondaryView=[...s.view]}
+export function toggleSplitSyncAxis(){const s=spectrumBrowser;s.splitSyncAxis=!s.splitSyncAxis;if(s.splitSyncAxis){if(s.view)s.secondaryView=[s.view[0],s.view[1]];else if(s.secondaryView)s.secondaryView=null}}
 export function toggleSecondaryDocument(key:string){const s=spectrumBrowser,i=s.secondaryDocKeys.indexOf(key);if(i>=0){if(s.secondaryDocKeys.length>1)s.secondaryDocKeys.splice(i,1)}else s.secondaryDocKeys.push(key)}
 export function toggleSecondaryCurve(key:string,curveId:string){const s=spectrumBrowser,list=s.secondaryHiddenCurves[key]??[],next=list.includes(curveId)?list.filter(v=>v!==curveId):[...list,curveId];s.secondaryHiddenCurves[key]=next}
 export function swapSplitPanes(){
@@ -322,18 +323,23 @@ export function clearReferences(){cancelReferences();const s=spectrumBrowser;s.r
 // High-contrast reference palette. The first 16 elements get widely separated
 // hues; beyond that, golden-angle stepping never repeats a nearby hue.
 const REFERENCE_ELEMENT_HUES=[210,14,142,282,340,184,42,252,98,312,0,164,228,72,268,28]
-function hexHsl(hex:string){const m=/^#([0-9a-f]{6})$/i.exec(hex.trim());if(!m)return{h:210,s:60,l:40};const n=parseInt(m[1]!,16),r=(n>>16&255)/255,g=(n>>8&255)/255,b=(n&255)/255,max=Math.max(r,g,b),min=Math.min(r,g,b),d=max-min;let h=0;if(d){if(max===r)h=((g-b)/d+6)%6;else if(max===g)h=(b-r)/d+2;else h=(r-g)/d+4;h*=60}const l=(max+min)/2,s=d===0?0:d/(1-Math.abs(2*l-1));return{h,s:s*100,l:l*100}}
 function romanStage(species:string){const table:Record<string,number>={I:1,II:2,III:3,IV:4,V:5,VI:6,VII:7,VIII:8,IX:9,X:10};const key=(/^\s*([IVX]+)\s*$/i.exec(species)?.[1]??'').toUpperCase();return (table[key]??1)-1}
-function ensureElementSlot(element:string){const slots=spectrumBrowser.elementColorSlots;if(!(element in slots))slots[element]=Object.keys(slots).length;return slots[element]!}
-export function referenceElementColor(element:string,dark=false):string{
+function ensureElementSlot(element:string){if(!elementColorSlots.has(element))elementColorSlots.set(element,elementColorSlots.size);return elementColorSlots.get(element)!}
+// Pure numeric slot computation; both the element color and the group color
+// derive from this so the canvas never falls back to a default hue.
+export function referenceElementHsl(element:string,dark=false):{h:number;s:number;l:number}{
   const slot=ensureElementSlot(element)
   const hue=slot<REFERENCE_ELEMENT_HUES.length?REFERENCE_ELEMENT_HUES[slot]:(210+slot*137.508)%360
   const saturation=slot<REFERENCE_ELEMENT_HUES.length?68+(slot%3):72
   const light=dark?66:40
-  return 'hsl('+hue.toFixed(1)+' '+saturation+'% '+light+'%)'
+  return{h:hue,s:saturation,l:light}
+}
+export function referenceElementColor(element:string,dark=false):string{
+  const {h,s,l}=referenceElementHsl(element,dark)
+  return 'hsl('+h.toFixed(1)+' '+s+'% '+l+'%)'
 }
 export function referenceGroupColor(group:Pick<ReferenceGroup,'element'|'species'>,dark=false):string{
-  const base=hexHsl(referenceElementColor(group.element,dark))
+  const base=referenceElementHsl(group.element,dark)
   const idx=romanStage(group.species)
   const hue=(base.h+idx*12)%360
   const light=Math.max(28,Math.min(78,(dark?64:39)+idx*4))

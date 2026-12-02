@@ -39,9 +39,12 @@ function setStart(event:Event){updateSelection({start:(event.target as HTMLInput
 function setUnit(value:string){updateSelection({unit:value as AxisUnit})}
 function launchConversion(event:MouseEvent){openConversion(event.currentTarget as HTMLElement)}
 onBeforeUnmount(disposeSpectrumSelection)
-let syncingAxis=false
-watch(()=>state.view,value=>{if(state.splitSyncAxis&&state.splitMode!=='none'&&!syncingAxis){syncingAxis=true;state.secondaryView=value?[...value]:null;syncingAxis=false}})
-watch(()=>state.secondaryView,value=>{if(state.splitSyncAxis&&state.splitMode!=='none'&&!syncingAxis){syncingAxis=true;state.view=value?[...value]:null;syncingAxis=false}})
+// Numeric equality instead of array identity: after pane A syncs pane B, B's
+// watcher still fires, but sameView() short-circuits before any new array is
+// written, so the two watchers can never ping-pong forever.
+function sameView(a:[number,number]|null,b:[number,number]|null):boolean{return a===b||(a!==null&&b!==null&&a[0]===b[0]&&a[1]===b[1])}
+watch(()=>state.view,value=>{if(state.splitSyncAxis&&state.splitMode!=='none'&&!sameView(state.secondaryView,value))state.secondaryView=value?[value[0],value[1]]:null})
+watch(()=>state.secondaryView,value=>{if(state.splitSyncAxis&&state.splitMode!=='none'&&!sameView(state.view,value))state.view=value?[value[0],value[1]]:null})
 function handleSplit(mode:SplitMode){setSplitMode(mode)}
 function handleToggleSync(){toggleSplitSyncAxis()}
 function handleSwap(){swapSplitPanes()}
