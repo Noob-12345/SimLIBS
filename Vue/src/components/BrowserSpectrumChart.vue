@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, useId, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
-import { docColor, spectrumBrowser, toggleDocCurve, toggleDocumentVisible, toggleReferenceSpecies, type LoadedDocument, type ReferenceGroup, type ReferencePosition, type SplitMode } from '../lib/spectrumBrowser'
+import { computeCurvesIntensityRange, docColor, interpolated, lower, processingTargetKey, setTargetProcessingView, spectrumBrowser, toggleDocCurve, toggleDocumentVisible, toggleReferenceSpecies, type IntensityRange, type LoadedDocument, type ReferenceGroup, type ReferencePosition, type SplitMode } from '../lib/spectrumBrowser'
 import { referenceGroupColor } from '../lib/spectrumBrowser'
 import { localPeakIndices, selectHoverNode } from '../lib/spectrumInteraction'
-const props=defineProps<{docs:LoadedDocument[];references:ReferenceGroup[];loadedReferences:ReferenceGroup[];pane?:'primary'|'secondary';splitMode?:SplitMode;syncAxis?:boolean;paneVisibleKeys?:string[]|null;paneHiddenCurves?:Record<string,string[]>|null}>()
-const emit=defineEmits<{split:[mode:SplitMode];toggleSync:[];swapPanes:[];closeSplit:[];togglePaneDoc:[key:string];togglePaneCurve:[key:string,curveId:string]}>()
+const props=defineProps<{docs:LoadedDocument[];references:ReferenceGroup[];loadedReferences:ReferenceGroup[];pane?:'primary'|'secondary';splitMode?:SplitMode;syncAxis?:boolean;paneVisibleKeys?:string[]|null;paneHiddenCurves?:Record<string,string[]>|null;sharedGlobalY?:IntensityRange|null;sharedAdaptiveY?:IntensityRange|null}>()
+const emit=defineEmits<{split:[mode:SplitMode];toggleSync:[];swapPanes:[];closeSplit:[];togglePaneDoc:[key:string];togglePaneCurve:[key:string,curveId:string];adaptSharedY:[];clearSharedY:[]}>()
 const splitMode=computed(()=>props.splitMode??spectrumBrowser.splitMode)
 const syncAxis=computed(()=>props.syncAxis??spectrumBrowser.splitSyncAxis)
 const paneDocs=computed(()=>props.docs.filter(d=>isDocVisible(d)))
@@ -31,24 +31,32 @@ const range=computed<[number,number]>(()=>{
   const candidate=view.value??full.value
   return candidate[1]>candidate[0]?candidate:full.value
 })
-interface DrawnCurve{doc:LoadedDocument;id:string;label:string;ys:number[];xs:number[];color:string}
+interface DrawnCurve{doc:LoadedDocument;id:string;baseCurveId:string;label:string;ys:number[];xs:number[];color:string}
 // Per-file color; multiple curves inside one file use lightness shades of that
 // hue. When a processing result belongs to the file, the derived curve replaces
 // its curves in the selected view mode.
+const derivedSuffix=(mode:string):string=>mode==='background'?'背景':mode==='efficiencyCorrected'?'效率校正':mode==='driftCorrected'?'漂移校正':'扣背景'
+// Every curve carries its own saved result and view, so one file's processed
+// curves stay drawn while another file is being processed.
 const drawnCurves=computed<DrawnCurve[]>(()=>drawnDocs.value.flatMap(doc=>{
-  const result=spectrumBrowser.processingResult,mode=spectrumBrowser.processingView
-  if(result&&result.docKey===doc.key&&mode!=='original'){
-    // Drift-corrected view keeps intensities but re-draws the processed curve
-    // on the recalibrated wavelength axis (same node count as the source).
-    if(mode==='driftCorrected'&&result.corrected_xs){
-      const source=doc.spectrum.curves.find(c=>c.id===result.curve)??doc.spectrum.curves[0]
-      if(source&&result.corrected_xs.length===doc.spectrum.xs.length)return[{doc,id:'drift:'+result.curve,label:(doc.spectrum.curves.find(c=>c.id===result.curve)?.label??result.curve)+' · 漂移校正',ys:source.ys,xs:result.corrected_xs,color:docColor(doc.colorIndex,0,1,dark.value)}]
+  const hidden=getHiddenCurves(doc)
+  const visible=doc.spectrum.curves.filter(c=>!hidden.includes(c.id))
+  const out:DrawnCurve[]=[]
+  visible.forEach((curve,index)=>{
+    const tk=processingTargetKey(doc.key,curve.id)
+    const res=spectrumBrowser.processingResults[tk],mode=spectrumBrowser.processingViews[tk]
+    if(res&&mode&&mode!=='original'){
+      // Drift-corrected view keeps intensities but re-draws the processed curve
+      // on the recalibrated wavelength axis (same node count as the source).
+      if(mode==='driftCorrected'&&res.corrected_xs&&res.corrected_xs.length===doc.spectrum.xs.length){
+        out.push({doc,id:'drift:'+curve.id,baseCurveId:curve.id,label:curve.label+' · 漂移校正',ys:curve.ys,xs:res.corrected_xs,color:docColor(doc.colorIndex,0,1,dark.value)});return
+      }
+      const ys=mode==='background'?res.background:mode==='efficiencyCorrected'?res.efficiency_corrected:res.corrected
+      if(ys){out.push({doc,id:'derived:'+curve.id+':'+mode,baseCurveId:curve.id,label:curve.label+' · '+derivedSuffix(mode),ys,xs:doc.spectrum.xs,color:docColor(doc.colorIndex,0,1,dark.value)});return}
     }
-    const ys=mode==='background'?result.background:mode==='efficiencyCorrected'?result.efficiency_corrected:result.corrected
-    if(ys)return[{doc,id:'derived:'+result.curve+':'+mode,label:(doc.spectrum.curves.find(c=>c.id===result.curve)?.label??result.curve)+' · '+(mode==='background'?'背景':'扣背景'),ys,xs:doc.spectrum.xs,color:docColor(doc.colorIndex,0,1,dark.value)}]
-  }
-  const visible=doc.spectrum.curves.filter(c=>!getHiddenCurves(doc).includes(c.id))
-  return visible.map((curve,index)=>({doc,id:curve.id,label:curve.label,ys:curve.ys,xs:doc.spectrum.xs,color:docColor(doc.colorIndex,index,visible.length,dark.value)}))
+    out.push({doc,id:curve.id,baseCurveId:curve.id,label:curve.label,ys:curve.ys,xs:doc.spectrum.xs,color:docColor(doc.colorIndex,index,visible.length,dark.value)})
+  })
+  return out
 }))
 const overviewBands=[
   {name:'其他短波',from:1,to:10,color:'#64748b'},
@@ -76,7 +84,6 @@ async function showBand(band:(typeof overviewBands)[number],event:MouseEvent|Foc
   bandPoint.value={left:Math.max(8,Math.min(innerWidth-tip.width-8,rect.left+rect.width/2-tip.width/2)),top:rect.top>=tip.height+14?rect.top-tip.height-6:Math.min(innerHeight-tip.height-8,rect.bottom+6)}
 }
 watch(overviewSegments,clearBand)
-const processing=computed(()=>{const result=spectrumBrowser.processingResult;if(!result)return null;const doc=drawnDocs.value.find(d=>d.key===result.docKey);return doc?{doc,result}:null})
 const enabledReferences=computed(()=>primaryUnit.value==='nm'?props.references:[])
 // Position counts inside the current selection window; groups with zero hits
 // render grey in the overview caption so the eye only chases live colors.
@@ -91,42 +98,15 @@ function peaksOf(curve:DrawnCurve){
   if(!peaks){peaks=localPeakIndices(curve.ys);if(peakCache.size>128)peakCache.clear();peakCache.set(key,peaks)}
   return peaks
 }
-type IntensityRange=[number,number]
-function paddedIntensityRange(min:number,max:number):IntensityRange{
-  if(!Number.isFinite(min)||!Number.isFinite(max))return[-1,1]
-  if(min>max)[min,max]=[max,min]
-  const span=max-min
-  const pad=span>0?(Number.isFinite(span)?span*.08:Math.max(Math.abs(min),Math.abs(max))*.08):Math.max(1,Math.abs(min)*.08)
-  const low=Math.max(-Number.MAX_VALUE,min-pad),high=Math.min(Number.MAX_VALUE,max+pad)
-  return high>low?[low,high]:[-1,1]
-}
-function lower(xs:number[],x:number){let a=0,b=xs.length;while(a<b){const m=(a+b)>>>1;if(xs[m]!<x)a=m+1;else b=m}return a}
-function upper(xs:number[],x:number){let a=0,b=xs.length;while(a<b){const m=(a+b)>>>1;if(xs[m]!<=x)a=m+1;else b=m}return a}
-function interpolated(curve:DrawnCurve,x:number){
-  const xs=curve.xs,right=lower(xs,x)
-  if(!xs.length)return Number.NaN
-  if(right===0)return curve.ys[0]!
-  if(right===xs.length)return curve.ys[xs.length-1]!
-  if(xs[right]===x)return curve.ys[right]!
-  const left=right-1,x0=xs[left]!,x1=xs[right]!,y0=curve.ys[left]!,y1=curve.ys[right]!
-  if(x1===x0)return y0
-  const ratio=(x-x0)/(x1-x0)
-  return y0*(1-ratio)+y1*ratio
-}
 function intensityRange(selection:[number,number],curves=drawnCurves.value):IntensityRange{
-  const low=Math.min(selection[0],selection[1]),high=Math.max(selection[0],selection[1])
-  let min=Infinity,max=-Infinity
-  const add=(value:number)=>{if(Number.isFinite(value)){min=Math.min(min,value);max=Math.max(max,value)}}
-  for(const curve of curves){
-    const xs=curve.xs,start=lower(xs,low),end=upper(xs,high)
-    for(let i=start;i<end;i++)add(curve.ys[i]!)
-    add(interpolated(curve,low));add(interpolated(curve,high))
-  }
-  return paddedIntensityRange(min,max)
+  return computeCurvesIntensityRange(curves,selection)??[-1,1]
 }
 const globalIntensity=computed<IntensityRange>(()=>intensityRange(full.value))
 const adaptiveIntensity=ref<IntensityRange|null>(null)
-const activeIntensity=computed<IntensityRange>(()=>adaptiveIntensity.value??globalIntensity.value)
+// In split mode both panes share one global range and one adaptive lock; a
+// pane without a shared value falls back to its own global/adaptive range.
+const effectiveGlobalIntensity=computed<IntensityRange>(()=>props.sharedGlobalY??globalIntensity.value)
+const activeIntensity=computed<IntensityRange>(()=>splitMode.value!=='none'?(props.sharedAdaptiveY??effectiveGlobalIntensity.value):(adaptiveIntensity.value??globalIntensity.value))
 const lineHits=ref<{group:ReferenceGroup;position:ReferencePosition}[]>([]),tooltip=ref<HTMLElement>(),linePoint=ref({left:12,top:12})
 const hoveredLinePositions=shallowRef<number[]>([])
 let lineTimer:ReturnType<typeof setTimeout>|undefined
@@ -160,13 +140,14 @@ function setRange(a:number,b:number){
   if(width<total*1e-9)return
   width=Math.min(total,width);left=Math.max(full.value[0],Math.min(full.value[1]-width,left));view.value=[left,left+width]
 }
-function reset(){adaptiveIntensity.value=null;view.value=null;hover.value=null;clearLine();schedule()}
-function showGlobalIntensity(){adaptiveIntensity.value=null;schedule()}
-function adaptIntensity(){adaptiveIntensity.value=intensityRange(range.value);hover.value=null;clearLine();schedule()}
+function reset(){adaptiveIntensity.value=null;view.value=null;hover.value=null;clearLine();if(splitMode.value!=='none')emit('clearSharedY');schedule()}
+function showGlobalIntensity(){adaptiveIntensity.value=null;if(splitMode.value!=='none')emit('clearSharedY');schedule()}
+function adaptIntensity(){if(splitMode.value!=='none'){emit('adaptSharedY');hover.value=null;clearLine();schedule()}else{adaptiveIntensity.value=intensityRange(range.value);hover.value=null;clearLine();schedule()}}
 function nearest(doc:LoadedDocument,x:number){const xs=doc.spectrum.xs,i=lower(xs,x);return i===0?0:i===xs.length?xs.length-1:x-xs[i-1]!<=xs[i]!-x?i-1:i}
 function pickHover(px:number,py:number){
   const el=canvas.value!,g=geometry(el)
-  const plot={low:range.value[0],high:range.value[1],left:g.left,top:g.top,width:g.w-g.left-g.right,height:g.h-g.top-g.bottom,yMaximum:activeIntensity.value[1]}
+  const yRange=activeIntensity.value
+  const plot={low:range.value[0],high:range.value[1],left:g.left,top:g.top,width:g.w-g.left-g.right,height:g.h-g.top-g.bottom,yMinimum:yRange[0],yMaximum:yRange[1]}
   let best:null|{docKey:string;index:number;curveId:string;snapped:boolean}=null,bestD=Infinity
   for(const doc of drawnDocs.value){
     const visible=drawnCurves.value.filter(c=>c.doc.key===doc.key)
@@ -176,7 +157,7 @@ function pickHover(px:number,py:number){
     const curve=visible.find(c=>c.id===selection.curveId),value=curve?.ys[selection.index]
     if(value===undefined||!Number.isFinite(value))continue
     const x=doc.spectrum.xs[selection.index]!
-    const dx=(g.left+(x-plot.low)/(plot.high-plot.low)*plot.width)-px,dy=(g.top+plot.height-value/plot.yMaximum*plot.height)-py,d=dx*dx+dy*dy
+    const dx=(g.left+(x-plot.low)/(plot.high-plot.low)*plot.width)-px,dy=(g.top+(plot.yMaximum-value)/(plot.yMaximum-plot.yMinimum)*plot.height)-py,d=dx*dx+dy*dy
     if(d<bestD){bestD=d;best={docKey:doc.key,index:selection.index,curveId:selection.curveId,snapped:selection.snapped}}
   }
   return best
@@ -209,7 +190,7 @@ function draw(mini:boolean){
   const g=geometry(el,mini),dpr=Math.min(devicePixelRatio||1,2),width=Math.round(g.w*dpr),height=Math.round(g.h*dpr)
   if(el.width!==width)el.width=width;if(el.height!==height)el.height=height
   const ctx=el.getContext('2d')!;ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,g.w,g.h)
-  const css=getComputedStyle(document.documentElement),color=(name:string)=>css.getPropertyValue(name).trim()||'#6688aa',s=mini?full.value:range.value,yRange=mini?globalIntensity.value:activeIntensity.value,pw=g.w-g.left-g.right,ph=g.h-g.top-g.bottom
+  const css=getComputedStyle(document.documentElement),color=(name:string)=>css.getPropertyValue(name).trim()||'#6688aa',s=mini?full.value:range.value,yRange=mini?effectiveGlobalIntensity.value:activeIntensity.value,pw=g.w-g.left-g.right,ph=g.h-g.top-g.bottom
   dark.value=document.documentElement.dataset.theme==='dark'
   const [ymin,ymax]=yRange
   const X=(x:number)=>g.left+(x-s[0])/(s[1]-s[0])*pw,Y=(y:number)=>g.top+(ymax/2-y/2)/(ymax/2-ymin/2)*ph
@@ -241,9 +222,14 @@ function draw(mini:boolean){
   })
   const hoveredDoc=hover.value?drawnDocs.value.find(d=>d.key===hover.value!.docKey):null
   if(!mini&&hover.value&&hoveredDoc){const i=hover.value.index,x=X(hoveredDoc.spectrum.xs[i]!);ctx.strokeStyle=color('--muted');ctx.setLineDash([3,4]);ctx.beginPath();ctx.moveTo(x,g.top);ctx.lineTo(x,g.top+ph);ctx.stroke();ctx.setLineDash([]);for(const c of drawnCurves.value.filter(c=>c.doc.key===hoveredDoc.key)){ctx.fillStyle=c.color;ctx.beginPath();ctx.arc(x,Y(c.ys[i]!),3,0,2*Math.PI);ctx.fill()}}
-  const active=processing.value?drawnCurves.value.find(c=>c.doc.key===processing.value!.doc.key&&(c.id===processing.value!.result.curve||c.id==='derived:'+processing.value!.result.curve+':corrected')):undefined
-  const showPeaks=processing.value?.result.parameters.mode==='peaks'||processing.value?.result.parameters.mode==='both'
-  if(!mini&&showPeaks&&active){ctx.fillStyle=color('--bad');for(const peak of processing.value!.result.peaks){if(peak.x<s[0]||peak.x>s[1])continue;const x=X(peak.x),y=Y(active.ys[peak.index]!);ctx.beginPath();ctx.moveTo(x,y-4);ctx.lineTo(x-4,y-11);ctx.lineTo(x+4,y-11);ctx.closePath();ctx.fill()}}
+  // Peak triangles follow each curve's own saved result, so peaks of every
+  // processed curve render even when another file is the active target.
+  if(!mini){ctx.fillStyle=color('--bad');for(const curve of drawnCurves.value){
+    const res=spectrumBrowser.processingResults[processingTargetKey(curve.doc.key,curve.baseCurveId)]
+    if(!res||(res.parameters.mode!=='peaks'&&res.parameters.mode!=='both'))continue
+    for(const peak of res.peaks){const px=peak.corrected_x??peak.x;if(px<s[0]||px>s[1])continue
+      const x=X(px),y=Y(curve.ys[peak.index]!);ctx.beginPath();ctx.moveTo(x,y-4);ctx.lineTo(x-4,y-11);ctx.lineTo(x+4,y-11);ctx.closePath();ctx.fill()}
+  }}
   if(mini){const a=X(range.value[0]),b=X(range.value[1]);ctx.fillStyle=color('--accent');ctx.globalAlpha=.15;ctx.fillRect(a,g.top,b-a,ph);ctx.globalAlpha=1;ctx.strokeStyle=color('--accent-text');ctx.strokeRect(a,g.top,b-a,ph)}
   if(!mini&&drag.value?.kind==='zoom'){const reverse=drag.value.now<drag.value.x,a=X(Math.min(drag.value.x,drag.value.now)),b=X(Math.max(drag.value.x,drag.value.now));ctx.fillStyle=reverse?color('--muted'):color('--accent');ctx.globalAlpha=reverse?.08:.16;ctx.fillRect(a,g.top,b-a,ph);ctx.globalAlpha=1;if(reverse){ctx.strokeStyle=color('--accent');ctx.setLineDash([3,3]);ctx.strokeRect(a,g.top,b-a,ph);ctx.setLineDash([])}}
   ctx.restore()
@@ -271,17 +257,20 @@ function key(event:KeyboardEvent){
 // Grouped legend: file row toggles the whole file; indented rows toggle single
 // curves. Hidden entries stay greyed out instead of disappearing.
 const legendGroups=computed(()=>props.docs.map(doc=>{
-  const result=spectrumBrowser.processingResult,mode=spectrumBrowser.processingView
-  const derived=!!(result&&result.docKey===doc.key&&mode!=='original'&&(mode==='background'?result.background:result.corrected))
   const hidden=getHiddenCurves(doc)
   const visible=doc.spectrum.curves.filter(c=>!hidden.includes(c.id))
+  const curves=doc.spectrum.curves.map(c=>{
+    const tk=processingTargetKey(doc.key,c.id)
+    const res=spectrumBrowser.processingResults[tk],mode=spectrumBrowser.processingViews[tk]
+    const derived=!!(res&&mode&&mode!=='original')
+    return{id:c.id,label:c.label,hidden:hidden.includes(c.id),color:docColor(doc.colorIndex,Math.max(0,visible.findIndex(v=>v.id===c.id)),Math.max(1,visible.length),dark.value),derived,derivedLabel:derived?c.label+' · '+derivedSuffix(mode):''}
+  })
   return{
     doc,
     visible:isDocVisible(doc),
     unitMismatch:isDocVisible(doc)&&doc.spectrum.unit!==primaryUnit.value,
-    curves:doc.spectrum.curves.map(c=>({id:c.id,label:c.label,hidden:hidden.includes(c.id),color:docColor(doc.colorIndex,Math.max(0,visible.findIndex(v=>v.id===c.id)),Math.max(1,visible.length),dark.value)})),
-    derived,
-    derivedLabel:derived?(doc.spectrum.curves.find(c=>c.id===result!.curve)?.label??result!.curve)+' · '+(mode==='background'?'背景':'扣背景'):''
+    curves,
+    derivedCurves:curves.filter(c=>c.derived)
   }
 }))
 const fileColor=(doc:LoadedDocument)=>docColor(doc.colorIndex,0,1,dark.value)
@@ -293,20 +282,23 @@ function closeSplit(){emit('closeSplit')}function toggleVisible(id:string){if(pr
 // The secondary pane reads its own visibility/curve-hiding state from props; watch
 // those too so legend clicks redraw the pane immediately with accurate strikes.
 watch(()=>[props.docs.map(d=>`${d.key}|${d.visible}|${d.hiddenCurves.join(',')}|${d.spectrum.sha256}`).join(';'),props.paneVisibleKeys?.join(';')??'',Object.entries(props.paneHiddenCurves??{}).map(([k,v])=>k+':'+v.join(',')).join(';')].join('|'),()=>{adaptiveIntensity.value=null;hover.value=null;clearLine();schedule()})
-watch(()=>[props.references,view.value,spectrumBrowser.processingResult,spectrumBrowser.processingView],()=>{hover.value=null;clearLine();schedule()},{deep:false})
+// Shared Y-axis props arrive from the page; redraw both canvases as soon as
+// either the shared global or adaptive range changes.
+watch(()=>[props.sharedGlobalY,props.sharedAdaptiveY],()=>schedule())
+watch(()=>[props.references,view.value,spectrumBrowser.processingResult,spectrumBrowser.processingView,Object.entries(spectrumBrowser.processingResults).map(([k,v])=>k+':'+(v?.source?.sha256??'')+':'+(spectrumBrowser.processingViews[k]??'')).join(';')],()=>{hover.value=null;clearLine();schedule()},{deep:false})
 watch(()=>[primaryUnit.value,...props.docs.map(doc=>doc.spectrum)],()=>{hover.value=null;clearLine();schedule()})
 onMounted(()=>{observer=new ResizeObserver(resizePlot);observer.observe(host.value!);theme=new MutationObserver(()=>{clearLine();schedule()});theme.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme','style']});window.addEventListener('scroll',scrollLine,true);window.addEventListener('resize',clearLine);schedule()})
 onUnmounted(()=>{observer?.disconnect();theme?.disconnect();window.removeEventListener('scroll',scrollLine,true);window.removeEventListener('resize',clearLine);clearTimeout(lineTimer);cancelAnimationFrame(frame)})
 </script>
 <template>
   <section ref="host" class="panel measured-chart" :class="{'split-down':splitMode==='down','split-side':splitMode==='left'||splitMode==='right'}" aria-label="测量光谱图">
-    <div class="panel-heading"><div v-if="pane==='secondary'" class="split-pane-badge"><b>对比屏</b></div><span class="measured-label">{{ drawnDocs.length ? primaryUnit : '—' }} · {{ drawnDocs.length }} 个可见文件 · {{ drawnDocs.reduce((n,d)=>n+d.spectrum.nodes,0).toLocaleString() }} 节点</span><div v-if="pane!=='secondary'" class="split-controls" aria-label="分屏操作"><button type="button" class="icon-btn split-btn" :class="{active:splitMode==='down'}" :aria-label="splitMode==='down'?'退出向下分屏':'向下分屏'" :title="splitMode==='down'?'退出向下分屏':'向下分屏'" @click="setSplit('down')"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5h10M8 2v11M3 11h10" /></svg></button><button type="button" class="icon-btn split-btn" :class="{active:splitMode==='left'}" :aria-label="splitMode==='left'?'退出向左分屏':'向左分屏'" :title="splitMode==='left'?'退出向左分屏':'向左分屏'" @click="setSplit('left')"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11 3v10M5 8h6M5 8l3-3M5 8l3 3" /></svg></button><button type="button" class="icon-btn split-btn" :class="{active:splitMode==='right'}" :aria-label="splitMode==='right'?'退出向右分屏':'向右分屏'" :title="splitMode==='right'?'退出向右分屏':'向右分屏'" @click="setSplit('right')"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3v10M11 8H5M11 8l-3-3M11 8l-3 3" /></svg></button><span v-if="splitMode!=='none'" class="split-mode-actions"><button type="button" class="icon-btn split-btn" :aria-pressed="syncAxis" :title="syncAxis?'取消联动两屏波长轴':'联动两屏波长轴'" @click="toggleSync"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 5h8M4 11h8M6 3l-2 2 2 2M10 13l2-2-2-2" /></svg></button><button type="button" class="icon-btn split-btn" title="交换两屏光谱" aria-label="交换两屏光谱" @click="swapPanes"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6h7l-2-2M10 6l-2 2M13 10H6l2 2M6 10l2-2" /></svg></button><button type="button" class="icon-btn split-btn" title="退出分屏" aria-label="退出分屏回到单屏" @click="closeSplit"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg></button></span></div><div class="chart-actions" aria-label="光谱范围操作"><button type="button" class="icon-btn chart-reset" aria-label="恢复完整波长范围并重置强度范围" title="恢复全波长与全局强度范围（Home）" @click="reset"><AppIcon name="reset" /></button><button type="button" class="icon-btn" aria-label="仅恢复全局强度范围并保持横向选区" title="恢复全局强度（保持当前横向选区）" @click="showGlobalIntensity"><AppIcon name="cross-arrows" /></button><button type="button" class="icon-btn" aria-label="按当前选区自适应强度并锁定纵轴" title="自适应当前选区强度并锁定纵轴" @click="adaptIntensity"><AppIcon name="vertical-arrows" /></button><button v-if="pane==='secondary'" type="button" class="icon-btn split-close" aria-label="关闭分屏" title="关闭分屏" @click="closeSplit"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg></button></div></div>
+    <div class="panel-heading"><div v-if="pane==='secondary'" class="split-pane-badge"><b>对比屏</b></div><span class="measured-label">{{ drawnDocs.length ? primaryUnit : '—' }} · {{ drawnDocs.length }} 个可见文件 · {{ drawnDocs.reduce((n,d)=>n+d.spectrum.nodes,0).toLocaleString() }} 节点</span><div class="split-controls" aria-label="分屏操作"><button type="button" class="icon-btn split-btn" :class="{active:splitMode==='down'}" :aria-label="splitMode==='down'?'退出向下分屏':'向下分屏'" :title="splitMode==='down'?'退出向下分屏':'向下分屏'" @click="setSplit('down')"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5h10M8 2v11M3 11h10" /></svg></button><button type="button" class="icon-btn split-btn" :class="{active:splitMode==='left'}" :aria-label="splitMode==='left'?'退出向左分屏':'向左分屏'" :title="splitMode==='left'?'退出向左分屏':'向左分屏'" @click="setSplit('left')"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11 3v10M5 8h6M5 8l3-3M5 8l3 3" /></svg></button><button type="button" class="icon-btn split-btn" :class="{active:splitMode==='right'}" :aria-label="splitMode==='right'?'退出向右分屏':'向右分屏'" :title="splitMode==='right'?'退出向右分屏':'向右分屏'" @click="setSplit('right')"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3v10M11 8H5M11 8l-3-3M11 8l-3 3" /></svg></button><span v-if="splitMode!=='none'" class="split-mode-actions"><button type="button" class="icon-btn split-btn" :class="{active: syncAxis}" :aria-pressed="syncAxis" :title="syncAxis?'取消联动两屏波长轴':'联动两屏波长轴'" @click="toggleSync"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 5h8M4 11h8M6 3l-2 2 2 2M10 13l2-2-2-2" /></svg></button><button type="button" class="icon-btn split-btn" title="交换两屏光谱" aria-label="交换两屏光谱" @click="swapPanes"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6h7l-2-2M10 6l-2 2M13 10H6l2 2M6 10l2-2" /></svg></button><button type="button" class="icon-btn split-btn" title="退出分屏" aria-label="退出分屏回到单屏" @click="closeSplit"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg></button></span></div><div class="chart-actions" aria-label="光谱范围操作"><button type="button" class="icon-btn chart-reset" aria-label="恢复完整波长范围并重置强度范围" title="恢复全波长与全局强度范围（Home）" @click="reset"><AppIcon name="reset" /></button><button type="button" class="icon-btn" aria-label="仅恢复全局强度范围并保持横向选区" title="恢复全局强度（保持当前横向选区）" @click="showGlobalIntensity"><AppIcon name="cross-arrows" /></button><button type="button" class="icon-btn" aria-label="按当前选区自适应强度并锁定纵轴" title="自适应当前选区强度并锁定纵轴" @click="adaptIntensity"><AppIcon name="vertical-arrows" /></button></div></div>
     <p v-if="mixedDocs.length" class="hint">单位不一致的文件（{{ mixedDocs.map(d=>d.name+' · '+d.spectrum.unit).join('；') }}）不参与叠加；隐藏主单位文件后按剩余文件单位显示。</p>
     <div class="chart-legend-area" aria-label="文件与曲线图例"><div class="measured-legend" aria-label="文件与曲线显示">
       <template v-for="group in legendGroups" :key="group.doc.key">
         <button type="button" :class="{'legend-hidden':!group.visible||group.unitMismatch}" :style="{'--curve-color':fileColor(group.doc)}" :aria-pressed="group.visible&&!group.unitMismatch" :aria-label="'显示文件 '+group.doc.name" :title="group.doc.name" @click="toggleVisible(group.doc.key)"><i />{{ group.doc.name }}<small class="legend-meta">{{ group.unitMismatch?'单位不一致 · 不参与叠加':group.doc.spectrum.unit+' · '+group.doc.spectrum.nodes.toLocaleString()+' 节点' }}</small></button>
         <button v-for="c in group.curves" :key="group.doc.key+':'+c.id" type="button" :class="['legend-curve',{'legend-hidden':!group.visible||c.hidden}]" :style="{'--curve-color':c.color}" :aria-pressed="group.visible&&!c.hidden" :aria-label="'显示曲线 '+c.label" @click="toggleCurve(group.doc.key,c.id)"><i />{{ c.label }}</button>
-        <button v-if="group.derived" type="button" class="legend-curve" :style="{'--curve-color':fileColor(group.doc)}" aria-pressed="true" :aria-label="'恢复原始曲线视图'" @click="spectrumBrowser.processingView='original'"><i />{{ group.derivedLabel }}</button>
+        <button v-for="c in group.derivedCurves" :key="'derived:'+group.doc.key+':'+c.id" type="button" class="legend-curve" :style="{'--curve-color':fileColor(group.doc)}" aria-pressed="true" :aria-label="'恢复原始曲线视图'" @click="setTargetProcessingView(group.doc.key,c.id,'original')"><i />{{ c.derivedLabel }}</button>
       </template>
     </div>
     <div v-if="loadedReferences.length" class="reference-legend-column" aria-label="谱线参考图例"><button v-for="g in loadedReferences" :key="'ref:'+g.id" type="button" :class="['legend-reference',{'legend-off':!spectrumBrowser.selected.includes(g.id)}]" :style="{'--curve-color':referenceGroupColor(g,dark)}" :aria-pressed="spectrumBrowser.selected.includes(g.id)" :title="g.label+' · '+g.count+' 条谱线位置'+(spectrumBrowser.selected.includes(g.id)?'':'（已隐藏，点击恢复）')" @click="toggleReferenceSpecies(g.id)"><i class="dash-swatch" />{{ g.species?g.element+' '+g.species:g.element }}</button></div>
@@ -326,7 +318,7 @@ onUnmounted(()=>{observer?.disconnect();theme?.disconnect();window.removeEventLi
 <style scoped>
 .measured-chart{padding:20px 24px;min-width:0}.measured-main{display:block;width:100%;height:380px;touch-action:none;cursor:crosshair}.measured-overview{display:block;width:100%;height:94px;touch-action:none;cursor:crosshair;border:1px solid var(--border);border-radius:7px;background:var(--panel-soft)}.measured-readout{height:104px;min-height:104px;overflow:auto;overscroll-behavior:auto;scrollbar-gutter:stable;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.readout-content{min-height:0;display:flex;align-content:flex-start;align-items:flex-start;flex-wrap:wrap;gap:6px 16px}.readout-content b,.readout-content small{flex-basis:100%}
 .readout-range{flex:none;align-self:center;max-width:100%;padding:2px 8px;border:1px solid color-mix(in srgb,var(--accent) 35%,var(--border));border-radius:999px;background:color-mix(in srgb,var(--accent) 8%,var(--panel-soft));color:var(--text);font-size:11px;white-space:nowrap;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.readout-content small{color:var(--muted)}.readout-dot{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px}.reference-legend{display:flex;gap:8px 16px;flex-wrap:wrap;color:var(--muted);font-size:12px;margin-top:10px}.panel-heading{gap:12px;align-items:flex-start}.chart-bottom{flex-wrap:wrap;gap:8px}.measured-label{font-size:12px;color:var(--muted);white-space:nowrap}.chart-legend-area{width:100%;justify-content:flex-end;margin:0 0 8px;display:flex;align-items:flex-start;gap:6px;flex-wrap:wrap;min-width:0}.measured-legend{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:4px 14px;min-width:0;max-width:100%}.measured-legend button{display:flex;align-items:baseline;gap:5px;border:0;background:transparent;color:var(--text);padding:3px 0;font-size:12px;min-width:0;max-width:100%;overflow-wrap:anywhere;text-align:left}.measured-legend i{display:block;width:13px;height:3px;background:var(--curve-color);flex:none;align-self:center}.measured-legend button.legend-hidden{color:var(--muted);text-decoration:line-through}.measured-legend button.legend-hidden i{background:var(--border)}.legend-reference{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text);white-space:nowrap;border:0;background:transparent;padding:0;cursor:pointer}.legend-reference.legend-off{color:var(--muted);text-decoration:line-through}.legend-reference.legend-off .dash-swatch{border-top-color:var(--border)}.reference-legend-column{display:grid;grid-auto-flow:column;grid-template-rows:repeat(4,auto);grid-auto-columns:max-content;gap:3px 14px;flex:none;padding-left:12px;border-left:1px solid var(--border);justify-items:end}.dash-swatch{display:block;width:16px;height:0;border-top:2px dashed var(--curve-color);flex:none}.legend-curve{font-weight:400;padding-left:14px!important}.legend-meta{font-size:10px;color:var(--muted)}.measured-empty{text-align:center;color:var(--muted);font-size:12px}.chart-bottom details{font-size:11px;color:var(--muted);max-width:100%}.chart-bottom summary{cursor:pointer;color:var(--accent-text)}.chart-actions{margin-left:auto;align-items:center;display:flex;gap:6px;flex-wrap:wrap;min-width:0}.chart-reset{flex:none}.browser-line-tooltip{position:fixed;z-index:var(--layer-tooltip,70);width:min(360px,calc(100vw - 24px));max-height:min(330px,calc(100dvh - 24px));overflow:auto;overscroll-behavior:contain;padding:12px 14px;border:1px solid var(--border);border-radius:9px;background:var(--panel-overlay);color:var(--text);box-shadow:var(--shadow-overlay);font-size:12px}.browser-line-tooltip header{display:flex;align-items:center;justify-content:space-between;gap:8px}.browser-line-tooltip header .icon-btn{width:25px;height:25px;flex:none}.browser-line-tooltip article{padding:8px 0;border-bottom:1px solid var(--border)}.browser-line-tooltip h3{font-size:13px;margin-bottom:3px}.browser-line-tooltip small,.browser-line-tooltip p{font-size:10px;color:var(--muted)}.browser-line-tooltip p{margin-top:9px}.browser-line-tooltip dl{display:grid;grid-template-columns:92px minmax(0,1fr);gap:3px 8px;margin:8px 0;padding-top:6px;border-top:1px solid var(--border)}.browser-line-tooltip dt{color:var(--muted)}.browser-line-tooltip dd{margin:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.browser-line-tooltip dd>span{margin-left:.35em}@media(min-width:741px) and (min-height:481px){.measured-chart{padding:14px 18px 12px}.measured-chart .panel-heading{margin-bottom:6px}.chart-legend-area{margin-bottom:6px}.measured-main{height:clamp(320px,calc(100dvh / var(--ui-zoom,1) - 456px),600px)}.measured-readout{height:54px;min-height:54px}.measured-chart .chart-bottom{padding-top:8px;margin-bottom:4px}.measured-overview{height:74px}}@media(max-width:740px){.panel-heading{flex-wrap:wrap}.chart-legend-area,.chart-actions{width:100%;justify-content:flex-start}.measured-legend{justify-content:flex-start}.reference-legend-column{justify-items:start}.measured-chart{padding:16px 12px}.measured-main{height:300px}.measured-readout{height:128px;min-height:128px}}
-.split-controls{display:flex;align-items:center;gap:4px;flex:none;padding-right:6px}.split-btn{display:grid;place-items:center;width:28px;height:28px;padding:0;border-radius:7px;color:var(--muted)}.split-btn svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}.split-btn:hover{color:var(--text);background:var(--panel-soft)}.split-btn.active{color:var(--accent-text);background:var(--accent-soft);border-color:color-mix(in srgb,var(--accent) 45%,var(--border))}.split-mode-actions{display:flex;align-items:center;gap:2px;padding-left:4px;border-left:1px solid var(--border)}.split-pane-badge{display:flex;flex-direction:column;gap:2px;padding:3px 9px;border:1px solid color-mix(in srgb,var(--accent) 45%,var(--border));border-radius:999px;background:var(--accent-soft)}.split-pane-badge b{font-size:11px;color:var(--accent-text);line-height:1.2}.split-close{color:var(--bad)}.measured-chart.split-down{padding:12px 16px}.measured-chart.split-down .measured-main{height:clamp(200px,calc((100dvh / var(--ui-zoom,1) - 420px) / 2),340px)}.measured-chart.split-down .measured-readout{height:44px;min-height:44px}.measured-chart.split-down .measured-overview{height:58px}.measured-chart.split-side .measured-main{height:clamp(280px,calc(100dvh / var(--ui-zoom,1) - 468px),560px)}</style>
+.split-controls{display:flex;align-items:center;gap:4px;flex:none;padding-right:6px}.split-btn{display:grid;place-items:center;width:28px;height:28px;padding:0;border-radius:7px;color:var(--muted)}.split-btn svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}.split-btn:hover{color:var(--text);background:var(--panel-soft)}.split-btn.active{color:var(--accent-text);background:var(--accent-soft);border-color:color-mix(in srgb,var(--accent) 45%,var(--border))}.split-mode-actions{display:flex;align-items:center;gap:2px;padding-left:4px;border-left:1px solid var(--border)}.split-pane-badge{display:flex;flex-direction:column;gap:2px;padding:3px 9px;border:1px solid color-mix(in srgb,var(--accent) 45%,var(--border));border-radius:999px;background:var(--accent-soft)}.split-pane-badge b{font-size:11px;color:var(--accent-text);line-height:1.2}.measured-chart.split-down{padding:12px 16px}.measured-chart.split-down .measured-main{height:clamp(200px,calc((100dvh / var(--ui-zoom,1) - 420px) / 2),340px)}.measured-chart.split-down .measured-readout{height:44px;min-height:44px}.measured-chart.split-down .measured-overview{height:58px}.measured-chart.split-side .measured-main{height:clamp(280px,calc(100dvh / var(--ui-zoom,1) - 468px),560px)}</style>
 <style scoped>
 .overview-bands{padding:0 14px;margin:6px 0 8px;min-width:0}@media(min-width:741px) and (min-height:481px){.overview-bands{margin:5px 0 2px}}.overview-band-track{position:relative;height:7px;border-radius:4px;background:var(--border);overflow:hidden}.overview-band-segment{position:absolute;top:0;bottom:0;display:block;background:var(--band-color);cursor:pointer;transition:filter .15s ease}.overview-band-segment:hover,.overview-band-segment:focus-visible{filter:brightness(1.15);outline:1px solid var(--text);outline-offset:-1px}.overview-band-tooltip{position:fixed;z-index:var(--layer-tooltip,70);display:flex;align-items:center;gap:6px;max-width:calc(100vw - 16px);padding:5px 8px;border:1px solid var(--border);border-radius:5px;background:var(--panel-overlay,var(--panel));color:var(--text);box-shadow:var(--shadow-overlay);font-size:11px;font-weight:500;pointer-events:none}.overview-band-tooltip i{width:6px;height:6px;border-radius:50%;flex:none}.overview-band-tip-enter-active,.overview-band-tip-leave-active{transition:opacity .12s ease}.overview-band-tip-enter-from,.overview-band-tip-leave-to{opacity:0}@media(prefers-reduced-motion:reduce){.overview-band-segment,.overview-band-tip-enter-active,.overview-band-tip-leave-active{transition:none}}:root[data-reduced-motion=true] .overview-band-segment,:root[data-reduced-motion=true] .overview-band-tip-enter-active,:root[data-reduced-motion=true] .overview-band-tip-leave-active{transition:none}
 </style>

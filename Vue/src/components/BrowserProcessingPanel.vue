@@ -11,10 +11,12 @@ import {
   cancelProcessing,
   clearProcessing,
   setProcessingTarget,
+  setTargetProcessingView,
   resetProcessingStage,
   commitProcessingStage,
   revertProcessingStage,
   isProcessingStageDirty,
+  saveActiveProcessingProfile,
   type ProcessingStage
 } from '../lib/spectrumBrowser'
 
@@ -213,11 +215,13 @@ function saveStage(stage: ProcessingStage) {
   commitProcessingStage(stage)
   stageErrors[stage] = ''
   autoRun()
+  saveActiveProcessingProfile()
 }
 
 function revertStage(stage: ProcessingStage) {
   revertProcessingStage(stage)
   stageErrors[stage] = ''
+  saveActiveProcessingProfile()
 }
 
 function isReducedMotionPreferred(): boolean {
@@ -237,17 +241,28 @@ async function revealAndFocusStage(stage: ProcessingStage) {
 }
 
 function toggleStage(stage: ProcessingStage) {
+  // Never record an enable on an empty target: pick the active file's first
+  // curve so the stage lands on a real (file, curve) pair.
+  if (!state.target) {
+    const doc = state.docs.find(d => d.key === state.activeKey) ?? state.docs[0]
+    const curve = doc?.spectrum.curves[0]
+    if (doc && curve) setProcessingTarget(doc.key + ':' + curve.id)
+  }
   if (state.enabledStages[stage]) {
     const wasCommitted = isCommitted(stage)
     state.enabledStages[stage] = false
     stageErrors[stage] = ''
     if (state.focusedStage === stage) state.focusedStage = null
     if (!committedCount.value) {
-      clearProcessing()
+      clearProcessing('current')
+      saveActiveProcessingProfile()
       return
     }
     if (wasCommitted) {
+      // Other committed stages remain: recompute now from the remaining set.
+      autoRun()
     }
+    saveActiveProcessingProfile()
     return
   }
 
@@ -262,6 +277,7 @@ function toggleStage(stage: ProcessingStage) {
   }
 
   autoRun()
+  saveActiveProcessingProfile()
 }
 
 function confirmStage(stage: ProcessingStage) {
@@ -276,13 +292,15 @@ function confirmStage(stage: ProcessingStage) {
   if (state.focusedStage === stage) state.focusedStage = null
   commitProcessingStage(stage)
   autoRun()
+  saveActiveProcessingProfile()
 }
 
 function cancelStage(stage: ProcessingStage) {
   state.enabledStages[stage] = false
   stageErrors[stage] = ''
   if (state.focusedStage === stage) state.focusedStage = null
-  if (!committedCount.value) clearProcessing()
+  if (!committedCount.value) clearProcessing('current')
+  saveActiveProcessingProfile()
 }
 
 function resetStage(stage: ProcessingStage) {
@@ -352,11 +370,14 @@ function clearEfficiencyFile() {
   stageErrors.ec = isCommitted('ec') ? '请先选择包含波长与效率系数的 CSV / XLSX 标定文件' : ''
 }
 
+// Switching the target only swaps the saved state; results are restored
+// instantly and no backend request is re-triggered for the new target.
+function changeView(view: string) {
+  if (state.target) setTargetProcessingView(state.target.docKey, state.target.curve, view)
+}
+
 function onTargetChange(value: string) {
   setProcessingTarget(value)
-  if (committedCount.value > 0) {
-    autoRun()
-  }
 }
 
 watch(() => [state.processing.order, state.processing.max_iter, state.processing.epsilon], () => { stageErrors.bg = '' }, { flush: 'sync' })
@@ -366,6 +387,11 @@ watch(
   { flush: 'sync' }
 )
 watch(() => [state.processing.calibration_element, state.processing.max_degree, state.processing.tolerance], () => { stageErrors.dc = '' }, { flush: 'sync' })
+// Target switch: drop stale per-stage errors and reset the peak table page.
+watch(() => state.target, () => {
+  for (const stage of STAGES) stageErrors[stage] = ''
+  page.value = 0
+})
 </script>
 <template>
   <section class="panel processing-panel">
@@ -534,13 +560,13 @@ watch(() => [state.processing.calibration_element, state.processing.max_degree, 
 
         <div class="processing-actions">
           <button v-if="state.processingPending" type="button" class="btn" @click="cancelProcessing">取消处理</button>
-          <button type="button" class="btn" @click="state.processingView = 'original'">恢复原始视图</button>
+<button type="button" class="btn" @click="state.target && setTargetProcessingView(state.target.docKey, state.target.curve, 'original')">恢复原始视图</button>
         </div>
         <p v-if="state.processingPending" class="hint" role="status">正在自动处理当前曲线…</p>
         <p v-if="state.processingError" class="error-text" role="alert">{{ state.processingError }}</p>
 
         <template v-if="result">
-          <ChoiceSelect v-model="state.processingView" label="主图／概览显示" :options="views" />
+<ChoiceSelect :model-value="state.processingView" label="主图／概览显示" :options="views" @update:model-value="changeView" />
           <p v-if="hasUnsavedChanges" class="hint">有未保存的参数修改，点击对应卡片「保存并应用」后生效。</p>
           <p v-if="resultOrphan" class="hint">所属文件已移除；结果仅保留显示，重新选择曲线后更新。</p>
           <details>

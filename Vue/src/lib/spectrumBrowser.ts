@@ -39,14 +39,100 @@ export function docColor(colorIndex:number,curveIndex=0,curveCount=1,dark=false)
   const light=Math.max(25,Math.min(82,(dark?69:39)+spread))
   return 'hsl('+hue+' 68% '+light+'%)'
 }
+// Shared intensity-range helpers: the primary pane, the secondary pane and the
+// page all derive their Y scale from these so split panes never drift apart.
+export function paddedIntensityRange(min:number,max:number):IntensityRange{
+  if(!Number.isFinite(min)||!Number.isFinite(max))return[-1,1]
+  if(min>max)[min,max]=[max,min]
+  const span=max-min
+  const pad=span>0?(Number.isFinite(span)?span*.08:Math.max(Math.abs(min),Math.abs(max))*.08):Math.max(1,Math.abs(min)*.08)
+  const low=Math.max(-Number.MAX_VALUE,min-pad),high=Math.min(Number.MAX_VALUE,max+pad)
+  return high>low?[low,high]:[-1,1]
+}
+export function lower(xs:number[],x:number){let a=0,b=xs.length;while(a<b){const m=(a+b)>>>1;if(xs[m]!<x)a=m+1;else b=m}return a}
+export function upper(xs:number[],x:number){let a=0,b=xs.length;while(a<b){const m=(a+b)>>>1;if(xs[m]!<=x)a=m+1;else b=m}return a}
+export function interpolated(curve:{xs:number[];ys:number[]},x:number){
+  const xs=curve.xs,right=lower(xs,x)
+  if(!xs.length)return Number.NaN
+  if(right===0)return curve.ys[0]!
+  if(right===xs.length)return curve.ys[xs.length-1]!
+  if(xs[right]===x)return curve.ys[right]!
+  const left=right-1,x0=xs[left]!,x1=xs[right]!,y0=curve.ys[left]!,y1=curve.ys[right]!
+  if(x1===x0)return y0
+  const ratio=(x-x0)/(x1-x0)
+  return y0*(1-ratio)+y1*ratio
+}
+// Curves actually drawn in one pane: visibility filtering, primary-unit overlay
+// and processing-derived curves, exactly as BrowserSpectrumChart draws them.
+export function resolvePaneCurves(docs:LoadedDocument[],paneVisibleKeys:string[]|null,paneHiddenCurves:Record<string,string[]>|null):{xs:number[];ys:number[]}[]{
+  const paneDocs=paneVisibleKeys?docs.filter(d=>paneVisibleKeys.includes(d.key)):docs.filter(d=>d.visible)
+  const primaryUnitOfPane=paneDocs[0]?.spectrum.unit??null
+  const primaryUnit=paneDocs.find(d=>d.spectrum.unit===primaryUnitOfPane)?.spectrum.unit??null
+  const drawnDocs=paneDocs.filter(d=>d.spectrum.unit===primaryUnit)
+  // Each curve carries its own saved result and view, so one file's processed
+  // curves stay drawn while another file is being processed.
+  const curves:{xs:number[];ys:number[]}[]=[]
+  for(const doc of drawnDocs){
+    const hidden=paneHiddenCurves?paneHiddenCurves[doc.key]??[]:doc.hiddenCurves
+    for(const curve of doc.spectrum.curves){
+      if(hidden.includes(curve.id))continue
+      const tk=processingTargetKey(doc.key,curve.id)
+      const res=spectrumBrowser.processingResults[tk],mode=spectrumBrowser.processingViews[tk]
+      if(res&&mode&&mode!=='original'){
+        if(mode==='driftCorrected'&&res.corrected_xs&&res.corrected_xs.length===doc.spectrum.xs.length){curves.push({xs:res.corrected_xs,ys:curve.ys});continue}
+        const ys=mode==='background'?res.background:mode==='efficiencyCorrected'?res.efficiency_corrected:res.corrected
+        if(ys){curves.push({xs:doc.spectrum.xs,ys});continue}
+      }
+      curves.push({xs:doc.spectrum.xs,ys:curve.ys})
+    }
+  }
+  return curves
+}
+// Raw [min,max] over the full spectrum, or over the nodes inside the given
+// selection (plus endpoint interpolation) when a selection is present; padded
+// only when a selection is present. Returns null when no finite value exists.
+export function computeCurvesIntensityRange(curves:{xs:number[];ys:number[]}[],selection:[number,number]|null):IntensityRange|null{
+  let min=Infinity,max=-Infinity
+  const add=(value:number)=>{if(Number.isFinite(value)){min=Math.min(min,value);max=Math.max(max,value)}}
+  if(selection){
+    const low=Math.min(selection[0],selection[1]),high=Math.max(selection[0],selection[1])
+    for(const curve of curves){
+      const xs=curve.xs,start=lower(xs,low),end=upper(xs,high)
+      for(let i=start;i<end;i++)add(curve.ys[i]!)
+      add(interpolated(curve,low));add(interpolated(curve,high))
+    }
+    return paddedIntensityRange(min,max)
+  }
+  for(const curve of curves)for(const value of curve.ys)add(value)
+  return Number.isFinite(min)&&Number.isFinite(max)?[min,max]:null
+}
 export type ReferenceSource = '' | 'local' | 'nist'
 export type ProcessingStage = 'bg' | 'ec' | 'pf' | 'dc'
+// One processing target is one (file, curve) pair; the key always splits on
+// the first colon because document keys are uuid hex without colons.
+export function processingTargetKey(docKey:string,curve:string):string{return `${docKey}:${curve}`}
+// Saved panel state for one target: which stages are on, draft and committed
+// parameters, the efficiency file and the last chosen view. Restored the moment
+// the user switches back to this target, so every file keeps its own result.
+export type ProcessingParameters = {mode:string;order:string;epsilon:string;max_iter:string;wavelet:string;scales:string;neighbor:string;min_length:string;threshold:string;window:string;drift_correction:boolean;efficiency_correction:boolean;calibration_element:string;max_degree:string;tolerance:string}
+export interface ProcessingProfile{
+  enabledStages:Record<ProcessingStage,boolean>
+  processing:ProcessingParameters
+  savedProcessing:ProcessingParameters
+  efficiencyFile:{name:string;raw_base64:string;diagnostics?:Record<string,unknown>}|null
+  savedEfficiencyFile:{name:string;raw_base64:string;diagnostics?:Record<string,unknown>}|null
+  view:string
+}
 export type SplitMode = 'none' | 'down' | 'left' | 'right'
+// Shared Y-axis range for the split panes; null lets each pane fall back to its
+// own global/adaptive range.
+export type IntensityRange = [number, number]
 export const spectrumBrowser = reactive({
   docs:[] as LoadedDocument[], activeKey:'',
   view:null as [number,number]|null,
   splitMode:'none' as SplitMode,
   splitSyncAxis:false,
+  splitAdaptiveY:null as IntensityRange | null,
   secondaryView:null as [number,number]|null,
   secondaryDocKeys:[] as string[],
   secondaryHiddenCurves:{} as Record<string,string[]>,
@@ -64,6 +150,10 @@ export const spectrumBrowser = reactive({
   pending:false, importing:false, error:'', notice:'', failedFiles:[] as {name:string;error:string}[],
   userElement:'',userSpecies:'',userUnit:'nm' as AxisUnit,userColumn:'0',
   target:null as {docKey:string;curve:string}|null,processingPending:false,processingError:'',processingResult:null as ProcessingResult|null,processingView:'original',
+  // Per-target persistence: results and views live in their own record entries so
+  // switching files never clears another file's processed curves. The two
+  // fields above stay in sync with whichever target is currently active.
+  processingResults:{} as Record<string,ProcessingResult>,processingViews:{} as Record<string,string>,processingProfiles:{} as Record<string,ProcessingProfile>,
   enabledStages:{bg:false,ec:false,pf:false,dc:false} as Record<ProcessingStage,boolean>,
   confirmedStages:{bg:false,ec:false,pf:false,dc:false} as Record<ProcessingStage,boolean>,
   focusedStage:null as ProcessingStage|null,
@@ -147,43 +237,56 @@ function addDocument(info:ImportInfo,measurement:Measurement,selection:Selection
     visible:previous?.visible??true,hiddenCurves:previous?previous.hiddenCurves.filter(id=>measurement.curves.some(c=>c.id===id)):[],
     colorIndex:previous?.colorIndex??colorCounter++%DOC_HUES.length,selectionError:''
   })
-  if(previous){release(previous.key);s.docs.splice(s.docs.indexOf(previous),1)}
-  s.docs.push(doc);s.activeKey=doc.key;loadSelectionDraft(doc);clearProcessing();refitView()
+  if(previous){release(previous.key);s.docs.splice(s.docs.indexOf(previous),1);clearProcessing({docKey:previous.key})}
+  s.docs.push(doc);s.activeKey=doc.key;loadSelectionDraft(doc);refitView()
+  // First import initializes the processing target; later imports switch the
+  // panel to the newly activated file. setProcessingTarget() snapshots the
+  // outgoing target first, so already-processed files keep their own state.
+  if(doc.spectrum.curves[0]&&(!s.target||s.target.docKey!==doc.key))setProcessingTarget(doc.key+':'+doc.spectrum.curves[0].id)
 }
 export function setActiveDocument(key:string){
   const doc=spectrumBrowser.docs.find(d=>d.key===key);if(!doc||key===spectrumBrowser.activeKey)return
   spectrumBrowser.activeKey=key;loadSelectionDraft(doc)
+  // Sidebar file switch keeps the processing panel's target in sync: the
+  // outgoing target's state is saved and the new file's own config is loaded.
+  if(doc.spectrum.curves[0]&&spectrumBrowser.target?.docKey!==key)setProcessingTarget(doc.key+':'+doc.spectrum.curves[0].id)
 }
 export function toggleDocumentVisible(key:string){
   const doc=spectrumBrowser.docs.find(d=>d.key===key);if(!doc)return
+  spectrumBrowser.splitAdaptiveY=null
   doc.visible=!doc.visible;refitView()
 }
 export function toggleDocCurve(key:string,curveId:string){
   const doc=spectrumBrowser.docs.find(d=>d.key===key);if(!doc)return
+  spectrumBrowser.splitAdaptiveY=null
   doc.hiddenCurves=doc.hiddenCurves.includes(curveId)?doc.hiddenCurves.filter(v=>v!==curveId):[...doc.hiddenCurves,curveId]
 }
 export function removeDocument(key:string){
   const s=spectrumBrowser,index=s.docs.findIndex(d=>d.key===key);if(index<0)return
   cancelSpectrum();release(key);s.docs.splice(index,1)
+  s.splitAdaptiveY=null
   s.secondaryDocKeys=s.secondaryDocKeys.filter(k=>k!==key)
   delete s.secondaryHiddenCurves[key]
   if(s.splitMode!=='none'&&s.secondaryDocKeys.length===0&&s.docs.length>0)s.secondaryDocKeys=[s.docs[0]!.key]
   if(s.splitMode!=='none'&&s.docs.length===0)s.splitMode='none'
   if(s.activeKey===key){s.activeKey=s.docs[Math.min(index,s.docs.length-1)]?.key??"";const next=activeDocument.value;if(next)loadSelectionDraft(next)}
-  if(s.processingResult?.docKey===key||s.target?.docKey===key)clearProcessing()
+  clearProcessing({docKey:key})
   refitView();s.notice='已移除文件；其余文件保留'
 }
 export function clearDocuments(){
   const s=spectrumBrowser
   cancelSpectrum()
   for(const doc of [...s.docs])release(doc.key)
+  s.splitAdaptiveY=null
   s.docs=[];s.activeKey='';s.view=null;s.splitMode='none';s.splitSyncAxis=false;s.secondaryView=null;s.secondaryDocKeys=[];s.secondaryHiddenCurves={};s.enabledStages.bg=false;s.enabledStages.ec=false;s.enabledStages.pf=false;s.enabledStages.dc=false;s.focusedStage=null;clearProcessing();s.failedFiles=[];s.notice='已清空全部文件'
+  s.docs=[];s.activeKey='';s.view=null;s.splitMode='none';s.splitSyncAxis=false;s.secondaryView=null;s.secondaryDocKeys=[];s.secondaryHiddenCurves={};s.enabledStages.bg=false;s.enabledStages.ec=false;s.enabledStages.pf=false;s.enabledStages.dc=false;s.focusedStage=null;clearProcessing('all');s.failedFiles=[];s.notice='已清空全部文件'
 }
 // Only user events call this function: defaults, commit and rollback never enqueue work.
 // Split panes keep independent file sets, curve visibility and zoom ranges so two
 // spectra can be compared without disturbing the primary pane's state.
 export function setSplitMode(mode:SplitMode){
   const s=spectrumBrowser
+  s.splitAdaptiveY=null
   if(mode===s.splitMode||mode==='none'){s.splitMode='none';return}
   if(s.splitMode==='none'){
     if(s.docs.length>=2){const other=s.docs.find(d=>d.key!==s.activeKey)??s.docs[0]!;s.secondaryDocKeys=[other.key]}
@@ -193,10 +296,11 @@ export function setSplitMode(mode:SplitMode){
   s.splitMode=mode
 }
 export function toggleSplitSyncAxis(){const s=spectrumBrowser;s.splitSyncAxis=!s.splitSyncAxis;if(s.splitSyncAxis){if(s.view)s.secondaryView=[s.view[0],s.view[1]];else if(s.secondaryView)s.secondaryView=null}}
-export function toggleSecondaryDocument(key:string){const s=spectrumBrowser,i=s.secondaryDocKeys.indexOf(key);if(i>=0){if(s.secondaryDocKeys.length>1)s.secondaryDocKeys.splice(i,1)}else s.secondaryDocKeys.push(key)}
-export function toggleSecondaryCurve(key:string,curveId:string){const s=spectrumBrowser,list=s.secondaryHiddenCurves[key]??[],next=list.includes(curveId)?list.filter(v=>v!==curveId):[...list,curveId];s.secondaryHiddenCurves[key]=next}
+export function toggleSecondaryDocument(key:string){const s=spectrumBrowser,i=s.secondaryDocKeys.indexOf(key);if(i>=0)s.secondaryDocKeys.splice(i,1);else s.secondaryDocKeys.push(key);s.splitAdaptiveY=null}
+export function toggleSecondaryCurve(key:string,curveId:string){const s=spectrumBrowser,list=s.secondaryHiddenCurves[key]??[],next=list.includes(curveId)?list.filter(v=>v!==curveId):[...list,curveId];s.secondaryHiddenCurves[key]=next;s.splitAdaptiveY=null}
 export function swapSplitPanes(){
   const s=spectrumBrowser,primaryKeys=s.docs.filter(d=>d.visible).map(d=>d.key)
+  s.splitAdaptiveY=null
   s.docs.forEach(d=>{d.visible=s.secondaryDocKeys.includes(d.key)})
   s.secondaryDocKeys=primaryKeys
   const hidden={} as Record<string,string[]>
@@ -264,6 +368,7 @@ export async function applySpectrum(){
   try{
     const result=await api<Measurement>('select',{document:doc.key,options:optionsFrom(selection,doc.info)},signal)
     if(id===revision){doc.selection=markRaw(selection);doc.spectrum=validate(result);doc.selectionError='';retainView(result,oldUnit);s.notice='';finishOperation(operation,'completed',{detail:`${doc.name} 选择已更新`})}
+    if(id===revision){doc.selection=markRaw(selection);doc.spectrum=validate(result);doc.selectionError='';retainView(result,oldUnit);clearProcessing({docKey:doc.key});s.notice='';finishOperation(operation,'completed',{detail:`${doc.name} 选择已更新`})}
   }catch(error){
     if(id===revision&&!signal.aborted){doc.selectionError=String(error instanceof Error?error.message:error);s.error='';finishOperation(operation,'failed',{detail:'光谱选择更新失败',error:doc.selectionError})}
   }finally{if(id===revision)s.pending=false}
@@ -375,7 +480,49 @@ export function toggleReferenceElement(element:string){
 }
 export function toggleReferenceSpecies(id:string){const s=spectrumBrowser,group=s.references.find(g=>g.id===id);if(!group)return;s.selected=s.selected.includes(id)?s.selected.filter(v=>v!==id):[...s.selected,id];const active=s.references.filter(g=>g.element===group.element&&s.selected.includes(g.id));if(active.length)s.rememberedSpecies[group.element]=active.map(referenceKey)}
 export function cancelProcessing(){processingRevision++;processingController?.abort();cancelOperations(['processing']);spectrumBrowser.processingPending=false}
-export function clearProcessing(){cancelProcessing();spectrumBrowser.processingResult=null;spectrumBrowser.processingView='original';spectrumBrowser.processingError=''}
+function processingDefaults():ProcessingParameters{return{mode:'both',order:'6',epsilon:'0.0001',max_iter:'1000',wavelet:'mexh',scales:'1,2,3,4,5,6,7',neighbor:'2',min_length:'2',threshold:'200',window:'3',drift_correction:false,efficiency_correction:false,calibration_element:'Al',max_degree:'3',tolerance:'0.5'}}
+// Snapshot the ACTIVE target's panel state so switching files never loses
+// another file's stages, parameters or view choice.
+export function saveActiveProcessingProfile(){
+  const s=spectrumBrowser;if(!s.target)return
+  const tk=processingTargetKey(s.target.docKey,s.target.curve)
+  s.processingProfiles[tk]={enabledStages:{...s.enabledStages},processing:{...s.processing},savedProcessing:{...s.savedProcessing},efficiencyFile:s.efficiencyFile?{...s.efficiencyFile}:null,savedEfficiencyFile:s.savedEfficiencyFile?{...s.savedEfficiencyFile}:null,view:s.processingView}
+}
+// Persist one target's view choice (from the panel's view selector or the
+// legend's restore-original button) so it survives target switches.
+export function setTargetProcessingView(docKey:string,curve:string,view:string){
+  const s=spectrumBrowser,tk=processingTargetKey(docKey,curve)
+  s.processingViews[tk]=view
+  const profile=s.processingProfiles[tk];if(profile)profile.view=view
+  if(s.target?.docKey===docKey&&s.target.curve===curve)s.processingView=view
+  s.splitAdaptiveY=null
+}
+// 'current' clears only the active target; {docKey} clears every target of
+// one file (used when that file's data changes or is removed); 'all' wipes
+// every target. Other files' saved results are never touched.
+export function clearProcessing(scope:'current'|'all'|{docKey:string}='current'){
+  const s=spectrumBrowser
+  cancelProcessing()
+  if(scope==='all'){
+    s.processingResults={};s.processingViews={};s.processingProfiles={};s.target=null;s.processingResult=null;s.processingView='original'
+    s.enabledStages.bg=false;s.enabledStages.ec=false;s.enabledStages.pf=false;s.enabledStages.dc=false
+  }else if(typeof scope==='object'){
+    const prefix=scope.docKey+':'
+    for(const key of Object.keys(s.processingResults))if(key.startsWith(prefix))delete s.processingResults[key]
+    for(const key of Object.keys(s.processingViews))if(key.startsWith(prefix))delete s.processingViews[key]
+    for(const key of Object.keys(s.processingProfiles))if(key.startsWith(prefix))delete s.processingProfiles[key]
+    if(s.target?.docKey===scope.docKey){s.target=null;s.processingResult=null;s.processingView='original'
+      s.enabledStages.bg=false;s.enabledStages.ec=false;s.enabledStages.pf=false;s.enabledStages.dc=false}
+  }else if(s.target){
+    const tk=processingTargetKey(s.target.docKey,s.target.curve)
+    delete s.processingResults[tk];delete s.processingViews[tk]
+    s.processingResult=null;s.processingView='original'
+    // Persist this target's latest enabledStages and its original view so the
+    // change survives later switches; other targets stay untouched.
+    saveActiveProcessingProfile()
+  }
+  s.processingError='';s.splitAdaptiveY=null
+}
 export function resetProcessingStage(stage:ProcessingStage){
   const p=spectrumBrowser.processing
   if(stage==='bg'){p.order='6';p.max_iter='1000';p.epsilon='0.0001'}
@@ -409,12 +556,33 @@ export function setProcessingTarget(value:string){
   if(split<=0)return
   const docKey=value.slice(0,split),curve=value.slice(split+1)
   if(!s.docs.some(d=>d.key===docKey))return
-  if(s.target?.docKey!==docKey||s.target.curve!==curve){s.target={docKey,curve};clearProcessing()}
+  if(s.target?.docKey===docKey&&s.target.curve===curve)return
+  // Save the outgoing target's panel state first, then abort any request
+  // still running for it. Its saved result and view stay in their own records.
+  saveActiveProcessingProfile()
+  cancelProcessing()
+  s.target={docKey,curve};s.focusedStage=null;s.processingError=''
+  const newKey=processingTargetKey(docKey,curve),profile=s.processingProfiles[newKey]
+  if(profile){
+    s.enabledStages={...profile.enabledStages}
+    s.processing={...profile.processing};s.savedProcessing={...profile.savedProcessing}
+    s.efficiencyFile=profile.efficiencyFile?{...profile.efficiencyFile}:null
+    s.savedEfficiencyFile=profile.savedEfficiencyFile?{...profile.savedEfficiencyFile}:null
+    s.processingView=s.processingViews[newKey]??profile.view??'original'
+    s.processingResult=s.processingResults[newKey]??null
+  }else{
+    // Never configured before: clean defaults, other targets untouched.
+    s.enabledStages={bg:false,ec:false,pf:false,dc:false}
+    s.processing={...processingDefaults()};s.savedProcessing={...processingDefaults()}
+    s.efficiencyFile=null;s.savedEfficiencyFile=null;s.processingView='original';s.processingResult=null
+  }
+  s.splitAdaptiveY=null
 }
 export function processingParameters(){const s=spectrumBrowser,p=s.savedProcessing;return{mode:p.mode,order:Number(p.order),epsilon:Number(p.epsilon),max_iter:Number(p.max_iter),wavelet:p.wavelet,scales:p.scales.split(/[ ,;]+/).filter(Boolean).map(Number),neighbor:Number(p.neighbor),min_length:Number(p.min_length),threshold:Number(p.threshold),window:Number(p.window),drift_correction:p.drift_correction,calibration_element:p.calibration_element.trim()||'Al',max_degree:Number(p.max_degree),tolerance:Number(p.tolerance),efficiency_correction:p.efficiency_correction===true,efficiency_snapshot:p.efficiency_correction===true?s.savedEfficiencyFile:undefined}}
 export async function runProcessing(){
   const s=spectrumBrowser,doc=s.docs.find(d=>d.key===s.target?.docKey)
   if(!doc||!s.target)return
+  const tk=processingTargetKey(doc.key,s.target.curve)
   const id=++processingRevision;processingController?.abort();processingController=new AbortController();const signal=processingController.signal
   const parameters=processingParameters(),spectrum=doc.spectrum,curve=s.target.curve,operation=startOperation('processing','正在进行光谱预处理计算…',{detail:doc.name})
   s.processingPending=true;s.processingError=''
@@ -429,7 +597,21 @@ export async function runProcessing(){
       body.reference_xs=positions.sort((a,b)=>a-b)
     }
     const result=await api<ProcessingResult>('process',body,signal)
-    if(id===processingRevision&&doc.spectrum===spectrum&&s.target?.curve===curve){s.processingResult=markRaw({...result,docKey:doc.key});s.processingView=result.corrected?'corrected':'original';finishOperation(operation,'completed',{detail:'预处理计算完成',count:result.peaks.length})}
+    if(id===processingRevision&&doc.spectrum===spectrum&&s.target?.docKey===doc.key&&s.target?.curve===curve){
+      // Persist under this target's own key so other files keep theirs.
+      const saved=markRaw({...result,docKey:doc.key})
+      s.processingResults[tk]=saved
+      const nextView=result.corrected?'corrected':result.efficiency_corrected?'efficiencyCorrected':result.corrected_xs?'driftCorrected':result.background?'background':'original'
+      s.processingViews[tk]=nextView
+      // Persist right away: a first processing on this target has no profile
+      // yet, so the old `if (profile)` skip left the result unsaved.
+      s.processingResult=saved;s.processingView=nextView;s.splitAdaptiveY=null
+      s.processingResult=saved;s.processingView=nextView;s.splitAdaptiveY=null
+      // Persist right away: a first processing on this target has no profile
+      // yet, so the old `if (profile)` skip left the result unsaved.
+      saveActiveProcessingProfile()
+      finishOperation(operation,'completed',{detail:'预处理计算完成',count:result.peaks.length})
+    }
     else finishOperation(operation,'cancelled',{detail:'处理输入已变化，旧结果未应用'})
   }catch(error){if(id===processingRevision&&!signal.aborted){s.processingError=String(error instanceof Error?error.message:error);finishOperation(operation,'failed',{detail:'预处理计算失败',error:s.processingError})}}
   finally{if(id===processingRevision)s.processingPending=false}
