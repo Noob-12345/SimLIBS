@@ -3,7 +3,7 @@ import { isTauri } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { readFile, stat } from '@tauri-apps/plugin-fs'
 import { request } from './backend'
-import { cancelOperations, finishOperation, recordOperation, startOperation } from './operationStatus'
+import { cancelOperations, finishOperation, startOperation } from './operationStatus'
 
 export const MAX_FILE_BYTES = 32_000_000
 export const MAX_NODES = 1_000_000, MAX_VALUES = 4_000_000
@@ -574,10 +574,11 @@ export function currentTargetPeaks():PeakRow[]{
   const s=spectrumBrowser;if(!s.target||!s.processingResult)return[]
   const result=s.processingResult
   if(result.parameters.mode!=='peaks'&&result.parameters.mode!=='both')return[]
-  return((result.peaks??[]) as ProcessingPeak[]).map((peak,index)=>{const correctedX=(peak as ProcessingPeak&{corrected_x?:number}).corrected_x;const wavelength=correctedX??peak.x;return{index,x:peak.x,correctedX,wavelength,intensity:peak.intensity,driftCorrected:correctedX!==undefined}}).sort((a,b)=>a.wavelength-b.wavelength)
+  return((result.peaks??[]) as ProcessingPeak[]).map((peak)=>{const correctedX=(peak as ProcessingPeak&{corrected_x?:number}).corrected_x;const wavelength=correctedX??peak.x;return{index:peak.index,x:peak.x,correctedX,wavelength,intensity:peak.intensity,driftCorrected:correctedX!==undefined}}).sort((a,b)=>a.wavelength-b.wavelength)
 }
 export function targetCurveUnit():string|null{const s=spectrumBrowser;if(!s.target)return null;return s.docs.find(d=>d.key===s.target!.docKey)?.spectrum.unit??null}
-export function peakAnalysisReady():boolean{const s=spectrumBrowser;if(!s.target||!s.processingResult)return false;const result=s.processingResult;return(result.parameters.mode==='peaks'||result.parameters.mode==='both')&&(result.peaks?.length??0)>0}
+export function peakAnalysisCompleted():boolean{const s=spectrumBrowser;if(!s.target||!s.processingResult)return false;const result=s.processingResult;return result.parameters.mode==='peaks'||result.parameters.mode==='both'}
+export function peakAnalysisReady():boolean{const s=spectrumBrowser;if(!s.target||!s.processingResult)return false;const result=s.processingResult;return peakAnalysisCompleted()&&(result.peaks?.length??0)>0}
 export function selectPeakForAnalysis(docKey:string,baseCurveId:string,peakIndex:number){const s=spectrumBrowser;const tk=docKey+':'+baseCurveId;if(!s.target||s.target.docKey!==docKey||s.target.curve!==baseCurveId)setProcessingTarget(tk);s.selectedPeak={docKey,curve:baseCurveId,index:peakIndex};s.peakAnalysisExpanded=true}
 export function clearPeakAnalysisSelection(){spectrumBrowser.selectedPeak=null}
 export function locatePeak(wavelength:number){const s=spectrumBrowser;const docs=s.docs.filter(d=>d.visible);if(!docs.length)return;let low=Infinity,high=-Infinity;for(const d of docs){const xs=d.spectrum.xs;if(xs.length){low=Math.min(low,xs[0]!);high=Math.max(high,xs[xs.length-1]!)}}if(!isFinite(low)||!isFinite(high)||high<=low)return;const lo=Math.max(low,wavelength-10),hi=Math.min(high,wavelength+10);if(hi<=lo)return;animateView([lo,hi]);if(s.splitMode!=='none')animateView([lo,hi],'secondaryView')}
@@ -592,17 +593,18 @@ export async function runPeakAnalysis(){
   if(!Number.isFinite(tolerance)||tolerance<0.001||tolerance>5){s.peakAnalysisError='容差需在 0.001–5.0 nm';return}
   const controller=new AbortController();peakAnalysisController=controller;const revision=++peakAnalysisRevision
   s.peakAnalysisPending=true;s.peakAnalysisError='';s.peakAnalysisResult=null;s.peakAnalysisInfo=null
-  recordOperation('peak-analysis',source==='nist'?'NIST 在线谱线库':'本地谱线库',{target:s.target!.curve})
+  const operation=startOperation('peak-analysis',source==='nist'?'NIST 在线谱线库':'本地谱线库',{target:s.target!.curve})
   try{
     const body:Record<string,unknown>={source,wavelength_nm:peak.wavelength,tolerance_nm:tolerance}
     if(source==='nist'&&s.peakAnalysisMaxStage!=null)body.max_stage=s.peakAnalysisMaxStage
-    const result=await api<{candidates:PeakCandidate[];total_matched:number;truncated:boolean;library_elements_count?:number;source_label?:string;query_url?:string;wavelength_medium?:string;fetched_at?:string;note?:string;issues?:{file:string;error:string}[]}>('/spectrum-browser/peak-identify',body,controller.signal)
-    if(revision!==peakAnalysisRevision||controller.signal.aborted)return
+    const result=await api<{candidates:PeakCandidate[];total_matched:number;truncated:boolean;library_elements_count?:number;source_label?:string;query_url?:string;wavelength_medium?:string;fetched_at?:string;note?:string;issues?:{file:string;error:string}[]}>('peak-identify',body,controller.signal)
+    if(revision!==peakAnalysisRevision||controller.signal.aborted){finishOperation(operation,'cancelled',{detail:'峰位分析已取消'});return}
     s.peakAnalysisResult=result.candidates??[];s.peakAnalysisInfo={total_matched:result.total_matched,truncated:result.truncated,library_elements_count:result.library_elements_count,source_label:result.source_label,query_url:result.query_url,wavelength_medium:result.wavelength_medium,fetched_at:result.fetched_at,note:result.note,issues:result.issues};s.peakAnalysisFetchedMedium=result.wavelength_medium??''
-  }catch(error){if(revision!==peakAnalysisRevision||controller.signal.aborted)return;s.peakAnalysisError=error instanceof Error?error.message:String(error)}
+    finishOperation(operation,'completed',{count:s.peakAnalysisResult.length})
+  }catch(error){if(revision!==peakAnalysisRevision||controller.signal.aborted)return;s.peakAnalysisError=error instanceof Error?error.message:String(error);finishOperation(operation,'failed',{detail:'峰位元素分析失败',error:s.peakAnalysisError})}
   finally{if(revision===peakAnalysisRevision)s.peakAnalysisPending=false;if(peakAnalysisController===controller)peakAnalysisController=undefined}
 }
-export function cancelPeakAnalysis(){if(peakAnalysisController){peakAnalysisController.abort();peakAnalysisController=undefined}spectrumBrowser.peakAnalysisPending=false}
+export function cancelPeakAnalysis(){if(peakAnalysisController){peakAnalysisController.abort();peakAnalysisController=undefined;cancelOperations(['peak-analysis'],'峰位分析已取消')}spectrumBrowser.peakAnalysisPending=false}
 export function setProcessingTarget(value:string){
   const s=spectrumBrowser,split=value.indexOf(':')
   if(split<=0)return
@@ -658,8 +660,8 @@ export async function runProcessing(){
       s.processingViews[tk]=nextView
       // Persist right away: a first processing on this target has no profile
       // yet, so the old `if (profile)` skip left the result unsaved.
-      s.processingResult=saved;s.processingView=nextView;s.splitAdaptiveY=null
-      s.processingResult=saved;s.processingView=nextView;s.splitAdaptiveY=null
+      s.processingResult=saved;s.processingView=nextView;s.splitAdaptiveY=null;s.selectedPeak=null;s.peakAnalysisResult=null;s.peakAnalysisInfo=null;s.peakAnalysisError='';
+      s.processingResult=saved;s.processingView=nextView;s.splitAdaptiveY=null;s.selectedPeak=null;s.peakAnalysisResult=null;s.peakAnalysisInfo=null;s.peakAnalysisError='';
       // Persist right away: a first processing on this target has no profile
       // yet, so the old `if (profile)` skip left the result unsaved.
       saveActiveProcessingProfile()

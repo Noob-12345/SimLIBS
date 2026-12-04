@@ -6,6 +6,7 @@ import {
   currentTargetPeaks,
   targetCurveUnit,
   peakAnalysisReady,
+  peakAnalysisCompleted,
   selectPeakForAnalysis,
   locatePeak,
   runPeakAnalysis,
@@ -21,6 +22,7 @@ import {
 
 const peaks=computed<PeakRow[]>(()=>currentTargetPeaks())
 const ready=computed(()=>peakAnalysisReady())
+const completed=computed(()=>peakAnalysisCompleted())
 const unit=computed(()=>targetCurveUnit())
 const selectedPeak=computed(()=>state.selectedPeak?peaks.value.find(p=>p.index===state.selectedPeak!.index):undefined)
 const canQuery=computed(()=>ready.value&&peaks.value.length>0&&unit.value!=='pixel'&&!!selectedPeak.value)
@@ -32,26 +34,26 @@ function onSourceChange(value:string){state.peakAnalysisSource=value as 'local'|
 function onStageChange(value:string){state.peakAnalysisMaxStage=value===''?null:Number(value)}
 async function overlayReference(candidate:PeakCandidate){
   if(state.peakAnalysisSource==='nist'){setReferenceSource('nist');await loadNistReferences(candidate.element)}
-  else{await loadReferences();setReferenceSource('local');addReferenceElement(candidate.element)}
+  else{if(!state.configuredLoaded)await loadReferences();setReferenceSource('local');addReferenceElement(candidate.element)}
 }
 </script>
 <template>
   <section class="panel peak-analysis-panel">
     <button type="button" class="pa-heading" :aria-controls="undefined" :aria-expanded="state.peakAnalysisExpanded" @click="state.peakAnalysisExpanded=!state.peakAnalysisExpanded">
       <h2>峰位元素分析</h2>
-      <span v-if="!ready" class="pa-badge pa-badge-warn" role="status">需先寻峰</span>
-      <span v-else-if="ready&&peaks.length===0" class="pa-badge">0 峰</span>
+      <span v-if="!completed" class="pa-badge pa-badge-warn" role="status">需先寻峰</span>
+      <span v-else-if="completed&&peaks.length===0" class="pa-badge">0 峰</span>
       <span v-else-if="state.peakAnalysisPending" class="pa-badge is-running">分析中</span>
       <span v-else-if="state.peakAnalysisResult" class="pa-badge is-ok">{{ state.peakAnalysisInfo?.total_matched ?? 0 }} 命中</span>
       <span v-else class="pa-badge is-idle">待选峰</span>
     </button>
     <div v-show="state.peakAnalysisExpanded" class="pa-body">
-      <div v-if="!ready" class="pa-alert" role="status">
+      <div v-if="!completed" class="pa-alert" role="status">
         <p class="pa-alert-title">需先完成寻峰</p>
         <p class="pa-alert-text">请在「光谱预处理」中启用并确认「PF 小波寻峰」，当前曲线尚无可用峰位。</p>
         <button type="button" class="pa-alert-btn" @click="goEnablePf">前往开启寻峰 (PF)</button>
       </div>
-      <div v-else-if="ready&&peaks.length===0" class="pa-alert is-zero" role="status">
+      <div v-else-if="completed&&peaks.length===0" class="pa-alert is-zero" role="status">
         <p class="pa-alert-title">未检测到峰</p>
         <p class="pa-alert-text">当前曲线检测到 0 个峰，请调低 PF 系数阈值或调整参数后重试。</p>
       </div>
@@ -76,12 +78,17 @@ async function overlayReference(candidate:PeakCandidate){
           </div>
         </div>
         <p v-if="state.peakAnalysisError" class="pa-error" role="alert">{{ state.peakAnalysisError }}</p>
+        <div v-if="state.peakAnalysisResult!==null" class="pa-stats">
+          <span>来源：{{ state.peakAnalysisInfo?.source_label || (state.peakAnalysisSource==='nist'?'NIST 在线谱线库':'本地谱线库') }}</span>
+          <span>命中 {{ state.peakAnalysisInfo?.total_matched ?? state.peakAnalysisResult.length }} 条<span v-if="state.peakAnalysisInfo?.truncated">（已截断）</span></span>
+          <span>介质：{{ state.peakAnalysisFetchedMedium || '—' }}</span>
+        </div>
         <div v-if="state.peakAnalysisResult&&state.peakAnalysisResult.length" class="pa-results">
           <article v-for="(candidate,index) in state.peakAnalysisResult" :key="index" class="pa-card">
             <header class="pa-card-head">
               <i class="pa-swatch" :style="{background:referenceElementColor(candidate.element)}" />
               <b>{{ candidate.label }}</b>
-              <button type="button" class="btn sm" @click="overlayReference(candidate)">叠加参考线</button>
+              <button type="button" class="btn sm" :disabled="state.referencePending||state.nistPending" @click="overlayReference(candidate)">叠加参考线</button>
             </header>
             <dl class="pa-card-meta">
               <div><dt>理论波长</dt><dd>{{ fmt(candidate.wavelength_nm) }} nm</dd></div>
@@ -93,7 +100,8 @@ async function overlayReference(candidate:PeakCandidate){
             </dl>
           </article>
         </div>
-        <p v-else-if="ready&&!state.peakAnalysisPending&&!state.peakAnalysisError" class="pa-hint">开始分析后在此查看候选谱线。</p>
+        <p v-if="state.peakAnalysisResult===null&&!state.peakAnalysisPending&&!state.peakAnalysisError" class="pa-hint">开始分析后在此查看候选谱线。</p>
+        <p v-else-if="state.peakAnalysisResult&&state.peakAnalysisResult.length===0&&!state.peakAnalysisError" class="pa-hint">当前容差范围内未找到候选谱线，可放宽容差或切换谱线库。</p>
         <p class="pa-note">候选谱线仅基于波长容差匹配，不构成自动元素定性；建议点击「叠加参考线」结合同元素其它特征峰综合确认。</p>
       </template>
     </div>
@@ -133,6 +141,9 @@ async function overlayReference(candidate:PeakCandidate){
 .pa-card-head b{font-size:12px;margin-right:auto}
 .pa-swatch{display:inline-block;width:11px;height:11px;border-radius:3px;flex:none}
 .pa-card-meta{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 10px;margin:0;padding:8px 9px;font-size:10.5px}
+.pa-stats{display:flex;flex-wrap:wrap;gap:6px 12px;font-size:10.5px;color:var(--muted);padding:2px 2px 0}
+.pa-stats span{white-space:nowrap}
+.pa-card-meta > div{display:contents}
 .pa-card-meta dt{color:var(--muted)}
 .pa-card-meta dd{margin:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .pa-card-meta dd.negative{color:var(--bad)}

@@ -48,8 +48,8 @@ const STAGE_META: Record<ProcessingStage, { code: string; label: string; title: 
 const page = ref(0)
 const pageSize = 12
 const id = useId()
-let guidePulseStage: ProcessingStage | null = null
-function isGuideStage(stage: ProcessingStage){ return guidePulseStage === stage }
+const guidePulseStage = ref<ProcessingStage | null>(null)
+function isGuideStage(stage: ProcessingStage){ return guidePulseStage.value === stage }
 const paramsDeckId = useId()
 const efficiencyInput = ref<HTMLInputElement>()
 const bgOrderInput = ref<HTMLInputElement | null>(null)
@@ -398,13 +398,13 @@ watch(() => state.target, () => {
 watch(() => state.pfGuidePulse, () => {
   if (!state.pfGuidePulse) return
   state.processingExpanded = true
-  guidePulseStage = 'pf' as ProcessingStage
+  guidePulseStage.value = 'pf' as ProcessingStage
   nextTick(() => {
     const tile = document.querySelector('.mode-tile[data-stage="pf"]') as HTMLElement | null
     if (tile) {
       tile.scrollIntoView({ block: 'center', behavior: 'smooth' })
-      setTimeout(() => { guidePulseStage = null }, 1600)
-    } else { guidePulseStage = null }
+      setTimeout(() => { guidePulseStage.value = null }, 1600)
+    } else { guidePulseStage.value = null }
   })
 })
 </script>
@@ -607,7 +607,7 @@ watch(() => state.pfGuidePulse, () => {
             <template v-else>
               <div class="processing-table">
                 <table>
-                  <thead><tr><th>原节点</th><th>位置</th><th v-if="result.drift_model">校正后位置</th><th>处理输入强度</th><th>原始强度</th></tr></thead>
+                  <thead><tr><th>原节点</th><th>位置</th><th v-if="result.drift_model">校正后位置</th><th>处理输入强度</th><th>原始强度</th><th>操作</th></tr></thead>
                   <tbody>
                     <tr v-for="(p, i) in rows" :key="i" :class="{ 'peak-row-selected': state.selectedPeak && state.selectedPeak.index === p.index }">
                       <td>{{ p.index + 1 }}</td>
@@ -768,10 +768,10 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;color:var(--muted
 :root[data-reduced-motion=true] .params-deck-chevron,
 :root[data-reduced-motion=true] .stage-param-card,
 :root[data-reduced-motion=true] .ec-upload-drop{transition:none}
-</style>
+@media(prefers-reduced-motion:reduce){.tile-guide-pulse{animation:none}}
+:root[data-reduced-motion=true] .tile-guide-pulse{animation:none}
 .peak-row-selected{background:color-mix(in srgb,var(--accent) 12%,transparent)!important}
 .peak-actions{width:1%;white-space:nowrap}
 .mode-tile.is-guide-pulse,.tile-guide-pulse{animation:tile-guide 1.5s ease-out 1}
 @keyframes tile-guide{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--accent) 55%,transparent)}100%{box-shadow:0 0 0 10px transparent}}
-@media(prefers-reduced-motion:reduce){.tile-guide-pulse{animation:none}}
-:root[data-reduced-motion=true] .tile-guide-pulse{animation:none}
+</style>
