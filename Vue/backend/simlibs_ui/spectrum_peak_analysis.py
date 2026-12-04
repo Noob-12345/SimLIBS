@@ -71,6 +71,7 @@ def _safe_url(url: str) -> None:
 
 def _fetch_nist(params: dict[str, str]) -> bytes:
     _safe_url(NIST_LINES_URL)
+    expected_url = requests.Request('GET', NIST_LINES_URL, params=params).prepare().url
     deadline = time.monotonic() + OVERALL_TIMEOUT
     try:
         with requests.get(
@@ -83,8 +84,14 @@ def _fetch_nist(params: dict[str, str]) -> bytes:
         ) as response:
             if response.status_code != 200:
                 raise ValueError(f'NIST HTTP {response.status_code}')
-            _safe_url(response.url)
-            if response.url != NIST_LINES_URL:
+            resp = urlparse(response.url)
+            if (
+                resp.scheme != 'https'
+                or resp.netloc != 'physics.nist.gov'
+                or resp.path != '/cgi-bin/ASD/lines1.pl'
+                or resp.fragment
+                or response.url != expected_url
+            ):
                 raise ValueError('NIST 响应 URL 校验失败')
             chunks: list[bytes] = []; size = 0
             for chunk in response.iter_content(65536):
@@ -106,10 +113,15 @@ def _normalize_header(name) -> str:
 
 
 def _split_row(line: str) -> list[str]:
-    parts = line.split('\t')
-    if len(parts) < 3:
-        parts = line.split()
-    return parts
+    try:
+        import csv
+        parsed = next(csv.reader([line], delimiter='\t'))
+        return parsed
+    except Exception:
+        parts = line.split('\t')
+        if len(parts) < 3:
+            parts = line.split()
+        return parts
 
 
 def _find_columns(header: list[str]) -> dict[str, int | None]:
@@ -232,10 +244,11 @@ def parse_nist_tsv(text: str, wavelength_nm: float) -> list[dict]:
     return out
 
 
-def identify_nist(wavelength_nm: float, tolerance_nm: float, max_stage: int | None = 2) -> dict:
+
+def _nist_params(wavelength_nm: float, tolerance_nm: float) -> dict[str, str]:
     low = max(1e-6, wavelength_nm - tolerance_nm)
     high = wavelength_nm + tolerance_nm
-    params = {
+    return {
         'spectra': '',
         'output_type': '0',
         'low_w': f'{low:.6f}',
@@ -266,10 +279,15 @@ def identify_nist(wavelength_nm: float, tolerance_nm: float, max_stage: int | No
         'J_out': 'on',
         'g_out': 'on',
     }
+
+
+def identify_nist(wavelength_nm: float, tolerance_nm: float, max_stage: int | None = 2) -> dict:
+    params = _nist_params(wavelength_nm, tolerance_nm)
     text = _fetch_nist(params).decode('utf-8', 'replace')
     if 'No lines are available' in text:
         return {
             'candidates': [], 'total_matched': 0, 'truncated': False, 'query_url': NIST_LINES_URL,
+            'source_label': 'NIST ASD Lines (online)',
             'wavelength_medium': 'air', 'fetched_at': datetime.now(timezone.utc).isoformat(),
             'note': 'NIST ASD 在该波长范围内没有可用谱线。',
         }
@@ -288,6 +306,7 @@ def identify_nist(wavelength_nm: float, tolerance_nm: float, max_stage: int | No
         'total_matched': matched,
         'truncated': truncated,
         'query_url': NIST_LINES_URL,
+        'source_label': 'NIST ASD Lines (online)',
         'wavelength_medium': medium,
         'fetched_at': datetime.now(timezone.utc).isoformat(),
         'note': '候选谱线仅基于波长容差匹配，不构成自动元素定性。',

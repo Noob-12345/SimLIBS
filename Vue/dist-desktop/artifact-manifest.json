@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-04T03:37:17.444Z",
+  "collectedAt": "2026-12-04T04:00:07.749Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -198,8 +198,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/spectrum_peak_analysis.py",
-      "bytes": 15013,
-      "sha256": "1ab935d526fe56dcf7d1930cb6a495b5dfb1238647426255a170c724c672c966"
+      "bytes": 15728,
+      "sha256": "2e88cd44977677ced353c8587a4b3d2e5031f87e5c59259fa8b8f253b024d746"
     },
     {
       "kind": "python-backend-resource",

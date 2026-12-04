@@ -5,11 +5,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from simlibs_ui.spectrum_browser import BrowserStore
+import requests as real_requests
+
 from simlibs_ui.spectrum_peak_analysis import (
     identify_local,
     identify_nist,
     parse_nist_tsv,
     _safe_url,
+    _nist_params,
     NIST_LINES_URL,
 )
 
@@ -82,10 +85,17 @@ NIST_TSV = (
 )
 
 
+NIST_QUOTED_TSV = (
+    'element\tsp_num\tobs_wl_air(nm)\tunc_obs_wl\tritz_wl_air(nm)\tunc_ritz_wl\tintens\tAki(s^-1)\tAcc\tEi(eV)\tEk(eV)\tconf_i\tterm_i\tJ_i\tconf_k\tterm_k\tJ_k\tg_i\tg_k\tType\ttp_ref\tline_ref\n'
+    'Al\t1\t"396.1520"\t"0.0010"\t""\t""\t"26"\t""\t""\t"9.85e+07"\t"0.000"\t"3s2"\t"1S0"\t"0"\t"3s3p"\t"1P1"\t"1"\t"1"\t"1"\t"E1"\t"TP1"\t"LR1"\n'
+    'Ce\t2\t"396.091"\t"0.0010"\t"396.09089+"\t""\t"180w"\t"1.52e+06"\t""\t"5.986"\t"0.000"\t"3s2"\t"1S0"\t"0"\t"3s3p"\t"1P1"\t"1"\t"1"\t"1"\t"E1"\t"TP2"\t"LR2"\n'
+)
+
+
 class FakeResponse:
-    def __init__(self, payload: bytes, url: str = NIST_LINES_URL):
+    def __init__(self, payload: bytes, url: str | None = None):
         self._payload = payload
-        self.url = url
+        self.url = url if url is not None else real_requests.Request('GET', NIST_LINES_URL, params=_nist_params(396.15, 0.1)).prepare().url
         self.status_code = 200
         self.headers = {'Content-Type': 'text/html'}
 
@@ -149,6 +159,51 @@ class NistTests(unittest.TestCase):
         with patch('simlibs_ui.spectrum_peak_analysis.requests.get', side_effect=real_requests.ConnectionError('boom')):
             with self.assertRaises(ValueError):
                 identify_nist(396.15, 0.1)
+
+    def test_quoted_tsv_fields_are_parsed(self):
+        rows = parse_nist_tsv(NIST_QUOTED_TSV, 396.15)
+        self.assertEqual(len(rows), 2)
+        al, ce = rows
+        self.assertEqual(al['element'], 'Al')
+        self.assertEqual(al['species'], 'I')
+        self.assertAlmostEqual(al['wavelength_nm'], 396.152)
+        self.assertEqual(al['intensity'], '26')
+        self.assertEqual(al['aki'], '')
+        self.assertEqual(al['aki_unit'], 's^-1')
+        self.assertEqual(al['energy'], '9.85e+07 - 0.000')
+        self.assertEqual(al['configuration'], '3s2 -> 3s3p')
+        self.assertEqual(al['term'], '1S0 -> 1P1')
+        self.assertEqual(al['j'], '0 -> 1')
+        self.assertEqual(al['g'], '1 / 1')
+        self.assertEqual(al['acc'], '')
+        self.assertEqual(al['line_ref'], 'LR1')
+        self.assertEqual(al['tp_ref'], 'TP1')
+        self.assertEqual(ce['element'], 'Ce')
+        self.assertEqual(ce['species'], 'II')
+        self.assertAlmostEqual(ce['wavelength_nm'], 396.091)
+        self.assertEqual(ce['intensity'], '180w')
+        self.assertEqual(ce['aki'], '1.52e+06')
+        self.assertEqual(ce['wavelength_kind'], 'obs')
+
+    def test_fetch_accepts_query_string_response_url(self):
+        expected = real_requests.Request('GET', NIST_LINES_URL, params=_nist_params(396.15, 0.1)).prepare().url
+        self.assertIn('low_w=', expected)
+        with patch('simlibs_ui.spectrum_peak_analysis.requests.get', return_value=FakeResponse(NIST_TSV.encode(), url=expected)):
+            result = identify_nist(396.15, 0.1)
+        self.assertGreater(len(result['candidates']), 0)
+        self.assertEqual(result['source_label'], 'NIST ASD Lines (online)')
+
+    def test_fetch_rejects_redirect_or_bad_url(self):
+        bad_urls = (
+            'https://physics.nist.gov/cgi-bin/ASD/lines1.pl?spectra=&low_w=396.050000',
+            'https://physics.nist.gov/other.pl?spectra=&low_w=396.050000',
+            'http://physics.nist.gov/cgi-bin/ASD/lines1.pl?spectra=&low_w=396.050000',
+            'https://physics.nist.gov/cgi-bin/ASD/lines1.pl#frag',
+        )
+        for url in bad_urls:
+            with patch('simlibs_ui.spectrum_peak_analysis.requests.get', return_value=FakeResponse(NIST_TSV.encode(), url=url)):
+                with self.assertRaises(ValueError):
+                    identify_nist(396.15, 0.1)
 
 
 class StorePeakIdentifyTests(unittest.TestCase):
