@@ -3,7 +3,7 @@ import { isTauri } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { readFile, stat } from '@tauri-apps/plugin-fs'
 import { request } from './backend'
-import { cancelOperations, finishOperation, startOperation } from './operationStatus'
+import { cancelOperations, finishOperation, recordOperation, startOperation } from './operationStatus'
 
 export const MAX_FILE_BYTES = 32_000_000
 export const MAX_NODES = 1_000_000, MAX_VALUES = 4_000_000
@@ -22,9 +22,19 @@ interface ImportInfo {
 }
 export interface ProcessingResult {algorithm:string;curve:string;parameters:Record<string,unknown>;source:{sha256:string;selection:Record<string,unknown>;unit:string};background:number[]|null;corrected:number[]|null;efficiency_corrected:number[]|null;efficiency_diagnostic?:Record<string,unknown>|null;iterations:number;converged:boolean;iteration_limit_reached:boolean;last_change:number|null;peaks:{index:number;x:number;intensity:number;original_intensity:number;corrected_x?:number}[];ridge_count:number;drift_model:{degree:number;coefficients:number[];matched_line_count:number;exp_wl:number[];theo_wl:number[];tolerance:number;max_degree:number;calibration_element?:string;calibration_source?:string;families?:string[];matched_pairs?:{exp_wl:number;theo_wl:number;experimental_intensity?:number;theoretical_intensity?:number;family?:string}[]}|null;corrected_xs:number[]|null;note:string;source_hashes:Record<string,string>;docKey?:string}
 interface Selection {sheet:string;start:string;x:string;ys:string[];unit:AxisUnit;duplicates:string;frame:string;curves:string[]}
+export interface ProcessingPeak {index:number;x:number;intensity:number;original_intensity:number;corrected_x?:number}
 // One loaded file: its own server document, committed selection, visibility and
 // per-curve hiding. Heavy payloads stay raw; the wrapper stays reactive so
 // visibility/error toggles update the UI.
+export interface PeakCandidate {
+  element:string;species:string;label:string;wavelength_nm:number;delta_nm:number;abs_delta_nm:number
+  aki:string;aki_unit:string;intensity:string;energy:string;energy_unit:string;configuration:string;term:string;j:string;g:string
+  source:string;wavelength_medium:string;wavelength_kind:string;acc?:string;line_ref?:string;tp_ref?:string
+}
+export interface PeakAnalysisInfo {
+  total_matched:number;truncated:boolean;library_elements_count?:number;source_label?:string
+  query_url?:string;wavelength_medium?:string;fetched_at?:string;note?:string;issues?:{file:string;error:string}[]
+}
 export interface LoadedDocument {
   key:string;name:string;format:string;sha256:string
   info:ImportInfo;spectrum:Measurement;selection:Selection
@@ -150,6 +160,10 @@ export const spectrumBrowser = reactive({
   pending:false, importing:false, error:'', notice:'', failedFiles:[] as {name:string;error:string}[],
   userElement:'',userSpecies:'',userUnit:'nm' as AxisUnit,userColumn:'0',
   target:null as {docKey:string;curve:string}|null,processingPending:false,processingError:'',processingResult:null as ProcessingResult|null,processingView:'original',
+  peakAnalysisExpanded:false,selectedPeak:null as {docKey:string;curve:string;index:number}|null,
+  peakAnalysisResult:null as PeakCandidate[]|null,peakAnalysisInfo:null as PeakAnalysisInfo|null,peakAnalysisError:'',
+  peakAnalysisPending:false,peakAnalysisSource:'local' as 'local'|'nist',peakAnalysisTolerance:0.1,peakAnalysisMaxStage:2 as number|null,peakAnalysisFetchedMedium:'',
+  pfGuidePulse:0,
   // Per-target persistence: results and views live in their own record entries so
   // switching files never clears another file's processed curves. The two
   // fields above stay in sync with whichever target is currently active.
@@ -264,6 +278,7 @@ export function toggleDocCurve(key:string,curveId:string){
 export function removeDocument(key:string){
   const s=spectrumBrowser,index=s.docs.findIndex(d=>d.key===key);if(index<0)return
   cancelSpectrum();release(key);s.docs.splice(index,1)
+  if(s.selectedPeak?.docKey===key)s.selectedPeak=null
   s.splitAdaptiveY=null
   s.secondaryDocKeys=s.secondaryDocKeys.filter(k=>k!==key)
   delete s.secondaryHiddenCurves[key]
@@ -522,6 +537,8 @@ export function clearProcessing(scope:'current'|'all'|{docKey:string}='current')
     saveActiveProcessingProfile()
   }
   s.processingError='';s.splitAdaptiveY=null
+  s.selectedPeak=null;s.peakAnalysisResult=null;s.peakAnalysisInfo=null;s.peakAnalysisError=''
+  if(peakAnalysisController){peakAnalysisController.abort();peakAnalysisController=undefined}
 }
 export function resetProcessingStage(stage:ProcessingStage){
   const p=spectrumBrowser.processing
@@ -551,6 +568,41 @@ export function isProcessingStageDirty(stage:ProcessingStage):boolean{
   if(stage==='pf')return p.wavelet!==saved.wavelet||p.scales!==saved.scales||p.neighbor!==saved.neighbor||p.min_length!==saved.min_length||p.threshold!==saved.threshold||p.window!==saved.window
   return p.calibration_element!==saved.calibration_element||p.max_degree!==saved.max_degree||p.tolerance!==saved.tolerance
 }
+let peakAnalysisController:AbortController|undefined,peakAnalysisRevision=0
+export interface PeakRow{index:number;x:number;correctedX:number|undefined;wavelength:number;intensity:number;driftCorrected:boolean}
+export function currentTargetPeaks():PeakRow[]{
+  const s=spectrumBrowser;if(!s.target||!s.processingResult)return[]
+  const result=s.processingResult
+  if(result.parameters.mode!=='peaks'&&result.parameters.mode!=='both')return[]
+  return((result.peaks??[]) as ProcessingPeak[]).map((peak,index)=>{const correctedX=(peak as ProcessingPeak&{corrected_x?:number}).corrected_x;const wavelength=correctedX??peak.x;return{index,x:peak.x,correctedX,wavelength,intensity:peak.intensity,driftCorrected:correctedX!==undefined}}).sort((a,b)=>a.wavelength-b.wavelength)
+}
+export function targetCurveUnit():string|null{const s=spectrumBrowser;if(!s.target)return null;return s.docs.find(d=>d.key===s.target!.docKey)?.spectrum.unit??null}
+export function peakAnalysisReady():boolean{const s=spectrumBrowser;if(!s.target||!s.processingResult)return false;const result=s.processingResult;return(result.parameters.mode==='peaks'||result.parameters.mode==='both')&&(result.peaks?.length??0)>0}
+export function selectPeakForAnalysis(docKey:string,baseCurveId:string,peakIndex:number){const s=spectrumBrowser;const tk=docKey+':'+baseCurveId;if(!s.target||s.target.docKey!==docKey||s.target.curve!==baseCurveId)setProcessingTarget(tk);s.selectedPeak={docKey,curve:baseCurveId,index:peakIndex};s.peakAnalysisExpanded=true}
+export function clearPeakAnalysisSelection(){spectrumBrowser.selectedPeak=null}
+export function locatePeak(wavelength:number){const s=spectrumBrowser;const docs=s.docs.filter(d=>d.visible);if(!docs.length)return;let low=Infinity,high=-Infinity;for(const d of docs){const xs=d.spectrum.xs;if(xs.length){low=Math.min(low,xs[0]!);high=Math.max(high,xs[xs.length-1]!)}}if(!isFinite(low)||!isFinite(high)||high<=low)return;const lo=Math.max(low,wavelength-10),hi=Math.min(high,wavelength+10);if(hi<=lo)return;animateView([lo,hi]);if(s.splitMode!=='none')animateView([lo,hi],'secondaryView')}
+function animateView(target:[number,number],model?:'view'|'secondaryView'){const s=spectrumBrowser;const key=model??'view';const current=s[key] as[number,number]|null;if(!current||current[0]===target[0]&&current[1]===target[1]){s[key]=target;return}const reduced=document.documentElement.dataset.reducedMotion==='true'||window.matchMedia('(prefers-reduced-motion: reduce)').matches;if(reduced){s[key]=target;return}const start=performance.now(),dur=320,from=current;const step=(now:number)=>{const t=Math.min(1,(now-start)/dur),e=1-Math.pow(1-t,3);s[key]=[from[0]+(target[0]-from[0])*e,from[1]+(target[1]-from[1])*e];if(t<1)requestAnimationFrame(step)};requestAnimationFrame(step)}
+export async function runPeakAnalysis(){
+  const s=spectrumBrowser
+  if(!peakAnalysisReady()){s.peakAnalysisError='请先完成 PF 小波寻峰';return}
+  const unit=targetCurveUnit();if(unit==='pixel'){s.peakAnalysisError='pixel 轴无法与 nm 谱线库匹配';return}
+  const peak=s.selectedPeak?currentTargetPeaks().find(p=>p.index===s.selectedPeak!.index):undefined
+  if(!peak){s.peakAnalysisError='请先选取一个峰位';return}
+  const source=s.peakAnalysisSource,tolerance=Number(s.peakAnalysisTolerance)
+  if(!Number.isFinite(tolerance)||tolerance<0.001||tolerance>5){s.peakAnalysisError='容差需在 0.001–5.0 nm';return}
+  const controller=new AbortController();peakAnalysisController=controller;const revision=++peakAnalysisRevision
+  s.peakAnalysisPending=true;s.peakAnalysisError='';s.peakAnalysisResult=null;s.peakAnalysisInfo=null
+  recordOperation('peak-analysis',source==='nist'?'NIST 在线谱线库':'本地谱线库',{target:s.target!.curve})
+  try{
+    const body:Record<string,unknown>={source,wavelength_nm:peak.wavelength,tolerance_nm:tolerance}
+    if(source==='nist'&&s.peakAnalysisMaxStage!=null)body.max_stage=s.peakAnalysisMaxStage
+    const result=await api<{candidates:PeakCandidate[];total_matched:number;truncated:boolean;library_elements_count?:number;source_label?:string;query_url?:string;wavelength_medium?:string;fetched_at?:string;note?:string;issues?:{file:string;error:string}[]}>('/spectrum-browser/peak-identify',body,controller.signal)
+    if(revision!==peakAnalysisRevision||controller.signal.aborted)return
+    s.peakAnalysisResult=result.candidates??[];s.peakAnalysisInfo={total_matched:result.total_matched,truncated:result.truncated,library_elements_count:result.library_elements_count,source_label:result.source_label,query_url:result.query_url,wavelength_medium:result.wavelength_medium,fetched_at:result.fetched_at,note:result.note,issues:result.issues};s.peakAnalysisFetchedMedium=result.wavelength_medium??''
+  }catch(error){if(revision!==peakAnalysisRevision||controller.signal.aborted)return;s.peakAnalysisError=error instanceof Error?error.message:String(error)}
+  finally{if(revision===peakAnalysisRevision)s.peakAnalysisPending=false;if(peakAnalysisController===controller)peakAnalysisController=undefined}
+}
+export function cancelPeakAnalysis(){if(peakAnalysisController){peakAnalysisController.abort();peakAnalysisController=undefined}spectrumBrowser.peakAnalysisPending=false}
 export function setProcessingTarget(value:string){
   const s=spectrumBrowser,split=value.indexOf(':')
   if(split<=0)return
@@ -562,6 +614,7 @@ export function setProcessingTarget(value:string){
   saveActiveProcessingProfile()
   cancelProcessing()
   s.target={docKey,curve};s.focusedStage=null;s.processingError=''
+  s.selectedPeak=null;s.peakAnalysisResult=null;s.peakAnalysisInfo=null;s.peakAnalysisError=''
   const newKey=processingTargetKey(docKey,curve),profile=s.processingProfiles[newKey]
   if(profile){
     s.enabledStages={...profile.enabledStages}

@@ -267,6 +267,8 @@ class BrowserStore:
                     metadata=copy.deepcopy(document.get('metadata',{})),measurement=select(document,selection)))
         return snapshots
     def call(self,action,body,settings):
+        if action=='peak-identify':
+            return self._peak_identify(body,settings)
         if not isinstance(body,dict) or any(k in body for k in ('path','directory','filename_path')):raise ValueError('不接受任意文件路径')
         if not self.gate.acquire(blocking=False):raise ValueError('已有两个导入请求，请等待或取消')
         try:
@@ -313,3 +315,22 @@ class BrowserStore:
                 return uploaded(body) if 'data' in body else configured(settings['line_database'])
             raise ValueError('未知光谱浏览操作')
         finally:self.gate.release()
+
+    def _peak_identify(self,body,settings):
+        if not isinstance(body,dict) or (set(body)!={'source','wavelength_nm','tolerance_nm'} and set(body)!={'source','wavelength_nm','tolerance_nm','max_stage'}):
+            raise ValueError('peak-identify field whitelist')
+        source=body.get('source')
+        if source not in ('local','nist'):raise ValueError('source must be local or nist')
+        wavelength=_number(body.get('wavelength_nm'))
+        if wavelength is None or not 0<wavelength<1_000_000:raise ValueError('wavelength_nm out of range')
+        tolerance=_number(body.get('tolerance_nm'))
+        if tolerance is None or not 0.001<=tolerance<=5.0:raise ValueError('tolerance_nm out of range')
+        max_stage=body.get('max_stage')
+        if max_stage is not None and (isinstance(max_stage,bool) or not isinstance(max_stage,int) or not 1<=max_stage<=10):
+            raise ValueError('max_stage must be None or 1..10')
+        from .spectrum_peak_analysis import identify_local,identify_nist
+        if source=='local':
+            directory=settings.get('line_database') if isinstance(settings,dict) else None
+            if not directory:raise ValueError('no local line database path')
+            return identify_local(wavelength,tolerance,directory)
+        return identify_nist(wavelength,tolerance,max_stage)

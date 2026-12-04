@@ -7,6 +7,7 @@ import { readFile, stat } from '@tauri-apps/plugin-fs'
 import ChoiceSelect from './ChoiceSelect.vue'
 import {
   spectrumBrowser as state,
+  selectPeakForAnalysis,
   runProcessing,
   cancelProcessing,
   clearProcessing,
@@ -47,6 +48,8 @@ const STAGE_META: Record<ProcessingStage, { code: string; label: string; title: 
 const page = ref(0)
 const pageSize = 12
 const id = useId()
+let guidePulseStage: ProcessingStage | null = null
+function isGuideStage(stage: ProcessingStage){ return guidePulseStage === stage }
 const paramsDeckId = useId()
 const efficiencyInput = ref<HTMLInputElement>()
 const bgOrderInput = ref<HTMLInputElement | null>(null)
@@ -392,6 +395,18 @@ watch(() => state.target, () => {
   for (const stage of STAGES) stageErrors[stage] = ''
   page.value = 0
 })
+watch(() => state.pfGuidePulse, () => {
+  if (!state.pfGuidePulse) return
+  state.processingExpanded = true
+  guidePulseStage = 'pf' as ProcessingStage
+  nextTick(() => {
+    const tile = document.querySelector('.mode-tile[data-stage="pf"]') as HTMLElement | null
+    if (tile) {
+      tile.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      setTimeout(() => { guidePulseStage = null }, 1600)
+    } else { guidePulseStage = null }
+  })
+})
 </script>
 <template>
   <section class="panel processing-panel">
@@ -415,7 +430,8 @@ watch(() => state.target, () => {
             v-for="stage in STAGES"
             :key="stage"
             type="button"
-            :class="['mode-tile', 'tile-' + stage, { 'tile-pending': isPendingSetup(stage), 'tile-active': isCommitted(stage) }]"
+            :data-stage="stage"
+            :class="['mode-tile', 'tile-' + stage, { 'tile-pending': isPendingSetup(stage), 'tile-active': isCommitted(stage), 'tile-guide-pulse': isGuideStage(stage) }]"
             :aria-pressed="isEnabled(stage)"
             :disabled="state.processingPending"
             @click="toggleStage(stage)"
@@ -593,12 +609,13 @@ watch(() => state.target, () => {
                 <table>
                   <thead><tr><th>原节点</th><th>位置</th><th v-if="result.drift_model">校正后位置</th><th>处理输入强度</th><th>原始强度</th></tr></thead>
                   <tbody>
-                    <tr v-for="(p, i) in rows" :key="i">
+                    <tr v-for="(p, i) in rows" :key="i" :class="{ 'peak-row-selected': state.selectedPeak && state.selectedPeak.index === p.index }">
                       <td>{{ p.index + 1 }}</td>
                       <td>{{ p.x.toPrecision(7) }}</td>
                       <td v-if="result.drift_model">{{ p.corrected_x !== undefined ? p.corrected_x.toPrecision(7) : '—' }}</td>
                       <td>{{ p.intensity.toPrecision(7) }}</td>
                       <td>{{ p.original_intensity.toPrecision(7) }}</td>
+                      <td class="peak-actions"><button type="button" class="btn sm" @click.stop="selectPeakForAnalysis(result.docKey!, result.curve, p.index)">分析</button></td>
                     </tr>
                   </tbody>
                 </table>
@@ -752,3 +769,9 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;color:var(--muted
 :root[data-reduced-motion=true] .stage-param-card,
 :root[data-reduced-motion=true] .ec-upload-drop{transition:none}
 </style>
+.peak-row-selected{background:color-mix(in srgb,var(--accent) 12%,transparent)!important}
+.peak-actions{width:1%;white-space:nowrap}
+.mode-tile.is-guide-pulse,.tile-guide-pulse{animation:tile-guide 1.5s ease-out 1}
+@keyframes tile-guide{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--accent) 55%,transparent)}100%{box-shadow:0 0 0 10px transparent}}
+@media(prefers-reduced-motion:reduce){.tile-guide-pulse{animation:none}}
+:root[data-reduced-motion=true] .tile-guide-pulse{animation:none}

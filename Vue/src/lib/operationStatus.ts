@@ -1,6 +1,6 @@
 import { computed, reactive } from 'vue'
 
-export type OperationKind = 'import' | 'selection' | 'reference-local' | 'reference-nist' | 'reference-user' | 'processing' | 'conversion'
+export type OperationKind = 'import' | 'selection' | 'reference-local' | 'reference-nist' | 'reference-user' | 'processing' | 'conversion' | 'peak-analysis'
 export type OperationState = 'running' | 'completed' | 'failed' | 'cancelled'
 export interface OperationRecord {
   id: string; kind: OperationKind; state: OperationState; label: string; detail?: string
@@ -31,4 +31,8 @@ export function finishOperation(id: string, state: Exclude<OperationState, 'runn
 export function cancelOperations(kinds: OperationKind[], detail = '已取消') {
   const now = Date.now()
   for (const item of operations) if (kinds.includes(item.kind) && item.state === 'running') Object.assign(item, { state: 'cancelled', detail, endedAt: now })
+}
+export function recordOperation(kind: OperationKind, label: string, metadata: Partial<OperationRecord> = {}): void {
+  const id = startOperation(kind, label, metadata)
+  finishOperation(id, 'completed', { count: 0 })
 }
