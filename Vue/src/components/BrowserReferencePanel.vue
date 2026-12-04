@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, ref, useId } from 'vue'
+import { computed, ref, useId, watch } from 'vue'
 import { isTauri } from '@tauri-apps/api/core'
 import AppIcon from './AppIcon.vue'
+import BrowserPeakAnalysisPanel from './BrowserPeakAnalysisPanel.vue'
 import ChoiceSelect from './ChoiceSelect.vue'
 import ElementCandidate from './ElementCandidate.vue'
 import { symbols } from '../lib/model'
-import { spectrumBrowser as state, primaryUnit, setReferenceSource, sourceAllowed, loadReferences, loadNistReferences, cancelReferences, addReferenceElement, toggleReferenceElement, toggleReferenceSpecies, referenceElementColor } from '../lib/spectrumBrowser'
+import { spectrumBrowser as state, primaryUnit, setReferenceSource, sourceAllowed, loadReferences, loadNistReferences, cancelReferences, addReferenceElement, toggleReferenceSpecies, referenceElementColor } from '../lib/spectrumBrowser'
 const id=useId(),input=ref<HTMLInputElement>(),adding=ref(''),error=ref(''),nistExpanded=ref(false)
 const nistSearch=ref(''),nistSearchError=ref('')
 // Reference lists follow the exclusive source switch: inactive-source groups
@@ -28,19 +29,25 @@ const sourceGroups=computed(()=>scopedGroups.value.filter(g=>state.addedElements
 const nistSourceGroups=computed(()=>sourceGroups.value.filter(g=>g.originKind==='nist'))
 // Tiles only list elements whose bound source matches the active mode.
 const panelElements=computed(()=>state.addedElements.filter(element=>scopedGroups.value.some(g=>g.element===element)))
+const analysisTab=ref<'library'|'peak'>('library')
+const activeOverlayElementCount=computed(()=>panelElements.value.filter(e=>scopedGroups.value.some(g=>g.element===e&&state.selected.includes(g.id))).length)
+const activeOverlayGroupCount=computed(()=>scopedGroups.value.filter(g=>state.selected.includes(g.id)).length)
+const overlayAnySelected=computed(()=>scopedGroups.value.some(g=>state.selected.includes(g.id)))
+function isElementOverlaid(element:string){return scopedGroups.value.some(g=>g.element===element&&state.selected.includes(g.id))}
+function toggleOverlayElement(element:string){const groups=scopedGroups.value.filter(g=>g.element===element);const allOn=groups.length>0&&groups.every(g=>state.selected.includes(g.id));for(const g of groups){if(allOn||!state.selected.includes(g.id))toggleReferenceSpecies(g.id)}}
+function toggleAllOverlay(){const anyOn=scopedGroups.value.some(g=>state.selected.includes(g.id));for(const g of scopedGroups.value){if((anyOn&&state.selected.includes(g.id))||(!anyOn&&!state.selected.includes(g.id)))toggleReferenceSpecies(g.id)}}
 // Heading badge follows the active source: NIST mode reports the online fetch
 // result (green ok / red failed), local mode keeps the loaded-library badge.
 const headingStatus=computed(()=>{
-  // NIST loading is already reported by the progress banner under the grid;
-  // showing the heading badge too would duplicate it.
-  if(state.nistPending)return null
+  if(state.peakAnalysisPending)return {cls:'reference-analysis',text:'分析中…'}
   if(state.referencePending)return {cls:'',text:'加载中…'}
+  if(state.referenceError)return {cls:'reference-error',text:'加载失败'}
+  if(panelElements.value.length)return {cls:'reference-success',text:'已叠加 '+activeOverlayElementCount.value+'/'+panelElements.value.length+' 元素'}
   if(state.referenceSource==='nist'){
     if(state.nistOk===true)return {cls:'reference-success',text:'NIST 谱线库连接正常'}
     if(state.nistOk===false)return {cls:'reference-error',text:'NIST 谱线库连接失败'}
     return null
   }
-  if(state.referenceError)return {cls:'reference-error',text:'加载失败'}
   if(state.configuredLoaded)return {cls:'reference-success',text:'本地库 · '+state.configuredCount+' 位置'}
   if(state.references.length)return {cls:'',text:'参考组 · '+state.references.length}
   return null
@@ -50,7 +57,6 @@ const loadedNistElements=computed(()=>[...new Set(state.references.filter(g=>g.o
 function chooseLocal(){setReferenceSource('local');nistExpanded.value=false;void loadReferences()}
 function chooseNist(){setReferenceSource('nist');nistExpanded.value=!nistExpanded.value}
 const units=[{value:'nm',label:'nm'},{value:'angstrom',label:'Å（×0.1 → nm）'},{value:'um',label:'μm（×1000 → nm）'}]
-const enabled=(element:string)=>state.references.some(g=>g.element===element&&state.selected.includes(g.id))
 function add(){const symbol=availableSymbols.value.find(e=>e.toLowerCase()===adding.value.trim().toLowerCase());if(!symbol){error.value='请选择当前已加载库中的元素';return}addReferenceElement(symbol);adding.value='';error.value=''}
 async function choose(){if(isTauri())await loadReferences(undefined,true);else input.value?.click()}
 async function addNistElement(){
@@ -62,19 +68,27 @@ async function addNistElement(){
   await loadNistReferences(symbol)
 }
 function file(event:Event){const target=event.target as HTMLInputElement,f=target.files?.[0];if(f)void loadReferences(f,true);target.value=''}
+watch([()=>state.selectedPeak,()=>state.peakAnalysisExpanded],([peak])=>{if(peak){state.referencesExpanded=true;analysisTab.value='peak'}})
 </script>
 <template>
   <section class="panel reference-panel" :aria-busy="state.referencePending||state.nistPending" :aria-describedby="id+'-status'">
     <p :id="id+'-status'" class="sr-only" role="status" aria-live="polite" aria-atomic="true">{{ state.nistPending?'正在从 NIST 加载 '+state.nistElement:state.referencePending?'正在加载参考谱线…':state.referenceError||state.nistStatus }}</p>
-    <button type="button" class="reference-heading" :aria-expanded="state.referencesExpanded" :aria-controls="id" @click="state.referencesExpanded=!state.referencesExpanded"><h2>谱线位置参考</h2><span v-if="headingStatus" :class="headingStatus.cls" role="status">{{ headingStatus.text }}</span><AppIcon name="chevron" :size="14" :class="{expanded:state.referencesExpanded}" /></button>
+    <button type="button" class="reference-heading" :aria-expanded="state.referencesExpanded" :aria-controls="id" @click="state.referencesExpanded=!state.referencesExpanded"><h2>谱线分析</h2><span v-if="headingStatus" :class="headingStatus.cls" role="status">{{ headingStatus.text }}</span><AppIcon name="chevron" :size="14" :class="{expanded:state.referencesExpanded}" /></button>
     <div :id="id" v-show="state.referencesExpanded" class="reference-body">
+      <div v-if="panelElements.length" class="overlay-tray">
+        <div class="overlay-tray-head"><b>已叠加谱线</b><span class="overlay-count">{{ activeOverlayGroupCount }}/{{ scopedGroups.length }}</span><button type="button" class="overlay-toggle-all" @click="toggleAllOverlay">{{ overlayAnySelected?'全部隐藏':'全部显示' }}</button></div>
+        <div class="overlay-elements"><div v-for="element in panelElements" :key="element" class="overlay-element"><button type="button" class="element-tile overlay-swatch" :style="{'--el-color':referenceElementColor(element)}" :class="{'element-muted':!isElementOverlaid(element)}" :aria-pressed="isElementOverlaid(element)" :aria-label="(isElementOverlaid(element)?'关闭':'启用')+'参考元素 '+element" :title="'点击启用／关闭 '+element" @click="toggleOverlayElement(element)">{{ element }}</button><div class="overlay-species"><label v-for="group in scopedGroups.filter(g=>g.element===element)" :key="group.id" :title="group.source"><input type="checkbox" :checked="state.selected.includes(group.id)" :aria-label="'参考 '+group.label" @change="toggleReferenceSpecies(group.id)" /><span>{{ group.species }}</span><small>{{ group.originKind==='nist'?'NIST':group.originKind==='user'?'CSV':'本地' }} · {{ group.count }}</small></label></div></div></div>
+      </div>
+      <div class="analysis-tabs" role="tablist"><button type="button" role="tab" :class="['analysis-tab',{active:analysisTab==='library'}]" :aria-selected="analysisTab==='library'" @click="analysisTab='library'">参考谱线库</button><button type="button" role="tab" :class="['analysis-tab',{active:analysisTab==='peak'}]" :aria-selected="analysisTab==='peak'" @click="analysisTab='peak'">峰位反查<span v-if="state.peakAnalysisPending" class="tab-badge tab-badge-running">…</span><span v-else-if="state.peakAnalysisInfo?.total_matched!=null" class="tab-badge">{{ state.peakAnalysisInfo.total_matched }}</span></button></div>
+      <div v-show="analysisTab==='library'" class="reference-library">
       <div class="reference-actions"><div class="reference-entry-grid"><button type="button" :class="['btn',{'reference-source-active':state.referenceSource==='local'}]" :aria-pressed="state.referenceSource==='local'" :disabled="state.referencePending||state.nistPending" @click="chooseLocal">{{ state.referencePending?'正在加载…':'本地谱线库' }}</button><button type="button" :class="['btn',{'reference-source-active':state.referenceSource==='nist'}]" :aria-pressed="state.referenceSource==='nist'" :disabled="state.referencePending||state.nistPending" :aria-expanded="nistExpanded" :aria-controls="id+'-nist'" title="选择元素并从 NIST Handbook Persistent Lines 加载 I/II" @click="chooseNist">NIST 在线谱线库</button></div><div v-if="state.referencePending||state.nistPending" class="reference-secondary-actions"><button type="button" class="btn reference-cancel" @click="cancelReferences">取消</button></div></div>
       <p v-if="state.referenceError" class="error-text" role="alert">{{ state.referenceError }}<span v-if="state.references.length">；上次成功数据保留。</span></p>
       <div v-if="nistExpanded" :id="id+'-nist'" class="nist-online"><div :class="['nist-element-grid',{'grid-loading':state.nistPending}]"><button v-for="symbol in symbols" :key="symbol" type="button" :class="['element-tile','nist-element',{'nist-element-loaded':loadedNistElements.includes(symbol),'nist-element-loading':state.nistPending&&state.nistElement===symbol}]" :style="{'--el-color':referenceElementColor(symbol)}" :disabled="state.referencePending||state.nistPending" :aria-busy="state.nistPending&&state.nistElement===symbol" :aria-label="loadedNistElements.includes(symbol)?'刷新 NIST '+symbol:'加载 NIST '+symbol" :title="loadedNistElements.includes(symbol)?symbol+'（已加载，点击刷新）':symbol" @click="loadNistReferences(symbol)">{{ symbol }}</button></div><form class="nist-search" @submit.prevent="addNistElement"><ElementCandidate :id="id+'-nist-element'" v-model="nistSearch" :symbols="symbols" :disabled="state.referencePending||state.nistPending" :issue="nistSearchError" /><button type="submit" class="btn sm" :disabled="state.referencePending||state.nistPending">添加</button></form><p v-if="nistSearchError" class="error-text" role="alert">{{ nistSearchError }}</p><div v-if="state.nistPending" class="nist-loading" role="status"><span class="nist-loading-spinner" aria-hidden="true" /><b>正在从 NIST 加载 {{ state.nistElement }}</b><div class="nist-loading-track"><span class="nist-loading-bar" /></div></div><small v-for="issue in state.nistIssues" :key="issue.file" class="error-text">{{ issue.file }}：{{ issue.error }}</small></div><form v-if="state.references.length&&state.referenceSource!=='nist'" class="add-element" @submit.prevent="add"><ElementCandidate :id="id+'-element'" v-model="adding" :symbols="availableSymbols" :disabled="state.referencePending||state.nistPending" :issue="error" /><button type="submit" class="btn sm" :disabled="!availableSymbols.length">添加</button></form><p v-if="error&&state.referenceSource!=='nist'" class="error-text" role="alert">{{ error }}</p>
-      <div class="reference-elements"><div v-for="element in panelElements" :key="element" class="reference-element"><button type="button" :class="['element-tile',{'element-muted':!enabled(element)}]" :style="{'--el-color':referenceElementColor(element)}" :aria-pressed="enabled(element)" :aria-label="(enabled(element)?'关闭':'启用')+'参考元素 '+element" :title="'点击启用／关闭 '+element" @click="toggleReferenceElement(element)">{{ element }}</button><div class="reference-species"><label v-for="group in scopedGroups.filter(g=>g.element===element)" :key="group.id" :title="group.source"><input type="checkbox" :checked="state.selected.includes(group.id)" :aria-label="'参考 '+group.label" @change="toggleReferenceSpecies(group.id)" /><span>{{ group.species }}</span><small>{{ group.originKind==='nist'?'NIST':group.originKind==='user'?'CSV':'本地' }} · {{ group.count }}</small></label></div></div></div>
 <details v-if="nistSourceGroups.length" class="nist-sources-group"><summary>谱线来源（{{ nistSourceGroups.length }} 组）</summary><details v-for="group in nistSourceGroups" :key="group.id" class="nist-originals"><summary>{{ group.label }} · 来源与原字段</summary><p class="hint">{{ group.source }}<br />获取时间：{{ group.metadata?.fetched_at }}<br />HTML SHA256：{{ group.sha256 }}<br />波长原值 Å，仅除以10转换为 nm，不推断空气/真空介质。</p><details v-for="position in group.positions" :key="position.wavelength_nm"><summary>{{ position.wavelength_angstrom }} Å · {{ position.wavelength_nm }} nm</summary><article v-for="(record,i) in position.records" :key="i"><dl v-for="row in record.states" :key="row.line"><dt>页面行</dt><dd>{{ row.line }}</dd><dt>Intensity</dt><dd>{{ row.intensity||'—' }}</dd><dt>Å 原值</dt><dd>{{ row.wavelength_angstrom||'（该行未重复列出）' }}</dd><dt>Aki</dt><dd>{{ row.aki||'—' }} {{ row.aki_unit }}</dd><dt>Energy</dt><dd>{{ row.energy||'—' }} {{ row.energy_unit }}</dd><dt>Configuration</dt><dd>{{ row.configuration||'—' }}</dd><dt>Term / J</dt><dd>{{ row.term||'—' }} / {{ row.j||'—' }}</dd><dt>Line Ref</dt><dd>{{ row.line_ref||'—' }}</dd><dt>Aki Ref</dt><dd>{{ row.aki_ref||'—' }}</dd></dl></article></details></details></details>
       <p v-if="primaryUnit==='pixel'" class="hint">pixel 轴不叠加 nm 参考。</p>
       <details><summary>用户参考 CSV／来源</summary><div class="row2"><label class="field">元素（可留空）<input v-model="state.userElement" placeholder="Fe" /></label><label class="field">species（可留空）<input v-model="state.userSpecies" placeholder="II" /></label></div><label class="field">波长列（从0开始）<input v-model="state.userColumn" inputmode="numeric" /></label><ChoiceSelect v-model="state.userUnit" label="参考波长原单位" :options="units" /><button type="button" class="btn sm" :disabled="state.referencePending" @click="choose">打开用户参考 CSV</button><input ref="input" type="file" accept=".csv" class="reference-file" aria-label="选择参考谱线CSV" @change="file" /><p class="hint">虚线仅位置，不是元素鉴定。悬停可读库原字段；无 Aki 的线仍显示。</p><p v-for="issue in state.referenceIssues" :key="issue.file" class="hint">{{ issue.file }}：{{ issue.error }}</p><div v-for="group in sourceGroups" :key="group.id" class="reference-source"><b>{{ group.label }}</b> · {{ group.source }} · {{ group.original_unit }} → nm<small>{{ group.unit_contract }}</small><small class="mono">SHA256 {{ group.sha256 }}</small></div></details>
+      </div>
+      <div v-show="analysisTab==='peak'" class="reference-peak"><BrowserPeakAnalysisPanel embedded /></div>
     </div>
   </section>
 </template>
@@ -84,4 +98,25 @@ function file(event:Event){const target=event.target as HTMLInputElement,f=targe
 </style>
 <style scoped>
 .reference-species label{max-width:100%;overflow-wrap:anywhere}.nist-originals{overflow-wrap:anywhere}.nist-originals dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 8px;font-size:11px}.nist-originals dd{margin:0}.nist-originals article{margin:10px 0;border-top:1px solid var(--border);padding-top:8px}
+</style>
+<style scoped>
+.overlay-tray{border:1px solid color-mix(in srgb,var(--accent) 30%,var(--border));border-radius:11px;background:color-mix(in srgb,var(--accent) 5%,var(--panel-soft));padding:10px 11px;margin-bottom:12px}
+.overlay-tray-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.overlay-tray-head b{font-size:12px;font-weight:600}
+.overlay-count{font-size:10px;color:var(--muted);background:var(--panel);border:1px solid var(--border);border-radius:999px;padding:1px 7px;font-variant-numeric:tabular-nums}
+.overlay-toggle-all{margin-left:auto;border:0;background:transparent;color:var(--accent-text);font-size:11px;cursor:pointer;padding:2px 4px}
+.overlay-toggle-all:hover{text-decoration:underline}
+.overlay-elements{display:flex;flex-direction:column;gap:7px}
+.overlay-element{display:flex;align-items:flex-start;gap:8px}
+.overlay-species{display:flex;gap:6px;flex-wrap:wrap}
+.overlay-species label{display:flex;gap:4px;align-items:center;font-size:11px}
+.overlay-species small{color:var(--muted);font-size:9px}
+.overlay-swatch{width:30px;height:24px;font-size:10px}
+.analysis-tabs{display:flex;gap:4px;padding:3px;background:var(--panel-soft);border:1px solid var(--border);border-radius:10px;margin-bottom:12px}
+.analysis-tab{flex:1;border:0;background:transparent;color:var(--muted);font-size:12px;font-weight:600;padding:6px 8px;border-radius:7px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:6px}
+.analysis-tab.active{background:var(--panel);color:var(--text);box-shadow:0 1px 3px rgba(0,0,0,.12)}
+.tab-badge{font-size:10px;font-weight:700;padding:1px 6px;border-radius:999px;background:var(--panel-soft);color:var(--muted);border:1px solid var(--border)}
+.tab-badge-running{background:var(--accent-soft);color:var(--accent-text);border-color:color-mix(in srgb,var(--accent) 40%,var(--border))}
+.reference-analysis{color:var(--accent-text);background:var(--accent-soft);border:1px solid color-mix(in srgb,var(--accent) 40%,var(--border));border-radius:999px;padding:2px 8px;font-size:11px}
+.reference-peak{min-width:0}
 </style>
