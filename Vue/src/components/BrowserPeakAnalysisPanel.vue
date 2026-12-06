@@ -14,11 +14,14 @@ import {
   loadReferences,
   loadNistReferences,
   setReferenceSource,
+  sourceAllowed,
   addReferenceElement,
   referenceElementColor,
   type PeakRow,
   type PeakCandidate
 } from '../lib/spectrumBrowser'
+const props=defineProps<{embedded?:boolean}>()
+const isElementOverlaid=(element:string)=>state.references.some(g=>g.element===element&&sourceAllowed(g)&&state.selected.includes(g.id))
 
 const peaks=computed<PeakRow[]>(()=>currentTargetPeaks())
 const ready=computed(()=>peakAnalysisReady())
@@ -38,8 +41,8 @@ async function overlayReference(candidate:PeakCandidate){
 }
 </script>
 <template>
-  <section class="panel peak-analysis-panel">
-    <button type="button" class="pa-heading" :aria-controls="undefined" :aria-expanded="state.peakAnalysisExpanded" @click="state.peakAnalysisExpanded=!state.peakAnalysisExpanded">
+  <section class="panel peak-analysis-panel" :class="{'pa-embedded':embedded}">
+    <button v-if="!embedded" type="button" class="pa-heading" :aria-controls="undefined" :aria-expanded="state.peakAnalysisExpanded" @click="state.peakAnalysisExpanded=!state.peakAnalysisExpanded">
       <h2>峰位元素分析</h2>
       <span v-if="!completed" class="pa-badge pa-badge-warn" role="status">需先寻峰</span>
       <span v-else-if="completed&&peaks.length===0" class="pa-badge">0 峰</span>
@@ -88,7 +91,7 @@ async function overlayReference(candidate:PeakCandidate){
             <header class="pa-card-head">
               <i class="pa-swatch" :style="{background:referenceElementColor(candidate.element)}" />
               <b>{{ candidate.label }}</b>
-              <button type="button" class="btn sm" :disabled="state.referencePending||state.nistPending" @click="overlayReference(candidate)">叠加参考线</button>
+              <button type="button" class="btn sm" :class="{'overlay-on':isElementOverlaid(candidate.element)}" :disabled="state.referencePending||state.nistPending" @click="overlayReference(candidate)">{{ isElementOverlaid(candidate.element)?'已叠加':'叠加参考线' }}</button>
             </header>
             <dl class="pa-card-meta">
               <div><dt>理论波长</dt><dd>{{ fmt(candidate.wavelength_nm) }} nm</dd></div>
@@ -108,7 +111,7 @@ async function overlayReference(candidate:PeakCandidate){
   </section>
 </template>
 <style scoped>
-.peak-analysis-panel{padding:0;min-width:0}
+.peak-analysis-panel{padding:0;min-width:0}.peak-analysis-panel.pa-embedded{border:0;background:transparent;box-shadow:none}.pa-embedded .pa-alert{animation:none}.overlay-on{background:color-mix(in srgb,var(--good) 14%,var(--panel));color:var(--good);border-color:color-mix(in srgb,var(--good) 50%,var(--border))}
 .pa-heading{display:flex;width:100%;align-items:center;gap:8px;padding:15px 18px;border:0;background:transparent;border-radius:12px;color:var(--text);text-align:left}
 .pa-heading h2{margin:0;margin-right:auto;font-size:13px;font-weight:600}
 .pa-badge{font-size:10px;font-weight:600;padding:2px 7px;border-radius:999px;white-space:nowrap;background:var(--panel-soft);color:var(--muted);border:1px solid var(--border)}
