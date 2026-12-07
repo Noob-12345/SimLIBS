@@ -187,6 +187,7 @@ let colorCounter=0
 // and reset when the reference library is cleared. A plain Map avoids writing
 // to the reactive state object during Vue render/computed evaluation.
 const elementColorSlots=new Map<string,number>()
+const viewAnimFrames: Partial<Record<'view' | 'secondaryView', number>> = {}
 const api=<T>(action:string,body:unknown,signal?:AbortSignal)=>request<T>('/spectrum-browser/'+action,body,true,signal)
 const fileName=(path:string)=>path.split(/[\\/]/).pop()||'selected-file'
 async function selectedBytes():Promise<{name:string;bytes:Uint8Array}[]|null>{
@@ -476,6 +477,30 @@ export function addReferenceElement(element:string){
   for(const g of groups)if(!s.selected.includes(g.id))s.selected.push(g.id)
   s.rememberedSpecies[element]=[...new Set([...(s.rememberedSpecies[element]??[]),...groups.map(referenceKey)])]
 }
+export function removeReferenceElement(element:string){
+  const s=spectrumBrowser
+  s.addedElements=s.addedElements.filter(e=>e!==element)
+  delete s.elementLoaded[element]
+  delete s.rememberedSpecies[element]
+  const removedIds=new Set(s.references.filter(g=>g.element===element).map(g=>g.id))
+  s.selected=s.selected.filter(id=>!removedIds.has(id))
+  s.references=markRaw(s.references.filter(g=>g.element!==element||g.originKind==='configured'))
+  if(!s.references.some(g=>g.originKind==='nist')){
+    s.nistStatus=''
+    s.nistIssues=[]
+  }
+}
+export function clearAddedReferences(){
+  const s=spectrumBrowser
+  s.addedElements=[]
+  s.elementLoaded={}
+  s.selected=[]
+  s.rememberedSpecies={}
+  s.references=markRaw(s.references.filter(g=>g.originKind==='configured'))
+  s.nistStatus=''
+  s.nistIssues=[]
+  elementColorSlots.clear()
+}
 // Lines display once their (element, source) pair has been explicitly loaded:
 // user CSVs always display, and loaded lines stay visible no matter which
 // library's workflow is active — switching modes never hides loaded history,
@@ -581,8 +606,56 @@ export function peakAnalysisCompleted():boolean{const s=spectrumBrowser;if(!s.ta
 export function peakAnalysisReady():boolean{const s=spectrumBrowser;if(!s.target||!s.processingResult)return false;const result=s.processingResult;return peakAnalysisCompleted()&&(result.peaks?.length??0)>0}
 export function selectPeakForAnalysis(docKey:string,baseCurveId:string,peakIndex:number){const s=spectrumBrowser;const tk=docKey+':'+baseCurveId;if(!s.target||s.target.docKey!==docKey||s.target.curve!==baseCurveId)setProcessingTarget(tk);s.selectedPeak={docKey,curve:baseCurveId,index:peakIndex};s.peakAnalysisExpanded=true}
 export function clearPeakAnalysisSelection(){spectrumBrowser.selectedPeak=null}
-export function locatePeak(wavelength:number){const s=spectrumBrowser;const docs=s.docs.filter(d=>d.visible);if(!docs.length)return;let low=Infinity,high=-Infinity;for(const d of docs){const xs=d.spectrum.xs;if(xs.length){low=Math.min(low,xs[0]!);high=Math.max(high,xs[xs.length-1]!)}}if(!isFinite(low)||!isFinite(high)||high<=low)return;const lo=Math.max(low,wavelength-10),hi=Math.min(high,wavelength+10);if(hi<=lo)return;animateView([lo,hi]);if(s.splitMode!=='none')animateView([lo,hi],'secondaryView')}
-function animateView(target:[number,number],model?:'view'|'secondaryView'){const s=spectrumBrowser;const key=model??'view';const current=s[key] as[number,number]|null;if(!current||current[0]===target[0]&&current[1]===target[1]){s[key]=target;return}const reduced=document.documentElement.dataset.reducedMotion==='true'||window.matchMedia('(prefers-reduced-motion: reduce)').matches;if(reduced){s[key]=target;return}const start=performance.now(),dur=320,from=current;const step=(now:number)=>{const t=Math.min(1,(now-start)/dur),e=1-Math.pow(1-t,3);s[key]=[from[0]+(target[0]-from[0])*e,from[1]+(target[1]-from[1])*e];if(t<1)requestAnimationFrame(step)};requestAnimationFrame(step)}
+export function cancelViewAnimation(model?:'view'|'secondaryView'){
+  const models=model?[model]:['view','secondaryView'] as const
+  for(const key of models){
+    const frame=viewAnimFrames[key]
+    if(frame!==undefined)cancelAnimationFrame(frame)
+    delete viewAnimFrames[key]
+  }
+}
+function fullSpectrumRange(docs:LoadedDocument[]):[number,number]{
+  let low=Infinity,high=-Infinity
+  for(const {spectrum:{xs}} of docs){
+    if(!xs.length)continue
+    low=Math.min(low,xs[0]!)
+    high=Math.max(high,xs[xs.length-1]!)
+  }
+  return [low,high]
+}
+export function locatePeak(wavelength:number){
+  const s=spectrumBrowser
+  const [low,high]=fullSpectrumRange(s.docs.filter(d=>d.visible&&d.spectrum.unit===primaryUnit.value))
+  const lo=Math.max(low,wavelength-10),hi=Math.min(high,wavelength+10)
+  if(Number.isFinite(low)&&Number.isFinite(high)&&hi>lo)animateView([lo,hi],'view',[low,high])
+  if(s.splitMode==='none')return
+  if(s.splitSyncAxis){cancelViewAnimation('secondaryView');return}
+  const secondaryDocs=s.docs.filter(d=>s.secondaryDocKeys.includes(d.key))
+  const secondaryUnit=secondaryDocs[0]?.spectrum.unit
+  const [sLow,sHigh]=fullSpectrumRange(secondaryDocs.filter(d=>d.spectrum.unit===secondaryUnit))
+  const sLo=Math.max(sLow,wavelength-10),sHi=Math.min(sHigh,wavelength+10)
+  if(Number.isFinite(sLow)&&Number.isFinite(sHigh)&&sHi>sLo)animateView([sLo,sHi],'secondaryView',[sLow,sHigh])
+}
+function animateView(target:[number,number],model:'view'|'secondaryView'='view',fallback?:[number,number]){
+  cancelViewAnimation(model)
+  const s=spectrumBrowser
+  const from=(s[model] as [number,number]|null)??fallback
+  if(!from||(from[0]===target[0]&&from[1]===target[1])||document.documentElement.dataset.reducedMotion==='true'||window.matchMedia('(prefers-reduced-motion: reduce)').matches){
+    s[model]=target
+    return
+  }
+  const start=performance.now()
+  const step=(now:number)=>{
+    const t=Math.min(1,(now-start)/320),e=1-Math.pow(1-t,3)
+    s[model]=[from[0]+(target[0]-from[0])*e,from[1]+(target[1]-from[1])*e]
+    if(t<1)viewAnimFrames[model]=requestAnimationFrame(step)
+    else{
+      s[model]=target
+      delete viewAnimFrames[model]
+    }
+  }
+  viewAnimFrames[model]=requestAnimationFrame(step)
+}
 export async function runPeakAnalysis(){
   const s=spectrumBrowser
   if(!peakAnalysisReady()){s.peakAnalysisError='请先完成 PF 小波寻峰';return}

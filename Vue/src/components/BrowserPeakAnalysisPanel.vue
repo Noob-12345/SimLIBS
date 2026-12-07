@@ -103,9 +103,7 @@ async function overlayReference(candidate:PeakCandidate){
             </dl>
           </article>
         </div>
-        <p v-if="state.peakAnalysisResult===null&&!state.peakAnalysisPending&&!state.peakAnalysisError" class="pa-hint">开始分析后在此查看候选谱线。</p>
-        <p v-else-if="state.peakAnalysisResult&&state.peakAnalysisResult.length===0&&!state.peakAnalysisError" class="pa-hint">当前容差范围内未找到候选谱线，可放宽容差或切换谱线库。</p>
-        <p class="pa-note">候选谱线仅基于波长容差匹配，不构成自动元素定性；建议点击「叠加参考线」结合同元素其它特征峰综合确认。</p>
+        <p v-if="state.peakAnalysisResult&&state.peakAnalysisResult.length===0&&!state.peakAnalysisError" class="pa-hint">当前容差范围内未找到候选谱线，可放宽容差或切换谱线库。</p>
       </template>
     </div>
   </section>
@@ -151,7 +149,6 @@ async function overlayReference(candidate:PeakCandidate){
 .pa-card-meta dd{margin:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .pa-card-meta dd.negative{color:var(--bad)}
 .pa-hint{margin:0;font-size:11px;color:var(--muted)}
-.pa-note{margin:0;font-size:10.5px;line-height:1.55;color:var(--muted);border-top:1px dashed var(--border);padding-top:8px}
 .btn.ghost{background:transparent;border:1px solid var(--border);color:var(--muted)}
 @keyframes pa-pulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--warn,#f59e0b) 0%,transparent)}50%{box-shadow:0 0 0 5px color-mix(in srgb,var(--warn,#f59e0b) 16%,transparent)}}
 @media(prefers-reduced-motion:reduce){.pa-badge-warn,.pa-alert{animation:none}}

@@ -6,7 +6,7 @@ import BrowserPeakAnalysisPanel from './BrowserPeakAnalysisPanel.vue'
 import ChoiceSelect from './ChoiceSelect.vue'
 import ElementCandidate from './ElementCandidate.vue'
 import { symbols } from '../lib/model'
-import { spectrumBrowser as state, primaryUnit, setReferenceSource, sourceAllowed, loadReferences, loadNistReferences, cancelReferences, addReferenceElement, toggleReferenceSpecies, referenceElementColor } from '../lib/spectrumBrowser'
+import { spectrumBrowser as state, primaryUnit, setReferenceSource, sourceAllowed, loadReferences, loadNistReferences, cancelReferences, addReferenceElement, removeReferenceElement, clearAddedReferences, toggleReferenceSpecies, referenceElementColor } from '../lib/spectrumBrowser'
 const id=useId(),input=ref<HTMLInputElement>(),adding=ref(''),error=ref(''),nistExpanded=ref(false)
 const nistSearch=ref(''),nistSearchError=ref('')
 // Reference lists follow the exclusive source switch: inactive-source groups
@@ -76,10 +76,22 @@ watch([()=>state.selectedPeak,()=>state.peakAnalysisExpanded],([peak])=>{if(peak
     <button type="button" class="reference-heading" :aria-expanded="state.referencesExpanded" :aria-controls="id" @click="state.referencesExpanded=!state.referencesExpanded"><h2>谱线分析</h2><span v-if="headingStatus" :class="headingStatus.cls" role="status">{{ headingStatus.text }}</span><AppIcon name="chevron" :size="14" :class="{expanded:state.referencesExpanded}" /></button>
     <div :id="id" v-show="state.referencesExpanded" class="reference-body">
       <div v-if="panelElements.length" class="overlay-tray">
-        <div class="overlay-tray-head"><b>已叠加谱线</b><span class="overlay-count">{{ activeOverlayGroupCount }}/{{ scopedGroups.length }}</span><button type="button" class="overlay-toggle-all" @click="toggleAllOverlay">{{ overlayAnySelected?'全部隐藏':'全部显示' }}</button></div>
-        <div class="overlay-elements"><div v-for="element in panelElements" :key="element" class="overlay-element"><button type="button" class="element-tile overlay-swatch" :style="{'--el-color':referenceElementColor(element)}" :class="{'element-muted':!isElementOverlaid(element)}" :aria-pressed="isElementOverlaid(element)" :aria-label="(isElementOverlaid(element)?'关闭':'启用')+'参考元素 '+element" :title="'点击启用／关闭 '+element" @click="toggleOverlayElement(element)">{{ element }}</button><div class="overlay-species"><label v-for="group in scopedGroups.filter(g=>g.element===element)" :key="group.id" :title="group.source"><input type="checkbox" :checked="state.selected.includes(group.id)" :aria-label="'参考 '+group.label" @change="toggleReferenceSpecies(group.id)" /><span>{{ group.species }}</span><small>{{ group.originKind==='nist'?'NIST':group.originKind==='user'?'CSV':'本地' }} · {{ group.count }}</small></label></div></div></div>
+        <div class="overlay-tray-head">
+          <b>已叠加谱线</b><span class="overlay-count">{{ activeOverlayGroupCount }}/{{ scopedGroups.length }}</span>
+          <div class="overlay-tray-actions">
+            <button type="button" class="overlay-toggle-all" @click="toggleAllOverlay">{{ overlayAnySelected?'全部隐藏':'全部显示' }}</button>
+            <button type="button" class="overlay-clear-all" title="删除全部已加入的元素谱线" @click="clearAddedReferences">全部删除</button>
+          </div>
+        </div>
+        <div class="overlay-elements">
+          <div v-for="element in panelElements" :key="element" class="overlay-element">
+            <button type="button" class="element-tile overlay-swatch" :style="{'--el-color':referenceElementColor(element)}" :class="{'element-muted':!isElementOverlaid(element)}" :aria-pressed="isElementOverlaid(element)" :aria-label="(isElementOverlaid(element)?'关闭':'启用')+'参考元素 '+element" :title="'点击启用／关闭 '+element" @click="toggleOverlayElement(element)">{{ element }}</button>
+            <div class="overlay-species"><label v-for="group in scopedGroups.filter(g=>g.element===element)" :key="group.id" :title="group.source"><input type="checkbox" :checked="state.selected.includes(group.id)" :aria-label="'参考 '+group.label" @change="toggleReferenceSpecies(group.id)" /><span>{{ group.species }}</span><small>{{ group.originKind==='nist'?'NIST':group.originKind==='user'?'CSV':'本地' }} · {{ group.count }}</small></label></div>
+            <button type="button" class="overlay-remove" :aria-label="'删除参考元素 '+element" :title="'删除 '+element+' 的全部谱线'" @click="removeReferenceElement(element)">×</button>
+          </div>
+        </div>
       </div>
-      <div class="analysis-tabs" role="tablist"><button type="button" role="tab" :class="['analysis-tab',{active:analysisTab==='library'}]" :aria-selected="analysisTab==='library'" @click="analysisTab='library'">参考谱线库</button><button type="button" role="tab" :class="['analysis-tab',{active:analysisTab==='peak'}]" :aria-selected="analysisTab==='peak'" @click="analysisTab='peak'">峰位反查<span v-if="state.peakAnalysisPending" class="tab-badge tab-badge-running">…</span><span v-else-if="state.peakAnalysisInfo?.total_matched!=null" class="tab-badge">{{ state.peakAnalysisInfo.total_matched }}</span></button></div>
+      <div class="analysis-tabs" role="tablist"><button type="button" role="tab" :class="['analysis-tab',{active:analysisTab==='library'}]" :aria-selected="analysisTab==='library'" @click="analysisTab='library'">参考谱线库</button><button type="button" role="tab" :class="['analysis-tab',{active:analysisTab==='peak'}]" :aria-selected="analysisTab==='peak'" @click="analysisTab='peak';state.peakAnalysisExpanded=true">峰位分析<span v-if="state.peakAnalysisPending" class="tab-badge tab-badge-running">…</span><span v-else-if="state.peakAnalysisInfo?.total_matched!=null" class="tab-badge">{{ state.peakAnalysisInfo.total_matched }}</span></button></div>
       <div v-show="analysisTab==='library'" class="reference-library">
       <div class="reference-actions"><div class="reference-entry-grid"><button type="button" :class="['btn',{'reference-source-active':state.referenceSource==='local'}]" :aria-pressed="state.referenceSource==='local'" :disabled="state.referencePending||state.nistPending" @click="chooseLocal">{{ state.referencePending?'正在加载…':'本地谱线库' }}</button><button type="button" :class="['btn',{'reference-source-active':state.referenceSource==='nist'}]" :aria-pressed="state.referenceSource==='nist'" :disabled="state.referencePending||state.nistPending" :aria-expanded="nistExpanded" :aria-controls="id+'-nist'" title="选择元素并从 NIST Handbook Persistent Lines 加载 I/II" @click="chooseNist">NIST 在线谱线库</button></div><div v-if="state.referencePending||state.nistPending" class="reference-secondary-actions"><button type="button" class="btn reference-cancel" @click="cancelReferences">取消</button></div></div>
       <p v-if="state.referenceError" class="error-text" role="alert">{{ state.referenceError }}<span v-if="state.references.length">；上次成功数据保留。</span></p>
@@ -104,13 +116,17 @@ watch([()=>state.selectedPeak,()=>state.peakAnalysisExpanded],([peak])=>{if(peak
 .overlay-tray-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
 .overlay-tray-head b{font-size:12px;font-weight:600}
 .overlay-count{font-size:10px;color:var(--muted);background:var(--panel);border:1px solid var(--border);border-radius:999px;padding:1px 7px;font-variant-numeric:tabular-nums}
-.overlay-toggle-all{margin-left:auto;border:0;background:transparent;color:var(--accent-text);font-size:11px;cursor:pointer;padding:2px 4px}
-.overlay-toggle-all:hover{text-decoration:underline}
+.overlay-tray-actions{margin-left:auto;display:flex;align-items:center;gap:8px}
+.overlay-toggle-all,.overlay-clear-all{border:0;background:transparent;color:var(--accent-text);font-size:11px;cursor:pointer;padding:2px 4px}
+.overlay-clear-all{color:var(--bad)}
+.overlay-toggle-all:hover,.overlay-clear-all:hover{text-decoration:underline}
 .overlay-elements{display:flex;flex-direction:column;gap:7px}
 .overlay-element{display:flex;align-items:flex-start;gap:8px}
-.overlay-species{display:flex;gap:6px;flex-wrap:wrap}
+.overlay-species{flex:1;min-width:0;display:flex;gap:6px;flex-wrap:wrap}
 .overlay-species label{display:flex;gap:4px;align-items:center;font-size:11px}
 .overlay-species small{color:var(--muted);font-size:9px}
+.overlay-remove{flex:none;display:grid;place-items:center;width:24px;height:24px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--muted);font-size:16px;line-height:1;cursor:pointer}
+.overlay-remove:hover{color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,transparent)}
 .overlay-swatch{width:30px;height:24px;font-size:10px}
 .analysis-tabs{display:flex;gap:4px;padding:3px;background:var(--panel-soft);border:1px solid var(--border);border-radius:10px;margin-bottom:12px}
 .analysis-tab{flex:1;border:0;background:transparent;color:var(--muted);font-size:12px;font-weight:600;padding:6px 8px;border-radius:7px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:6px}
