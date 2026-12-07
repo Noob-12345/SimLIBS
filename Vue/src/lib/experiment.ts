@@ -1,0 +1,222 @@
+import { reactive, watch } from 'vue'
+import { request, service } from './backend'
+import { numeric } from './model'
+
+export interface StageParams {
+  x_speed: number
+  y_speed: number
+  x_acc: number
+  y_acc: number
+}
+
+export interface StageStatus {
+  initialized: boolean
+  driver: string
+  x_pos: number
+  y_pos: number
+  x_state: number
+  y_state: number
+  io_bits: number[]
+  script_running: boolean
+  limits_enabled: boolean
+  params: StageParams
+  dll_path: string | null
+  last_error: string | null
+}
+
+export const state = reactive({
+  // 实时设备态
+  initialized: false,
+  driver: '',
+  xPos: 0,
+  yPos: 0,
+  xState: 0,
+  yState: 0,
+  ioBits: [0, 0, 0, 0, 0, 0] as number[],
+  scriptRunning: false,
+  limitsEnabled: true,
+  streamConnected: false,
+  busy: false,
+  notice: '',
+  error: '',
+  // 表单草稿（1:1 对齐原 Form1 默认值）
+  xTarget: '20',
+  yTarget: '10',
+  xSpeed: '2',
+  ySpeed: '1',
+  xAcc: '10',
+  yAcc: '10',
+  dllPath: '',
+  scriptText: 'G,30,2,5',
+})
+
+function applyStatus(status: StageStatus) {
+  state.initialized = status.initialized
+  state.driver = status.driver
+  state.xPos = status.x_pos
+  state.yPos = status.y_pos
+  state.xState = status.x_state
+  state.yState = status.y_state
+  state.ioBits = Array.isArray(status.io_bits) ? status.io_bits.slice(0, 6) : [0, 0, 0, 0, 0, 0]
+  state.scriptRunning = status.script_running
+  state.limitsEnabled = status.limits_enabled
+  if (status.last_error) state.error = String(status.last_error)
+}
+
+// 首次拉取 /api/experiment/status 时同步后端持久化的 params 与 dll_path。
+function syncDrafts(status: StageStatus) {
+  const params = status.params ?? {} as Partial<StageParams>
+  if (Number.isFinite(params.x_speed)) state.xSpeed = String(params.x_speed)
+  if (Number.isFinite(params.y_speed)) state.ySpeed = String(params.y_speed)
+  if (Number.isFinite(params.x_acc)) state.xAcc = String(params.x_acc)
+  if (Number.isFinite(params.y_acc)) state.yAcc = String(params.y_acc)
+  state.dllPath = status.dll_path ? String(status.dll_path) : ''
+}
+
+// ---- REST 封装（复用 backend.ts 的 request） ----
+
+export async function refreshExperimentStatus() {
+  const status = await request<StageStatus>('/experiment/status')
+  applyStatus(status)
+  syncDrafts(status)
+}
+
+export async function initStage() {
+  const body: { dll_path?: string } = {}
+  const path = state.dllPath.trim()
+  if (path) body.dll_path = path
+  const status = await request<StageStatus>('/experiment/init', body)
+  applyStatus(status)
+  syncDrafts(status)
+}
+
+export async function moveStage(axis: 'x' | 'y', raw: string) {
+  const pos = numeric(raw, '目标位置', Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY)
+  await request('/experiment/move', { axis, pos })
+}
+
+export async function stopStage() {
+  await request('/experiment/stop', {})
+}
+
+export async function exitStage() {
+  const status = await request<StageStatus>('/experiment/exit', {})
+  applyStatus(status)
+  syncDrafts(status)
+}
+
+export async function homeStage(axis: 'x' | 'y' | 'both') {
+  await request('/experiment/home', { axis })
+}
+
+export async function zeroStage(axis: 'x' | 'y') {
+  await request('/experiment/zero', { axis })
+}
+
+export async function saveStageParams() {
+  const x_speed = numeric(state.xSpeed, 'X速度', Number.MIN_VALUE)
+  const y_speed = numeric(state.ySpeed, 'Y速度', Number.MIN_VALUE)
+  const x_acc = numeric(state.xAcc, 'X加速度', Number.MIN_VALUE)
+  const y_acc = numeric(state.yAcc, 'Y加速度', Number.MIN_VALUE)
+  const body: Record<string, unknown> = { x_speed, y_speed, x_acc, y_acc, dll_path: state.dllPath.trim() }
+  const status = await request<StageStatus>('/experiment/params', body)
+  applyStatus(status)
+  syncDrafts(status)
+}
+
+export async function setStageLimits(enabled: boolean) {
+  await request('/experiment/limits', { enabled })
+}
+
+export async function execStageScript() {
+  await request('/experiment/script/exec', { text: state.scriptText })
+}
+
+// ---- SSE 实时流消费（fetch + ReadableStream，禁用 EventSource） ----
+
+let streamController: AbortController | undefined
+let streamActive = false
+let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+let streamBackoff = 1000
+let experimentDisposed = false
+
+function startExperimentStream() {
+  if (streamActive || experimentDisposed) return
+  if (!service.connected || !service.endpoint) return
+  streamActive = true
+  streamBackoff = 1000
+  streamController = new AbortController()
+  void consumeExperimentStream(streamController.signal)
+}
+
+function stopExperimentStream() {
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = undefined }
+  streamController?.abort()
+  streamController = undefined
+  streamActive = false
+}
+
+function scheduleReconnect() {
+  if (experimentDisposed || reconnectTimer) return
+  if (!state.initialized || !service.connected) return
+  const delay = streamBackoff
+  streamBackoff = Math.min(streamBackoff * 2, 15000)
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = undefined
+    if (!experimentDisposed && state.initialized && service.connected) startExperimentStream()
+  }, delay)
+}
+
+async function consumeExperimentStream(signal: AbortSignal) {
+  try {
+    const response = await fetch(service.endpoint + '/api/experiment/stream', {
+      headers: { 'X-SimLIBS-Token': service.token },
+      signal,
+    })
+    if (!response.ok || !response.body) throw new Error(`实验状态流 HTTP ${response.status}`)
+    state.streamConnected = true
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let newlineIndex: number
+      while ((newlineIndex = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, newlineIndex)
+        buffer = buffer.slice(newlineIndex + 1)
+        if (!line.startsWith('data:')) continue
+        const payload = line.slice(5).trim()
+        if (!payload) continue
+        try {
+          applyStatus(JSON.parse(payload) as StageStatus)
+        } catch {
+          // 忽略无法解析的单帧
+        }
+      }
+    }
+  } catch {
+    // 流意外中断：带退避自动重连（未中止且仍需订阅时）
+  } finally {
+    streamActive = false
+    state.streamConnected = false
+    if (!signal.aborted && !experimentDisposed) scheduleReconnect()
+  }
+}
+
+// 切走页面期间只要 initialized 为 true 保持不断连；未初始化时停止订阅。
+watch(() => state.initialized, (value) => {
+  if (value) startExperimentStream()
+  else stopExperimentStream()
+})
+
+export async function ensureExperimentConnected() {
+  await refreshExperimentStatus()
+  startExperimentStream()
+}
+
+export function disposeExperimentStream() {
+  experimentDisposed = true
+  stopExperimentStream()
+}

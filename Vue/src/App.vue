@@ -8,6 +8,7 @@ import RuntimeStatus from './components/RuntimeStatus.vue'
 import EnvironmentSetup from './components/EnvironmentSetup.vue'
 import { installEnvironmentSetup, uninstallEnvironmentSetup } from './lib/environment'
 import SinglePage from './pages/SinglePage.vue'
+import ExperimentPage from './pages/ExperimentPage.vue'
 import SpectrumBrowserPage from './pages/SpectrumBrowserPage.vue'
 import BatchPage from './pages/BatchPage.vue'
 import ScanPage from './pages/ScanPage.vue'
@@ -19,6 +20,7 @@ import { disposeTimers, page, tasks, refreshTasks } from './lib/workbench'
 import { operations, runningOperations } from './lib/operationStatus'
 import { appearancePhase, disposePreferences, nativeThemeError, preferences, resetUiZoom, setPalette, setThemeMode, stepUiZoom, zoomHud } from './lib/preferences'
 import { connectBackend, service } from './lib/backend'
+import { disposeExperimentStream } from './lib/experiment'
 import { savedPreferences } from './lib/preferences'
 import type { Page } from './lib/model'
 import { installIdleScrollbarAutoHide } from './lib/useSynchronizedScroll'
@@ -37,7 +39,9 @@ function onZoomKeydown(event: KeyboardEvent) {
 watch(page, () => { if (window.scrollY) window.scrollTo(0, 0); scrollbarIdle?.wake() })
 onMounted(() => { scrollbarIdle = installIdleScrollbarAutoHide(1200); installEnvironmentSetup(); window.addEventListener('keydown', onZoomKeydown, { capture: true }) })
 onUnmounted(() => { window.removeEventListener('keydown', onZoomKeydown, true); scrollbarIdle?.dispose(); uninstallEnvironmentSetup() })
+onUnmounted(() => { disposeExperimentStream() })
 const pages: { id: Page; label: string; subtitle: string }[] = [
+  { id: 'experiment', label: '实验模块', subtitle: '' },
   { id: 'spectrum-browser', label: '光谱浏览', subtitle: '' },
   { id: 'single', label: '单次模拟', subtitle: '' },
   { id: 'batch', label: '批量模拟', subtitle: '' },
@@ -89,7 +93,7 @@ onUnmounted(() => { disposeTimers(); disposePreferences() })
       <header class="topbar"><h1 class="topbar-title"><span class="topbar-context">工作空间 <span aria-hidden="true">/</span></span><span class="topbar-current">{{ current.label }}</span></h1><div><div class="topbar-actions"><button v-if="taskStatus" type="button" :class="['icon-btn', 'task-status-button', 'task-status-' + taskStatus.status]" :title="taskStatus.label" :aria-label="taskStatus.label" @click="goToTask"><AppIcon :name="taskStatus.icon" :size="18" /><span v-if="taskStatus.count > 1" class="task-status-count" aria-hidden="true">{{ taskStatus.count > 99 ? '99+' : taskStatus.count }}</span></button><ThemeMenu :mode="preferences.mode" :palette="preferences.palette" @select="setThemeMode" @palette="setPalette" /><div class="repository-control"><button type="button" class="icon-btn theme-trigger" aria-label="打开 GitHub 项目" title="GitHub 项目" :disabled="repositoryOpening" @click="openRepository"><AppIcon name="github" :size="18" /></button><p v-if="repositoryError" class="repository-feedback" role="status">{{ repositoryError }}</p></div></div></div></header>
       <div class="workspace"><p v-if="service.error" class="error-text" role="alert">{{ service.error }}</p><p v-if="nativeThemeError" class="error-text" role="alert">{{ nativeThemeError }}</p>
         <EnvironmentSetup v-if="isTauri()" />
-        <Transition name="page" mode="out-in"><SpectrumBrowserPage v-if="page === 'spectrum-browser'" /><SinglePage v-else-if="page === 'single'" /><BatchPage v-else-if="page === 'batch'" /><ScanPage v-else-if="page === 'scan'" /><AdvancedPage v-else-if="page === 'advanced'" /><LinksPage v-else-if="page === 'links'" /><JobsPage v-else-if="page === 'jobs'" /><SettingsPage v-else /></Transition>
+        <Transition name="page" mode="out-in"><ExperimentPage v-if="page === 'experiment'" /><SpectrumBrowserPage v-else-if="page === 'spectrum-browser'" /><SinglePage v-else-if="page === 'single'" /><BatchPage v-else-if="page === 'batch'" /><ScanPage v-else-if="page === 'scan'" /><AdvancedPage v-else-if="page === 'advanced'" /><LinksPage v-else-if="page === 'links'" /><JobsPage v-else-if="page === 'jobs'" /><SettingsPage v-else /></Transition>
       </div>
     </main>
   </div>

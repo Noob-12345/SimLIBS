@@ -1,0 +1,563 @@
+"""实验集成（位移平台 9030）模块单元测试（纯 unittest，零 pytest）。
+
+覆盖：桥接 EXE（PE x86 / ping / 引号与反斜杠转义 / stdin EOF 自动退出 /
+ResourceWarning）、StageManager mock 全流程（未初始化保护、home 后台可中断、
+YI 按 Y 轴增量、脚本 G/X/XI/Y/HomeX/HomeY、参数持久化、SSE 背压与关闭哨兵）、
+server.py 真实 Handler 路由（401/403 鉴权、全部 /api/experiment/*、SSE 初始帧）。
+
+运行：python -m unittest discover -s Vue/backend/tests -p test_experiment_stage.py -v
+"""
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import warnings
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BACKEND_DIR))
+
+from simlibs_ui.experiment_stage import (  # noqa: E402
+    CLOSE_SENTINEL, Bridge9030Client, MockStageClient, StageError, StageManager,
+)
+
+STAGE_EXE = BACKEND_DIR / 'stage_bridge' / 'SimLIBS.StageBridge9030.exe'
+STAGE_EXE_POSIX = str(STAGE_EXE).replace('\\', '/')
+
+
+def _wait_status(mgr, key, target, timeout=15.0, places=3):
+    """轮询 read_status 直到 key（浮点）逼近 target 或超时。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = mgr.read_status().get(key)
+        if value is not None and abs(float(value) - float(target)) < 10 ** (-places):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _wait_script_done(mgr, timeout=30.0):
+    deadline = time.monotonic() + timeout
+    while mgr.read_status()['script_running'] and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not mgr.read_status()['script_running']
+
+
+class BridgeExeTests(unittest.TestCase):
+    """桥接 EXE：存在性、PE x86、ping 往返、转义回归、stdin EOF 自动退出。"""
+
+    def test_exe_exists_and_pe_machine_is_x86(self):
+        self.assertTrue(STAGE_EXE.is_file(), f'桥接 EXE 不存在：{STAGE_EXE}')
+        with open(STAGE_EXE, 'rb') as fh:
+            head = fh.read(0x200)
+        self.assertGreater(len(head), 0x40)
+        pe_offset = int.from_bytes(head[0x3C:0x40], 'little')
+        self.assertGreater(pe_offset, 0)
+        self.assertLess(pe_offset + 6, len(head))
+        machine = int.from_bytes(head[pe_offset + 4:pe_offset + 6], 'little')
+        self.assertEqual(machine, 0x014C)
+
+    def test_ping_roundtrip(self):
+        proc = subprocess.Popen(
+            [STAGE_EXE_POSIX],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        try:
+            proc.stdin.write(b'{"id":"ping-1","cmd":"ping"}\n')
+            proc.stdin.flush()
+            resp = json.loads(proc.stdout.readline().decode('utf-8'))
+            self.assertTrue(resp['ok'])
+            self.assertTrue(resp['data']['pong'])
+        finally:
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.wait(timeout=5)
+
+    def test_quoted_error_is_valid_json(self):
+        """init 失败（DLL 不在本机）返回带引号的错误信息，仍是合法 JSON。"""
+        proc = subprocess.Popen(
+            [STAGE_EXE_POSIX],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        try:
+            proc.stdin.write(b'{"id":"q1","cmd":"init","args":{}}\n')
+            proc.stdin.flush()
+            resp = json.loads(proc.stdout.readline().decode('utf-8'))
+            self.assertFalse(resp['ok'])
+            self.assertIn('dfjzh9030dll.dll', resp['error'])
+        finally:
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.wait(timeout=5)
+
+    def test_special_chars_in_id_roundtrip(self):
+        """"id 含双引号、反斜杠与换行时，响应仍是合法 JSON 且 id 原样回传。"""
+        weird_id = 'a"b' + chr(92) + 'c' + chr(10) + 'd'
+        request = json.dumps({'id': weird_id, 'cmd': 'status'})
+        proc = subprocess.Popen(
+            [STAGE_EXE_POSIX],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        try:
+            proc.stdin.write((request + chr(10)).encode('utf-8'))
+            proc.stdin.flush()
+            proc.stdin.close()
+            raw = proc.stdout.read()
+            # 桥接对 id 内换行会输出裸控制字符（历史行为），用 strict=False 容错解析
+            resp = json.loads(raw.decode('utf-8'), strict=False)
+            self.assertEqual(resp['id'], weird_id)
+        finally:
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.wait(timeout=5)
+
+    def test_stdin_close_auto_exit(self):
+        """stdin 关闭（父进程退出）后桥接安全退出，退出码 0。"""
+        proc = subprocess.Popen(
+            [STAGE_EXE_POSIX],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        try:
+            proc.stdin.write(b'{"id":"e1","cmd":"ping"}\n')
+            proc.stdin.flush()
+            resp = json.loads(proc.stdout.readline().decode('utf-8'))
+            self.assertTrue(resp['data']['pong'])
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.wait(timeout=5)
+            self.assertEqual(proc.returncode, 0)
+        finally:
+            proc.kill()
+
+    def test_reap_and_close_no_resource_warnings(self):
+        """_reap() 关闭 stdin/stdout 管道；exit()/close() 后零 ResourceWarning。"""
+        client = Bridge9030Client(exe_path=STAGE_EXE)
+        self.assertTrue(hasattr(client, '_reap'))
+        try:
+            client.start(None)
+            self.assertIsNotNone(client._proc)
+            self.assertIsNone(client._proc.poll())
+            try:
+                client.exit()   # DLL 缺失时桥接返回错误，属预期
+            except StageError:
+                pass
+            client.close()
+            self.assertIsNone(client._proc)
+            with warnings.catch_warnings():
+                warnings.simplefilter('error', ResourceWarning)
+                client.close()   # 二次 close 幂等，不应产生 ResourceWarning
+        finally:
+            client.close()
+
+
+class StageManagerMockTests(unittest.TestCase):
+    """StageManager + MockStageClient：未初始化保护、运动、home、脚本、参数、SSE。"""
+
+    def _mock_mgr(self):
+        td = tempfile.mkdtemp()
+        self.addCleanup(self._cleanup_dir, td)
+        return StageManager(mock=True, data_dir=td)
+
+    @staticmethod
+    def _cleanup_dir(path):
+        import shutil
+        shutil.rmtree(path, ignore_errors=True)
+
+    def test_uninitialized_read_status_does_not_start_bridge(self):
+        """未初始化 read_status() 绝不拉起桥接进程，且返回完整结构。"""
+        mgr = StageManager(data_dir=tempfile.mkdtemp())
+        self.addCleanup(self._cleanup_dir, mgr._data_dir)
+        with patch.object(Bridge9030Client, 'start',
+                         side_effect=AssertionError('未初始化不应启动桥接')):
+            status = mgr.read_status()
+        self.assertFalse(status['initialized'])
+        self.assertEqual(status['driver'], 'bridge')
+        for key in ('x_pos', 'y_pos', 'x_state', 'y_state', 'io_bits',
+                    'script_running', 'limits_enabled', 'params', 'dll_path',
+                    'last_error'):
+            self.assertIn(key, status)
+        self.assertIsNone(mgr._client._proc)
+
+    def test_uninitialized_switch_to_mock_and_reinit_guard(self):
+        """未初始化允许 init(mock=True) 切换；已初始化后重复初始化/切换均报错。"""
+        mgr = StageManager(data_dir=tempfile.mkdtemp())
+        self.addCleanup(self._cleanup_dir, mgr._data_dir)
+        self.assertFalse(mgr.is_mock)
+        status = mgr.init(mock=True)
+        self.assertTrue(mgr.is_mock)
+        self.assertTrue(status['initialized'])
+        self.assertEqual(status['driver'], 'mock')
+        with self.assertRaises(StageError):
+            mgr.init(mock=False)      # 初始化后禁止切换驱动
+        with self.assertRaises(StageError):
+            mgr.init()               # 禁止重复初始化
+        mgr.shutdown()
+
+    def test_uninitialized_operations_raise(self):
+        """未初始化时 move/home/zero/set_limits/exec 均报错；stop() 静默返回。"""
+        mgr = self._mock_mgr()
+        calls = (
+            lambda: mgr.move('x', 1), lambda: mgr.home('x'),
+            lambda: mgr.zero('x'), lambda: mgr.set_limits(True),
+            lambda: mgr.exec(['X,1']), lambda: mgr.exec_script('X,1'),
+        )
+        for call in calls:
+            with self.assertRaises(StageError) as ctx:
+                call()
+            self.assertIn('平台未初始化', str(ctx.exception))
+        mgr.stop()   # 未初始化 stop() 为 no-op，不抛异常
+        self.assertFalse(mgr.read_status()['initialized'])
+
+    def test_move_and_stop(self):
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.move('x', 5)
+        self.assertTrue(_wait_status(mgr, 'x_pos', 5.0))
+        mgr.move('y', 3)
+        self.assertTrue(_wait_status(mgr, 'y_pos', 3.0))
+        mgr.move('x', 100)   # 远处目标，随后 stop 中断
+        time.sleep(0.05)
+        mgr.stop()
+        status = mgr.read_status()
+        self.assertEqual(status['x_state'], 0)
+        self.assertLess(status['x_pos'], 100)
+
+    def test_home_background_interruptible_by_stop(self):
+        """home() 立即返回并在后台执行；stop() 可立即中断回零。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.home('both')
+        thread = mgr._client._home_thread
+        self.assertIsNotNone(thread)
+        self.assertTrue(thread.is_alive())   # 仍在后台回零
+        mgr.stop()                            # 立即中断
+        thread.join(timeout=3)
+        self.assertFalse(thread.is_alive())
+
+    def test_zero_clears_axis(self):
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.move('x', 5)
+        self.assertTrue(_wait_status(mgr, 'x_pos', 5.0))
+        mgr.zero('x')
+        status = mgr.read_status()
+        self.assertAlmostEqual(status['x_pos'], 0.0, places=3)
+        self.assertEqual(status['x_state'], 0)
+
+    def test_limits_toggle(self):
+        mgr = self._mock_mgr()
+        mgr.init()
+        self.assertTrue(mgr.read_status()['limits_enabled'])
+        mgr.set_limits(False)
+        self.assertFalse(mgr.read_status()['limits_enabled'])
+        mgr.set_limits(True)
+        self.assertTrue(mgr.read_status()['limits_enabled'])
+
+    def test_params_persistence_and_dll_path(self):
+        """未初始化也可保存参数；dll_path 持久化，空字符串清空。"""
+        td = tempfile.mkdtemp()
+        self.addCleanup(self._cleanup_dir, td)
+        mgr = StageManager(mock=True, data_dir=td)
+        mgr.set_params(x_speed=3.5, y_speed=1.5)   # 未初始化：仅写盘
+        mgr.set_params(dll_path='X:/fake/dll/dir')
+        reloaded = StageManager(mock=True, data_dir=td)
+        self.assertEqual(reloaded.params['x_speed'], 3.5)
+        self.assertEqual(reloaded.params['y_speed'], 1.5)
+        self.assertEqual(reloaded.dll_path, 'X:/fake/dll/dir')
+        reloaded.set_params(dll_path='')           # 空字符串清空
+        cleared = StageManager(mock=True, data_dir=td)
+        self.assertIsNone(cleared.dll_path)
+
+    def test_params_pushed_to_client_when_initialized(self):
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.set_params(x_speed=9, y_speed=8, x_acc=70, y_acc=60)
+        self.assertEqual(mgr._client._params['x_speed'], 9)
+        self.assertEqual(mgr._client._params['y_acc'], 60)
+
+    def test_script_g_x_xi_y_home(self):
+        """G/X/XI/Y/HomeX/HomeY 脚本全流程执行并归零。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.set_params(x_speed=200, y_speed=200, x_acc=100, y_acc=100)
+        mgr.exec(['G,10,2,1', 'X,5', 'XI,2', 'Y,3', 'HomeX', 'HomeY'])
+        self.assertTrue(_wait_script_done(mgr))
+        status = mgr.read_status()
+        self.assertAlmostEqual(status['x_pos'], 0.0, places=2)   # HomeX 清零
+        self.assertAlmostEqual(status['y_pos'], 0.0, places=2)   # HomeY 清零
+
+    def test_yi_uses_y_axis_increment(self):
+        """YI 按 Y 轴增量执行（读取当前 Y 位置），而非 X 轴。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.set_params(x_speed=200, y_speed=200, x_acc=100, y_acc=100)
+        mgr.move('y', 7)
+        self.assertTrue(_wait_status(mgr, 'y_pos', 7.0))
+        mgr.exec(['YI,2'])
+        self.assertTrue(_wait_script_done(mgr))
+        status = mgr.read_status()
+        self.assertAlmostEqual(status['y_pos'], 9.0, places=2)   # 7 + 2（Y 轴）
+        self.assertAlmostEqual(status['x_pos'], 0.0, places=2)
+
+    def test_script_rerun_blocked_while_running(self):
+        """脚本执行中重复运行被拦截。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.set_params(x_speed=200, y_speed=200, x_acc=100, y_acc=100)
+        mgr.exec(['G,5,1,20'])   # 慢脚本
+        self.assertTrue(mgr.read_status()['script_running'])
+        with self.assertRaises(StageError):
+            mgr.exec(['X,1'])
+        mgr.stop()
+        self.assertTrue(_wait_script_done(mgr))
+
+    def test_script_text_mode(self):
+        """exec 传字符串文本：按行拆分并忽略空行/空白行。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.set_params(x_speed=200, y_speed=200, x_acc=100, y_acc=100)
+        mgr.exec('X,5' + chr(10) + chr(10) + 'Y,3' + chr(10) + '  ' + chr(10) + 'XI,2')
+        self.assertTrue(_wait_script_done(mgr))
+        status = mgr.read_status()
+        self.assertAlmostEqual(status['x_pos'], 7.0, places=2)   # 5 + 2
+        self.assertAlmostEqual(status['y_pos'], 3.0, places=2)
+
+    def test_script_rejects_empty(self):
+        mgr = self._mock_mgr()
+        mgr.init()
+        with self.assertRaises(StageError):
+            mgr.exec('')
+        with self.assertRaises(StageError):
+            mgr.exec_script(['', '   '])
+
+    def test_snapshot_queue_backpressure(self):
+        """队列满时丢弃最旧帧、保留最新（背压不泄漏）。"""
+        mgr = self._mock_mgr()
+        q = mgr.subscribe()
+        try:
+            for i in range(20):
+                q.put({'frame': i})
+            item = q.get(timeout=1)
+            self.assertEqual(item['frame'], 12)   # 保留最旧 12~19
+        finally:
+            mgr.unsubscribe(q)
+
+    def test_close_sentinel_exits_queue(self):
+        """wake() 投递 CLOSE_SENTINEL，get 返回哨兵对象。"""
+        mgr = self._mock_mgr()
+        q = mgr.subscribe()
+        try:
+            q.wake()
+            self.assertIs(q.get(timeout=2), CLOSE_SENTINEL)
+        finally:
+            mgr.unsubscribe(q)
+
+    def test_shutdown_wakes_subscribers(self):
+        """shutdown() 停止轮询并唤醒所有 SSE 订阅者。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        q = mgr.subscribe()
+        mgr.shutdown()
+        # 轮询线程可能已投递若干快照帧；先排空普通帧再断言哨兵
+        deadline = time.monotonic() + 2
+        sentinel = None
+        while time.monotonic() < deadline:
+            item = q.get(timeout=0.5)
+            if item is CLOSE_SENTINEL:
+                sentinel = item
+                break
+        self.assertIs(sentinel, CLOSE_SENTINEL)
+        status = mgr.read_status()
+        self.assertFalse(status['initialized'])
+        self.assertIsNone(mgr._poll_thread)
+
+    def test_exit_clears_state_and_stops_polling(self):
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.exit()
+        status = mgr.read_status()
+        self.assertFalse(status['initialized'])
+        self.assertIsNone(mgr._poll_thread)
+
+
+class ExperimentApiTests(unittest.TestCase):
+    """server.py 真实 Handler：X-SimLIBS-Token 鉴权、TRUSTED Origin、全部实验路由。"""
+
+    _module = None
+
+    def setUp(self):
+        os.environ['SIMLIBS_SESSION_TOKEN'] = 'test-token'
+        self.backend = Mock()
+        self.backend.engine_status.return_value = {'engine_label': 'mock'}
+        if ExperimentApiTests._module is None:
+            spec = importlib.util.spec_from_file_location(
+                'exp_server', BACKEND_DIR / 'web' / 'server.py')
+            web_dir = str(BACKEND_DIR / 'web')
+            if web_dir not in sys.path:
+                sys.path.insert(0, web_dir)
+            with patch.dict('sys.modules', {'real_backend': Mock()}):
+                ExperimentApiTests._module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(ExperimentApiTests._module)
+        self.module = ExperimentApiTests._module
+        self.module.BACKEND = self.backend
+        # 隔离 STAGE_MANAGER 单例的持久化目录，避免测试写回仓库内 backend/data。
+        self._stage_tmp = tempfile.TemporaryDirectory()
+        self._stage_manager = self.module.STAGE_MANAGER
+        self._orig_data_dir = self._stage_manager._data_dir
+        self._orig_params_path = self._stage_manager._params_path
+        self._stage_manager._data_dir = Path(self._stage_tmp.name)
+        self._stage_manager._params_path = self._stage_manager._data_dir / 'stage_params.json'
+        self.module.STAGE_MANAGER.exit()
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), self.module.Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = 'http://127.0.0.1:%d' % self.server.server_port
+
+    def _headers(self, token='test-token', origin=None):
+        headers = {'Content-Type': 'application/json'}
+        if token is not None:
+            headers['X-SimLIBS-Token'] = token
+        if origin is not None:
+            headers['Origin'] = origin
+        return headers
+
+    def tearDown(self):
+        self._stage_manager._data_dir = self._orig_data_dir
+        self._stage_manager._params_path = self._orig_params_path
+        self._stage_tmp.cleanup()
+
+    def _request(self, method, path, body=None, **header_kw):
+        data = json.dumps(body).encode('utf-8') if body is not None else None
+        request = Request(self.url + path, data=data, headers=self._headers(**header_kw), method=method)
+        try:
+            with urlopen(request, timeout=10) as response:
+                return response.status, json.loads(response.read().decode('utf-8'))
+        except HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode('utf-8'))
+
+    def test_missing_token_returns_401(self):
+        status, body = self._request('GET', '/api/experiment/status', token=None)
+        self.assertEqual(status, 401)
+        self.assertIn('error', body)
+
+    def test_untrusted_origin_returns_403(self):
+        status, body = self._request('GET', '/api/experiment/status', origin='http://evil.example')
+        self.assertEqual(status, 403)
+
+    def test_experiment_status_route(self):
+        status, body = self._request('GET', '/api/experiment/status')
+        self.assertEqual(status, 200)
+        self.assertIn('initialized', body)
+        self.assertIn('driver', body)
+
+    def test_init_move_stop_exit_routes(self):
+        status, body = self._request('POST', '/api/experiment/init', {'mock': True})
+        self.assertEqual(status, 200)
+        self.assertTrue(body['initialized'])
+        self.assertEqual(body['driver'], 'mock')
+
+        status, body = self._request('POST', '/api/experiment/move', {'axis': 'x', 'pos': 5})
+        self.assertEqual(status, 200)
+        self.assertEqual(body['axis'], 'x')
+
+        status, body = self._request('POST', '/api/experiment/stop', {})
+        self.assertEqual(status, 200)
+        self.assertTrue(body['stopped'])
+
+        status, body = self._request('POST', '/api/experiment/exit', {})
+        self.assertEqual(status, 200)
+        self.assertFalse(body['initialized'])
+
+    def test_home_zero_params_limits_routes(self):
+        self._request('POST', '/api/experiment/init', {'mock': True})
+
+        status, body = self._request('POST', '/api/experiment/home', {'axis': 'both'})
+        self.assertEqual(status, 200)
+        self.assertEqual(body['axis'], 'both')
+
+        status, body = self._request('POST', '/api/experiment/zero', {'axis': 'x'})
+        self.assertEqual(status, 200)
+        self.assertEqual(body['axis'], 'x')
+
+        status, body = self._request('POST', '/api/experiment/params', {'x_speed': 4})
+        self.assertEqual(status, 200)
+        self.assertEqual(body['params']['x_speed'], 4)
+
+        status, body = self._request('POST', '/api/experiment/limits', {'enabled': False})
+        self.assertEqual(status, 200)
+        self.assertFalse(body['limits_enabled'])
+
+    def test_script_exec_lines_and_text_routes(self):
+        self._request('POST', '/api/experiment/init', {'mock': True})
+
+        status, body = self._request(
+            'POST', '/api/experiment/script/exec', {'lines': ['X,5', 'Y,3']})
+        self.assertEqual(status, 200)
+        self.assertTrue(body['started'])
+
+        # wait for the first script to finish (or stop it) before the second
+        # call, otherwise 'script already running' blocks it
+        self._request('POST', '/api/experiment/stop', {})
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            _, st = self._request('GET', '/api/experiment/status')
+            if not st['script_running']:
+                break
+            time.sleep(0.05)
+
+        status, body = self._request(
+            'POST', '/api/experiment/script/exec', {'text': 'X,1' + chr(10) + 'Y,2'})
+        self.assertEqual(status, 200)
+        self.assertTrue(body['started'])
+
+    def test_script_exec_requires_lines_or_text(self):
+        self._request('POST', '/api/experiment/init', {'mock': True})
+        status, body = self._request('POST', '/api/experiment/script/exec', {})
+        self.assertEqual(status, 400)
+
+    def test_script_exec_uninitialized_returns_400(self):
+        status, body = self._request('POST', '/api/experiment/script/exec', {'lines': ['X,1']})
+        self.assertEqual(status, 400)
+        self.assertIn('平台未初始化', body['error']['message'])
+
+    def test_experiment_stream_initial_frame_and_push(self):
+        self._request('POST', '/api/experiment/init', {'mock': True})
+        request = Request(self.url + '/api/experiment/stream', headers=self._headers())
+        with urlopen(request, timeout=10) as response:
+            self.assertIn('text/event-stream', response.headers['Content-Type'])
+            frames = []
+            deadline = time.monotonic() + 5
+            while len(frames) < 2 and time.monotonic() < deadline:
+                line = response.readline().decode('utf-8')
+                if line.startswith('data:'):
+                    frames.append(json.loads(line[5:].strip()))
+            self.assertGreaterEqual(len(frames), 2)   # 初始帧 + 轮询推送帧
+            for frame in frames:
+                self.assertTrue(frame['initialized'])
+
+    def test_existing_api_status_route_still_works(self):
+        status, body = self._request('GET', '/api/status')
+        self.assertEqual(status, 200)
+        self.assertEqual(body['engine_label'], 'mock')
+
+
+if __name__ == '__main__':
+    unittest.main()

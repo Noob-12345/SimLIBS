@@ -1,0 +1,833 @@
+"""SimLIBS 位移平台（9030）实验集成模块。
+
+架构：Python 后端按需拉起 x86 桥接进程 SimLIBS.StageBridge9030.exe（纯 .NET
+Framework 4.x，JSON-Lines over stdin/stdout），桥接进程内通过 P/Invoke 直接调用
+dfjzh9030dll.dll。本模块提供：
+  - Bridge9030Client：桥接进程 JSON-Lines 客户端（真实硬件）
+  - MockStageClient：完整模拟 9030 平台（自动化测试，mock=True）
+  - StageManager：进程级单例，管理初始化/移动/回零/脚本/参数持久化/SSE 广播
+  - CLOSE_SENTINEL：SSE 关闭哨兵，供 server.py 复用同一对象
+
+线程模型：Bridge9030Client 读循环与轮询线程仅通过 self._write_lock 串行化对
+stdin 的写入；StageManager._lock 保护状态与订阅者列表；MockStageClient 内部用
+RLock + Condition，home()/脚本在后台线程执行，可被 stop() 中断。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+
+# 桥接 EXE 默认位置：backend/stage_bridge/SimLIBS.StageBridge9030.exe
+_DEFAULT_EXE = Path(__file__).resolve().parents[1] / 'stage_bridge' / 'SimLIBS.StageBridge9030.exe'
+
+DEFAULT_STAGE_PARAMS = {
+    'x_speed': 2.0,      # X 轴速度 mm/s（与原上位机 p.xml 默认一致）
+    'y_speed': 1.0,      # Y 轴速度 mm/s
+    'x_acc': 10.0,       # X 轴加速度
+    'y_acc': 10.0,       # Y 轴加速度
+}
+
+
+class StageError(RuntimeError):
+    """位移平台操作失败（桥接进程返回 ok=false 或通信失败）。"""
+
+
+def default_data_dir() -> Path:
+    """参数持久化目录：优先环境变量 SIMLIBS_DATA_DIR，否则 backend/data。"""
+    env = os.environ.get('SIMLIBS_DATA_DIR')
+    if env:
+        return Path(env)
+    return Path(__file__).resolve().parents[1] / 'data'
+
+
+def resolve_dll_dir(dll_path=None):
+    """解析 dfjzh9030dll.dll 所在目录。
+
+    顺序：显式 dll_path（文件或目录）-> 环境变量 SIMLIBS_STAGE_DLL_DIR ->
+    D:\LIBS\位移平台 -> D:\LIBS。
+    """
+    candidates = []
+    if dll_path:
+        p = Path(dll_path)
+        candidates.append(p if p.is_dir() else p.parent)
+    env_dir = os.environ.get('SIMLIBS_STAGE_DLL_DIR')
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.append(Path('D:\LIBS\位移平台'))
+    candidates.append(Path('D:\LIBS'))
+    for cand in candidates:
+        try:
+            if cand.is_file() and cand.name.lower() == 'dfjzh9030dll.dll':
+                return cand.parent
+            if cand.is_dir():
+                if (cand / 'dfjzh9030dll.dll').is_file():
+                    return cand
+        except OSError:
+            continue
+    raise StageError(
+        '未找到 dfjzh9030dll.dll：请通过 dll_path 参数指定 DLL 目录，'
+        '或设置环境变量 SIMLIBS_STAGE_DLL_DIR，'
+        f'已搜索位置：{[str(c) for c in candidates]}'
+    )
+
+
+class Bridge9030Client:
+    """SimLIBS.StageBridge9030.exe 的 JSON-Lines 客户端（真实硬件驱动）。
+
+    进程按需拉起：首次请求时启动，exit 命令或 close() 时回收。
+    stdout 由独立读取线程解析，按 id 匹配响应；写入失败/无响应时给出中文错误。
+    所有对 stdin 的写入都经 self._write_lock 串行化，防止轮询线程与控制
+    请求并发写管道交错。
+    """
+
+    def __init__(self, exe_path=None, request_timeout=30.0):
+        self.exe_path = Path(exe_path) if exe_path else _DEFAULT_EXE
+        self.request_timeout = request_timeout
+        self._proc = None
+        self._start_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._pending = {}
+        self._pending_lock = threading.Lock()
+        self._reader = None
+
+    # ---- 进程生命周期 ----
+
+    def start(self, dll_dir=None):
+        with self._start_lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return
+            self._reap_locked()
+            if not self.exe_path.is_file():
+                raise StageError(f'桥接程序不存在：{self.exe_path}')
+            argv = [str(self.exe_path)]
+            if dll_dir:
+                argv += ['--dll-dir', str(dll_dir)]
+            try:
+                self._proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                )
+            except OSError as exc:
+                raise StageError(f'拉起桥接进程失败：{exc}') from exc
+            self._reader = threading.Thread(target=self._read_loop, daemon=True)
+            self._reader.start()
+
+    def _reap_locked(self):
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+        except Exception:
+            pass
+        for stream in (getattr(proc, 'stdin', None), getattr(proc, 'stdout', None)):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+
+    def _reap(self):
+        """线程安全的进程回收封装（持 _start_lock 调 _reap_locked）。"""
+        with self._start_lock:
+            self._reap_locked()
+
+    def _read_loop(self):
+        proc = self._proc
+        if proc is None:
+            return
+        for raw in iter(proc.stdout.readline, b''):
+            line = raw.decode('utf-8', 'replace').strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            with self._pending_lock:
+                holder = self._pending.pop(msg.get('id'), None)
+            if holder is not None:
+                holder['response'] = msg
+                holder['event'].set()
+
+    # ---- JSON-Lines 请求 ----
+
+    def _request(self, cmd, args=None, timeout=None):
+        self.start()
+        req_id = uuid.uuid4().hex[:12]
+        holder = {'event': threading.Event(), 'response': None}
+        with self._pending_lock:
+            self._pending[req_id] = holder
+        payload = {'id': req_id, 'cmd': cmd, 'args': args or {}}
+        try:
+            with self._write_lock:
+                self._proc.stdin.write((json.dumps(payload, ensure_ascii=False) + chr(10)).encode('utf-8'))
+                self._proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+            self._reap()
+            raise StageError(f'桥接进程写入失败：{exc}') from exc
+        if not holder['event'].wait(timeout if timeout is not None else self.request_timeout):
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+            self._reap()
+            raise StageError(f'桥接进程无响应（{cmd}），请检查 9030 控制卡状态')
+        resp = holder['response'] or {}
+        if not resp.get('ok'):
+            raise StageError(resp.get('error') or f'{cmd} 命令失败')
+        return resp.get('data') or {}
+
+    # ---- 高层接口（与 MockStageClient 保持一致） ----
+
+    def ping(self):
+        return self._request('ping')
+
+    def init(self):
+        return self._request('init')
+
+    def move(self, axis, pos):
+        return self._request('move', {'axis': axis, 'pos': float(pos)})
+
+    def stop(self):
+        return self._request('stop')
+
+    def exit(self):
+        return self._request('exit')
+
+    def home(self, axis):
+        return self._request('home', {'axis': axis})
+
+    def zero(self, axis):
+        return self._request('zero', {'axis': axis})
+
+    def set_params(self, x_speed, y_speed, x_acc, y_acc):
+        return self._request('set_params', {
+            'x_speed': float(x_speed), 'y_speed': float(y_speed),
+            'x_acc': float(x_acc), 'y_acc': float(y_acc),
+        })
+
+    def set_limits(self, enabled):
+        return self._request('set_limits', {'enabled': bool(enabled)})
+
+    def exec(self, lines):
+        return self._request('exec', {'lines': list(lines)})
+
+    def read_status(self):
+        return self._request('status')
+
+    def close(self):
+        """发送 exit 停机并回收进程；桥接进程 stdin EOF 时自身也会安全退出。"""
+        try:
+            if self._proc is not None and self._proc.poll() is None:
+                try:
+                    self._request('exit', timeout=5)
+                except StageError:
+                    pass
+        finally:
+            self._reap()
+class MockStageClient:
+    """MockStageClient：完整模拟 9030 平台，供自动化测试（mock=True）。
+
+    模拟内容：初始化、X/Y 位置与状态、IO1~6、限位开关、GoHomeX/Y、
+    脚本 G/X/XI/Y/YI/HomeX/HomeY 执行与停止；位置由后台动画线程逼近目标。
+    home() 与真实 TurntableController.Home() 一致：后台线程执行，可被 stop() 中断。
+    """
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._cv = threading.Condition(self._lock)
+        self._initialized = False
+        self._x_pos = 0.0
+        self._y_pos = 0.0
+        self._x_target = 0.0
+        self._y_target = 0.0
+        self._x_state = 0    # 0 = 到位/空闲，1 = 运动中
+        self._y_state = 0
+        self._io_bits = [0, 0, 0, 0, 0, 0, 0]   # 下标 1~6 对应 IO1~IO6
+        self._limits = True
+        self._params = dict(DEFAULT_STAGE_PARAMS)
+        self._script_running = False
+        self._script_error = None
+        self._script_thread = None
+        self._script_stop = threading.Event()
+        self._animator = None
+        self._animator_stop = threading.Event()
+        self._home_thread = None
+
+    # ---- 内部动画（位置逼近目标，模拟真实运动） ----
+
+    def _animate(self):
+        while not self._animator_stop.is_set():
+            with self._cv:
+                for name in ('x', 'y'):
+                    if name == 'x':
+                        cur, tgt, state = self._x_pos, self._x_target, self._x_state
+                        speed = self._params['x_speed']
+                    else:
+                        cur, tgt, state = self._y_pos, self._y_target, self._y_state
+                        speed = self._params['y_speed']
+                    if abs(tgt - cur) < 1e-6:
+                        if state != 0:
+                            if name == 'x':
+                                self._x_state = 0
+                            else:
+                                self._y_state = 0
+                    else:
+                        step = max(speed * 0.05, 0.02)
+                        if tgt > cur:
+                            new = min(cur + step, tgt)
+                        else:
+                            new = max(cur - step, tgt)
+                        if name == 'x':
+                            self._x_pos, self._x_state = new, 1
+                        else:
+                            self._y_pos, self._y_state = new, 1
+                self._cv.notify_all()
+            self._animator_stop.wait(0.02)
+
+    def _ensure_animator(self):
+        if self._animator is None or not self._animator.is_alive():
+            self._animator_stop.clear()
+            self._animator = threading.Thread(target=self._animate, daemon=True)
+            self._animator.start()
+
+    def _set_target(self, axis, pos):
+        if axis == 'x':
+            self._x_target = float(pos)
+            self._x_state = 1
+        else:
+            self._y_target = float(pos)
+            self._y_state = 1
+
+    def _wait_settled(self, axis, timeout=10.0):
+        """等待某轴到位（模拟桥接侧 axisMoveSyn 的轮询等待）。"""
+        if self._script_stop.is_set():
+            return True   # stop() 已请求中断：立即返回
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._cv:
+                state = self._x_state if axis == 'x' else self._y_state
+                pos = self._x_pos if axis == 'x' else self._y_pos
+                tgt = self._x_target if axis == 'x' else self._y_target
+                if state == 0 or abs(pos - tgt) < 1e-6:
+                    return True
+            time.sleep(0.02)
+        return False
+
+    # ---- 高层接口（与 Bridge9030Client 保持一致） ----
+
+    def ping(self):
+        return {'pong': True}
+
+    def init(self):
+        with self._lock:
+            self._initialized = True
+            self._script_stop.clear()
+            self._ensure_animator()
+
+    def move(self, axis, pos):
+        if axis not in ('x', 'y'):
+            raise StageError('axis 必须为 x 或 y')
+        with self._lock:
+            self._set_target(axis, pos)
+
+    def stop(self):
+        with self._lock:
+            self._script_stop.set()
+            self._x_target, self._y_target = self._x_pos, self._y_pos
+            self._x_state = self._y_state = 0
+
+    def exit(self):
+        self.stop()
+        with self._lock:
+            self._initialized = False
+            self._animator_stop.set()
+
+    def home(self, axis):
+        """回零：与真实 TurntableController.Home() 一致——后台线程执行，可被 stop() 中断。"""
+        if axis not in ('x', 'y', 'both'):
+            raise StageError('axis 必须为 x、y 或 both')
+        names = ('x',) if axis == 'x' else (('y',) if axis == 'y' else ('x', 'y'))
+
+        def _run_home():
+            for name in names:
+                if self._script_stop.is_set():
+                    return
+                self._go_home(name)
+
+        self._home_thread = threading.Thread(target=_run_home, daemon=True)
+        self._home_thread.start()
+
+    def _go_home(self, name):
+        """模拟 GoHomeX/GoHomeY：回到负限位 -> 取消限位 -> 走 +1mm -> 恢复限位 -> 清零。"""
+        if self._script_stop.is_set():
+            return
+        with self._lock:
+            self._set_target(name, -60)
+        self._wait_settled(name)
+        if self._script_stop.is_set():
+            return
+        with self._lock:
+            if name == 'x':
+                self._x_target = 1
+                self._x_state = 1
+            else:
+                self._y_target = 1
+                self._y_state = 1
+        self._wait_settled(name)
+        if self._script_stop.is_set():
+            return
+        with self._lock:
+            if name == 'x':
+                self._x_pos, self._x_target, self._x_state = 0.0, 0.0, 0
+            else:
+                self._y_pos, self._y_target, self._y_state = 0.0, 0.0, 0
+
+    def zero(self, axis):
+        if axis not in ('x', 'y'):
+            raise StageError('axis 必须为 x 或 y')
+        with self._lock:
+            if axis == 'x':
+                self._x_pos, self._x_target, self._x_state = 0.0, 0.0, 0
+            else:
+                self._y_pos, self._y_target, self._y_state = 0.0, 0.0, 0
+
+    def set_params(self, x_speed, y_speed, x_acc, y_acc):
+        with self._lock:
+            self._params = {
+                'x_speed': float(x_speed), 'y_speed': float(y_speed),
+                'x_acc': float(x_acc), 'y_acc': float(y_acc),
+            }
+
+    def set_limits(self, enabled):
+        with self._lock:
+            self._limits = bool(enabled)
+
+    def exec(self, lines):
+        if not lines:
+            raise StageError('脚本不能为空')
+        with self._lock:
+            if self._script_running:
+                raise StageError('程序正在执行，请先终止程序后再执行')
+            self._script_running = True
+            self._script_error = None
+            self._script_stop.clear()
+            self._script_thread = threading.Thread(
+                target=self._run_script, args=(list(lines),), daemon=True)
+            self._script_thread.start()
+
+    def _run_script(self, lines):
+        try:
+            for raw in lines:
+                if self._script_stop.is_set():
+                    return
+                parts = [p.strip() for p in raw.split(',')]
+                cmd = parts[0].upper() if parts else ''
+                if cmd == 'G':
+                    self._fun_g(parts)
+                elif cmd == 'HOMEX':
+                    self._go_home('x')
+                elif cmd == 'HOMEY':
+                    self._go_home('y')
+                elif cmd == 'X':
+                    self.move('x', float(parts[1]))
+                    self._wait_settled('x')
+                elif cmd == 'XI':
+                    with self._lock:
+                        start = self._x_pos
+                    self.move('x', start + float(parts[1]))
+                    self._wait_settled('x')
+                elif cmd == 'Y':
+                    self.move('y', float(parts[1]))
+                    self._wait_settled('y')
+                elif cmd == 'YI':
+                    # 修正原上位机笔误：按 Y 轴增量（读取 ReadAxisPos(1)）
+                    with self._lock:
+                        start = self._y_pos
+                    self.move('y', start + float(parts[1]))
+                    self._wait_settled('y')
+                time.sleep(0.02)
+        except (StageError, ValueError, IndexError):
+            with self._lock:
+                self._script_error = '脚本指令格式错误'
+        finally:
+            with self._lock:
+                self._script_running = False
+
+    def _fun_g(self, parts):
+        x_target = float(parts[1])
+        y_step = float(parts[2])
+        count = int(parts[3])
+        with self._lock:
+            xstart, ystart = self._x_pos, self._y_pos
+        cur_y = ystart
+        for _ in range(count):
+            self.move('x', xstart + x_target)
+            self._wait_settled('x')
+            self.move('y', cur_y + y_step)
+            self._wait_settled('y')
+            cur_y += y_step
+            self.move('x', xstart)
+            self._wait_settled('x')
+            self.move('y', cur_y + y_step)
+            self._wait_settled('y')
+            cur_y += y_step
+
+    def close(self):
+        with self._lock:
+            self._animator_stop.set()
+            self._initialized = False
+
+    def read_status(self):
+        with self._lock:
+            return {
+                'initialized': self._initialized,
+                'x_pos': self._x_pos,
+                'y_pos': self._y_pos,
+                'x_state': self._x_state,
+                'y_state': self._y_state,
+                'io_bits': list(self._io_bits[1:7]),
+                'script_running': self._script_running,
+                'limits_enabled': self._limits,
+            }
+class _SnapshotQueue:
+    """SSE 订阅队列：有界，满时丢弃最旧帧、保留最新（防止背压泄漏）。"""
+
+    def __init__(self, maxsize=8):
+        self._q = queue.Queue(maxsize=maxsize)
+
+    def put(self, item):
+        try:
+            self._q.put_nowait(item)
+        except queue.Full:
+            try:
+                self._q.get_nowait()   # 丢弃最旧的一帧
+            except queue.Empty:
+                pass
+            try:
+                self._q.put_nowait(item)
+            except queue.Full:
+                pass
+
+    def get(self, timeout=None):
+        try:
+            return self._q.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def wake(self):
+        """投递关闭哨兵（绕过丢弃策略，确保 SSE 循环退出）。"""
+        try:
+            self._q.put_nowait(CLOSE_SENTINEL)
+        except queue.Full:
+            pass
+
+
+CLOSE_SENTINEL = object()   # SSE 关闭哨兵（server.py 复用同一对象）
+
+
+class StageManager:
+    """位移平台管理器：server.py 实例化为进程级单例 STAGE_MANAGER。
+
+    - 驱动后端：Bridge9030Client（真实）或 MockStageClient（mock=True）
+    - 后台轮询线程：已初始化时以约 100ms 间隔读取状态并广播给所有 SSE 订阅者
+    - 参数持久化：data_dir/stage_params.json（x_speed/y_speed/x_acc/y_acc/dll_path）
+    """
+
+    def __init__(self, mock=False, data_dir=None, exe_path=None, poll_interval=0.1):
+        self._mock = bool(mock)
+        self._exe_path = exe_path
+        self._client = MockStageClient() if self._mock else Bridge9030Client(exe_path=exe_path)
+        self._data_dir = Path(data_dir) if data_dir else default_data_dir()
+        self._params_path = self._data_dir / 'stage_params.json'
+        self._params = dict(DEFAULT_STAGE_PARAMS)
+        self._lock = threading.RLock()
+        self._subscribers = []
+        self._poll_thread = None
+        self._poll_stop = threading.Event()
+        self._poll_interval = poll_interval
+        self._initialized = False
+        self._dll_path = None
+        self._last_error = None
+        self._load_params()
+
+    # ---- 参数持久化 ----
+
+    def _load_params(self):
+        try:
+            if self._params_path.is_file():
+                data = json.loads(self._params_path.read_text(encoding='utf-8'))
+                for key in DEFAULT_STAGE_PARAMS:
+                    if key in data:
+                        self._params[key] = float(data[key])
+                if data.get('dll_path'):
+                    self._dll_path = str(data['dll_path'])
+        except (OSError, ValueError, TypeError):
+            self._params = dict(DEFAULT_STAGE_PARAMS)
+
+    def _save_params(self):
+        try:
+            self._data_dir.mkdir(parents=True, exist_ok=True)
+            payload = dict(self._params)
+            if self._dll_path:
+                payload['dll_path'] = self._dll_path
+            self._params_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        except OSError as exc:
+            self._last_error = f'参数保存失败：{exc}'
+
+    # ---- 生命周期 ----
+
+    def init(self, dll_path=None, mock=None):
+        """初始化平台。未初始化时允许切换 mock（重建客户端）；已初始化后禁止切换。
+
+        真实驱动未显式传 dll_path 时，先尝试已持久化的 self._dll_path，
+        再按默认顺序解析 resolve_dll_dir。
+        """
+        with self._lock:
+            if self._initialized:
+                if mock is not None and bool(mock) != self._mock:
+                    raise StageError('初始化后不能再切换驱动后端，请先退出')
+                raise StageError('平台已初始化，请勿重复初始化')
+            if mock is not None and bool(mock) != self._mock:
+                self._mock = bool(mock)
+                self._client.close()
+                self._client = MockStageClient() if self._mock else Bridge9030Client(exe_path=self._exe_path)
+            if not self._mock:
+                resolved = resolve_dll_dir(dll_path or self._dll_path)
+                self._dll_path = str(resolved)
+                self._client.start(resolved)
+            try:
+                self._client.init()
+            except StageError as exc:
+                self._last_error = str(exc)
+                self._client.close()
+                raise
+            self._last_error = None
+            self._initialized = True
+            self._save_params()
+            self._start_polling()
+            return self.read_status()
+
+    def exit(self):
+        """停机：停轮询 -> exit 停机释放控制卡 -> close() 回收桥接进程句柄。"""
+        with self._lock:
+            if not self._initialized:
+                return self.read_status()
+            self._stop_polling()
+            try:
+                self._client.exit()
+            except StageError as exc:
+                self._last_error = str(exc)
+            finally:
+                self._client.close()
+            self._initialized = False
+            return self.read_status()
+
+    def shutdown(self):
+        """安全停机：停轮询 -> exit 停机释放卡 -> 回收桥接子进程 -> 清空订阅。"""
+        self._stop_polling()
+        try:
+            if self._initialized:
+                try:
+                    self._client.exit()
+                except StageError:
+                    pass
+                self._initialized = False
+        finally:
+            self._client.close()
+            with self._lock:
+                subscribers = list(self._subscribers)
+                self._subscribers = []
+            for q in subscribers:
+                q.wake()
+
+    # ---- 轮询与 SSE ----
+
+    def _start_polling(self):
+        if self._poll_thread is not None and self._poll_thread.is_alive():
+            return
+        self._poll_stop.clear()
+        self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True)
+        self._poll_thread.start()
+
+    def _stop_polling(self):
+        self._poll_stop.set()
+        thread = self._poll_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        self._poll_thread = None
+
+    def _poll_loop(self):
+        while not self._poll_stop.is_set():
+            try:
+                status = self.read_status()
+            except Exception:
+                status = None
+            if status is not None:
+                with self._lock:
+                    subscribers = list(self._subscribers)
+                for q in subscribers:
+                    q.put(status)
+            self._poll_stop.wait(self._poll_interval)
+
+    def subscribe(self):
+        """注册 SSE 订阅队列（返回队列；调用方负责 get 循环）。"""
+        q = _SnapshotQueue()
+        with self._lock:
+            self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self._lock:
+            try:
+                self._subscribers.remove(q)
+            except ValueError:
+                pass
+
+    # ---- 操作接口 ----
+
+    def ping(self):
+        return self._client.ping()
+
+    def move(self, axis, pos):
+        if axis not in ('x', 'y'):
+            raise StageError('axis 必须为 x 或 y')
+        self._require_initialized()
+        self._client.move(axis, float(pos))
+
+    def stop(self):
+        # 未初始化时静默返回（no-op）；已初始化时立即下发，不被 home/脚本阻塞
+        if not self._initialized:
+            return
+        self._client.stop()
+
+    def home(self, axis):
+        self._require_initialized()
+        self._client.home(axis)
+
+    def zero(self, axis):
+        if axis not in ('x', 'y'):
+            raise StageError('axis 必须为 x 或 y')
+        self._require_initialized()
+        self._client.zero(axis)
+
+    def set_params(self, x_speed=None, y_speed=None, x_acc=None, y_acc=None, dll_path=None):
+        """更新并持久化参数；未初始化时仅写盘不下发硬件。
+
+        dll_path 为 None 表示不修改；空字符串表示清空已持久化的 dll_path。
+        """
+        with self._lock:
+            if x_speed is not None:
+                self._params['x_speed'] = float(x_speed)
+            if y_speed is not None:
+                self._params['y_speed'] = float(y_speed)
+            if x_acc is not None:
+                self._params['x_acc'] = float(x_acc)
+            if y_acc is not None:
+                self._params['y_acc'] = float(y_acc)
+            if dll_path is not None:
+                self._dll_path = str(dll_path) if dll_path != '' else None
+            params = dict(self._params)
+        if self._initialized:
+            self._client.set_params(
+                params['x_speed'], params['y_speed'], params['x_acc'], params['y_acc'])
+        self._save_params()
+
+    def set_limits(self, enabled):
+        self._require_initialized()
+        self._client.set_limits(enabled)
+
+    def exec(self, lines):
+        if isinstance(lines, str):
+            raw = lines.split(chr(10))
+            if not any(l.strip() for l in raw):
+                raise StageError('脚本不能为空')
+            lines = [l.strip() for l in raw if l.strip()]
+        elif isinstance(lines, (list, tuple)):
+            stripped = [str(l).strip() for l in lines if str(l).strip()]
+            if not stripped:
+                raise StageError('脚本不能为空')
+            lines = stripped
+        else:
+            raise StageError('脚本必须为字符串或行列表')
+        if not lines:
+            raise StageError('脚本不能为空')
+        self._require_initialized()
+        self._client.exec(list(lines))
+
+    # exec_script 别名（server.py 与测试可用任一名字）
+    exec_script = exec
+
+    def _require_initialized(self):
+        if not self._initialized:
+            raise StageError('平台未初始化，请先初始化')
+
+    def read_status(self):
+        """返回完整状态快照。未初始化时绝不调用 client.read_status()
+        （避免拉起桥接进程），始终返回含 driver/params/dll_path/last_error 的结构。"""
+        with self._lock:
+            initialized = self._initialized
+            driver = 'mock' if self._mock else 'bridge'
+            params = dict(self._params)
+            dll_path = self._dll_path
+            last_error = self._last_error
+        data = {}
+        if initialized:
+            try:
+                data = self._client.read_status() or {}
+            except StageError as exc:
+                with self._lock:
+                    self._last_error = str(exc)
+                data = {}
+                last_error = str(exc)
+        return {
+            'initialized': initialized,
+            'driver': driver,
+            'x_pos': data.get('x_pos', 0.0),
+            'y_pos': data.get('y_pos', 0.0),
+            'x_state': data.get('x_state', 0),
+            'y_state': data.get('y_state', 0),
+            'io_bits': data.get('io_bits', [0, 0, 0, 0, 0, 0]),
+            'script_running': data.get('script_running', False),
+            'limits_enabled': data.get('limits_enabled', True),
+            'params': params,
+            'dll_path': dll_path,
+            'last_error': last_error,
+        }
+
+    @property
+    def params(self):
+        with self._lock:
+            return dict(self._params)
+
+    @property
+    def last_error(self):
+        with self._lock:
+            return self._last_error
+
+    @property
+    def is_mock(self):
+        return self._mock
+
+    @property
+    def dll_path(self):
+        return self._dll_path
+
+
+# 进程级单例：server.py 与测试共用
+STAGE_MANAGER = StageManager()

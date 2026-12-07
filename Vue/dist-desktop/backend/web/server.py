@@ -47,6 +47,7 @@ TRUSTED = {'http://tauri.localhost', 'https://tauri.localhost', 'tauri://localho
 BACKEND = create_backend()
 from simlibs_ui.spectrum_browser import BrowserStore
 SPECTRUM_BROWSER = BrowserStore()
+from simlibs_ui.experiment_stage import CLOSE_SENTINEL, STAGE_MANAGER, StageError
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -120,6 +121,9 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(exc, ApiError):
             self._json(exc.to_dict(), exc.status)
             return
+        if isinstance(exc, StageError):
+            self._json({'error': {'code': 'stage', 'message': str(exc)}}, 400)
+            return
         import traceback
         traceback.print_exc()
         self._json({"error": {"code": "internal", "message": f"{type(exc).__name__}: {exc}"}}, 500)
@@ -146,6 +150,10 @@ class Handler(BaseHTTPRequestHandler):
             q = parse_qs(url.query)
             if parts == ["api", "status"]:
                 self._json(BACKEND.engine_status(q.get('mode',['local'])[0]))
+            elif parts == ['api', 'experiment', 'status']:
+                self._json(STAGE_MANAGER.read_status())
+            elif parts == ['api', 'experiment', 'stream']:
+                self._experiment_stream()
             elif parts == ['api', 'diagnostics']:
                 from simlibs_ui.runtime_diagnostics import inspect_runtime
                 self._json(inspect_runtime(BACKEND.engine_status('local').get('local'), BACKEND.get_settings()))
@@ -223,11 +231,14 @@ class Handler(BaseHTTPRequestHandler):
                 except (ValueError, TypeError, KeyError, IndexError, OSError) as error:
                     raise ApiError(400, str(error), 'spectrum_validation') from error
                 return
+            if parts[:2] == ['api', 'experiment']:
+                self._experiment_post(parts, self._body())
+                return
             body = self._body()
             if parts == ['api', 'shutdown']:
                 self._json({'stopping': True})
                 def stop():
-                    BACKEND.shutdown(); self.server.shutdown()
+                    BACKEND.shutdown(); STAGE_MANAGER.shutdown(); self.server.shutdown()
                 threading.Thread(target=stop, daemon=True).start()
             elif parts == ['api', 'simulate', 'advanced']:
                 self._json({'job_id': BACKEND.start_advanced(body)})
@@ -322,6 +333,89 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             return False
 
+    # ---- 实验集成（位移平台 9030） ----
+    def _experiment_post(self, parts, body) -> None:
+        """实验集成 POST 路由：init/move/stop/exit/home/zero/params/limits/script/exec。"""
+        if parts == ['api', 'experiment', 'init']:
+            self._json(STAGE_MANAGER.init(dll_path=body.get('dll_path'), mock=body.get('mock')))
+        elif parts == ['api', 'experiment', 'move']:
+            axis = body.get('axis')
+            if axis not in ('x', 'y'):
+                raise ApiError(400, 'axis 必须为 x 或 y', 'validation')
+            pos = body.get('pos')
+            if not isinstance(pos, (int, float)):
+                raise ApiError(400, 'pos 必须为数字', 'validation')
+            STAGE_MANAGER.move(axis, float(pos))
+            self._json({'axis': axis, 'pos': float(pos)})
+        elif parts == ['api', 'experiment', 'stop']:
+            STAGE_MANAGER.stop()
+            self._json({'stopped': True})
+        elif parts == ['api', 'experiment', 'exit']:
+            self._json(STAGE_MANAGER.exit())
+        elif parts == ['api', 'experiment', 'home']:
+            axis = body.get('axis', 'both')
+            if axis not in ('x', 'y', 'both'):
+                raise ApiError(400, 'axis 必须为 x、y 或 both', 'validation')
+            STAGE_MANAGER.home(axis)
+            self._json({'axis': axis})
+        elif parts == ['api', 'experiment', 'zero']:
+            axis = body.get('axis')
+            if axis not in ('x', 'y'):
+                raise ApiError(400, 'axis 必须为 x 或 y', 'validation')
+            STAGE_MANAGER.zero(axis)
+            self._json({'axis': axis})
+        elif parts == ['api', 'experiment', 'params']:
+            STAGE_MANAGER.set_params(
+                x_speed=body.get('x_speed'), y_speed=body.get('y_speed'),
+                x_acc=body.get('x_acc'), y_acc=body.get('y_acc'),
+                dll_path=body.get('dll_path'))
+            self._json(STAGE_MANAGER.read_status())
+        elif parts == ['api', 'experiment', 'limits']:
+            enabled = bool(body.get('enabled', True))
+            STAGE_MANAGER.set_limits(enabled)
+            self._json({'limits_enabled': enabled})
+        elif len(parts) == 4 and parts[:2] == ['api', 'experiment'] and parts[3] == 'exec':
+            lines = body.get('lines')
+            text = body.get('text')
+            if lines is not None:
+                if not isinstance(lines, list) or not lines:
+                    raise ApiError(400, 'lines 必须为非空数组', 'validation')
+                payload = list(lines)
+            elif text is not None:
+                payload = text
+            else:
+                raise ApiError(400, '需要 lines 数组或 text 字符串', 'validation')
+            STAGE_MANAGER.exec(payload)
+            self._json({'started': True})
+        else:
+            raise ApiError(404, f'未知接口：{urlparse(self.path).path}', 'not_found')
+
+    def _experiment_stream(self) -> None:
+        """GET /api/experiment/stream：SSE 状态流。连接即先推一帧当前快照，
+        之后心跳 : ping\n\n，正常帧 data: ...\n\n，遇 CLOSE_SENTINEL 退出。"""
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        q = STAGE_MANAGER.subscribe()
+        try:
+            if not self._write_sse(STAGE_MANAGER.read_status()):
+                return
+            while True:
+                item = q.get(timeout=12)
+                if item is None:
+                    if not self._write_sse(None):
+                        return
+                    continue
+                if item is CLOSE_SENTINEL:
+                    return
+                if not self._write_sse(item):
+                    return
+        finally:
+            STAGE_MANAGER.unsubscribe(q)
+
 
 def _num(value: str) -> Any:
     try:
@@ -359,6 +453,7 @@ def main() -> int:
         print("\n已停止")
     finally:
         BACKEND.shutdown()
+        STAGE_MANAGER.shutdown()
         server.server_close()
     return 0
 

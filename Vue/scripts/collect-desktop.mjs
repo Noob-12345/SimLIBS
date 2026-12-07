@@ -53,7 +53,8 @@ for (const [directory, accept] of [
   ['source/simLIBS/data', name => name.endsWith('.json')],
   ['source', name => name.startsWith('LICENSE')],
   ['Linedatabase', name => /\.(csv|json|md)$/i.test(name)],
-  ['', name => name === 'README.md' || name === 'requirements.txt']
+  ['', name => name === 'README.md' || name === 'requirements.txt'],
+  ['stage_bridge', name => name === 'SimLIBS.StageBridge9030.exe']
 ]) {
   for (const name of await fs.readdir(path.join(root, 'backend', directory))) {
     if (!accept(name)) continue
