@@ -171,6 +171,7 @@ def energymeter_evidence(probe=None):
         devices=[_clean_device(device) for device in (result.get('devices') or [])],
         summary=str(result.get('summary') or ''),
         guidance=str(result.get('guidance') or ''),
+        arch=result.get('arch'),
         evidence=[str(item) for item in (result.get('evidence') or [])],
     )
 

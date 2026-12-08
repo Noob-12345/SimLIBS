@@ -453,6 +453,15 @@ class Handler(BaseHTTPRequestHandler):
         elif parts == ['api', 'experiment', 'resume']:
             STAGE_MANAGER.resume_script()
             self._json({'resumed': True})
+        elif parts == ['api', 'experiment', 'calibrate_limits']:
+            # 触发低速行程与限位标定；成功后 travel_limits 自动写入并持久化
+            self._json(STAGE_MANAGER.calibrate_limits())
+        elif parts == ['api', 'experiment', 'travel_limits']:
+            if body.get('reset'):
+                self._json(STAGE_MANAGER.reset_travel_limits())
+                return
+            self._json(STAGE_MANAGER.set_travel_limits(
+                x_max=body.get('x_max'), y_max=body.get('y_max')))
         else:
             raise ApiError(404, f'未知接口：{urlparse(self.path).path}', 'not_found')
 

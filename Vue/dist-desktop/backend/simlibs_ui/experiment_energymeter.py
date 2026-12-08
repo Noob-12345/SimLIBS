@@ -22,6 +22,8 @@ import os
 import struct
 import subprocess
 import sys
+import math
+import math
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -421,6 +423,151 @@ def _no_probe_hint(device):
     return '未识别到探头，请确认 ES220C 已连接'
 
 
+# Known sensor nominal specs for fallback when hardware getters are unavailable
+_SENSOR_NOMINAL = {
+    'ES220C': {'wl_min': 185, 'wl_max': 25000, 'range_min': 1e-4, 'range_max': 2.0, 'unit': 'J', 'mode': 'energy'},
+    'ES111C': {'wl_min': 185, 'wl_max': 25000, 'range_min': 1e-5, 'range_max': 0.15, 'unit': 'J', 'mode': 'energy'},
+    'ES245C': {'wl_min': 185, 'wl_max': 25000, 'range_min': 1e-4, 'range_max': 2.0, 'unit': 'J', 'mode': 'energy'},
+    'S120C': {'wl_min': 400, 'wl_max': 1100, 'range_min': 5e-8, 'range_max': 0.05, 'unit': 'W', 'mode': 'power'},
+    'S121C': {'wl_min': 400, 'wl_max': 1100, 'range_min': 5e-8, 'range_max': 0.05, 'unit': 'W', 'mode': 'power'},
+    'S130C': {'wl_min': 400, 'wl_max': 1100, 'range_min': 5e-8, 'range_max': 0.05, 'unit': 'W', 'mode': 'power'},
+    'S401C': {'wl_min': 190, 'wl_max': 20000, 'range_min': 5e-8, 'range_max': 0.5, 'unit': 'W', 'mode': 'power'},
+    'S425C': {'wl_min': 190, 'wl_max': 20000, 'range_min': 5e-8, 'range_max': 0.5, 'unit': 'W', 'mode': 'power'},
+}
+
+# Common laser wavelengths for quick-select
+_COMMON_WAVELENGTHS = [266, 355, 532, 633, 808, 1064, 1550]
+
+
+def _format_range_label(value, unit):
+    """Format a range value as a human-readable label."""
+    if unit == 'J':
+        if value >= 1.0:
+            return f'{value:.0f} J'
+        elif value >= 1e-3:
+            return f'{value * 1e3:.0f} mJ'
+        elif value >= 1e-6:
+            return f'{value * 1e6:.0f} µJ'
+        else:
+            return f'{value * 1e9:.0f} nJ'
+    else:  # W
+        if value >= 1.0:
+            return f'{value:.1f} W'
+        elif value >= 1e-3:
+            return f'{value * 1e3:.0f} mW'
+        elif value >= 1e-6:
+            return f'{value * 1e6:.0f} µW'
+        else:
+            return f'{value * 1e9:.0f} nW'
+
+
+def _gen_range_options(rng_min, rng_max, unit):
+    """Generate 1-2-5 decimal range options aligned to real min/max."""
+    if not rng_min or not rng_max or rng_max <= rng_min:
+        return [{'label': '自动', 'value': 'auto'}]
+    # Generate 1-2-5 sequence within [min, max]
+    options = []
+    base = 10 ** (int(math.floor(math.log10(rng_min))) - 1)
+    while base < rng_max * 10:
+        for mult in [1, 2, 5]:
+            val = base * mult
+            if rng_min <= val <= rng_max:
+                options.append({'label': _format_range_label(val, unit), 'value': val})
+        base *= 10
+    if not options:
+        options = [{'label': _format_range_label(rng_min, unit), 'value': rng_min},
+                   {'label': _format_range_label(rng_max, unit), 'value': rng_max}]
+    # Add auto option
+    options.insert(0, {'label': '自动', 'value': 'auto'})
+    return options
+
+
+def build_device_presets(device):
+    """Build structured presets from real hardware values + sensor knowledge table."""
+    sensor_name = device.get('sensor_name') or ''
+    is_energy = device.get('is_energy_sensor', False)
+    hw = device.get('hardware') or {}
+
+    # Determine mode
+    mode = hw.get('measurement_mode')
+    if not mode:
+        mode = 'energy' if is_energy else 'power'
+    unit = hw.get('range_unit')
+    if not unit:
+        unit = 'J' if mode == 'energy' else 'W'
+
+    # Wavelength
+    wl_cur = hw.get('wavelength_nm')
+    wl_min = hw.get('wavelength_min_nm')
+    wl_max = hw.get('wavelength_max_nm')
+    if wl_min is None or wl_max is None:
+        nominal = _SENSOR_NOMINAL.get(sensor_name.upper())
+        if nominal:
+            wl_min = nominal['wl_min']
+            wl_max = nominal['wl_max']
+    if wl_cur is None:
+        # Pick a reasonable default within range
+        if wl_min and wl_max:
+            wl_cur = 532.0 if 532 >= wl_min and 532 <= wl_max else (wl_min + wl_max) / 2
+        else:
+            wl_cur = 1064.0
+
+    # Range
+    rng_cur = hw.get('range_current')
+    rng_min = hw.get('range_min')
+    rng_max = hw.get('range_max')
+    if rng_min is None or rng_max is None:
+        nominal = _SENSOR_NOMINAL.get(sensor_name.upper())
+        if nominal:
+            rng_min = nominal['range_min']
+            rng_max = nominal['range_max']
+            if rng_cur is None:
+                rng_cur = rng_min
+
+    # Display unit
+    if unit == 'J':
+        display_unit = 'mJ' if (rng_max or 0) >= 1e-3 else ('µJ' if (rng_max or 0) >= 1e-6 else 'J')
+    else:
+        display_unit = 'mW' if (rng_max or 0) >= 1e-3 else ('µW' if (rng_max or 0) >= 1e-6 else 'W')
+
+    # Wavelength options
+    wl_options = [w for w in _COMMON_WAVELENGTHS if wl_min and wl_max and wl_min <= w <= wl_max]
+    if wl_cur and wl_cur not in wl_options and wl_min and wl_max and wl_min <= wl_cur <= wl_max:
+        wl_options.append(int(wl_cur))
+    wl_options = sorted(set(wl_options))
+
+    # Range options
+    range_options = _gen_range_options(rng_min, rng_max, unit) if rng_min and rng_max else [{'label': '自动', 'value': 'auto'}]
+    range_default = 'auto' if (hw.get('autorange') is True or rng_cur is None) else rng_cur
+
+    # Trigger threshold
+    trigger_supported = is_energy or (hw.get('trigger_threshold') is not None)
+    trigger_threshold = hw.get('trigger_threshold')
+    trigger_min = hw.get('trigger_threshold_min')
+    trigger_max = hw.get('trigger_threshold_max')
+    if trigger_threshold is None and trigger_supported:
+        trigger_threshold = 5.0
+        trigger_min = 1.0
+        trigger_max = 99.0
+
+    return {
+        'mode': mode,
+        'display_unit': display_unit,
+        'wavelength_nm': round(wl_cur, 1) if wl_cur else None,
+        'wavelength_min_nm': wl_min,
+        'wavelength_max_nm': wl_max,
+        'wavelength_options': wl_options,
+        'range_options': range_options,
+        'range_default': range_default,
+        'trigger_supported': trigger_supported,
+        'trigger_threshold': trigger_threshold,
+        'trigger_min': trigger_min,
+        'trigger_max': trigger_max,
+        'range_min': rng_min,
+        'range_max': rng_max,
+    }
+
+
 def probe_thorlabs_energymeter(config=None, runner=subprocess.run, bridge_exe=None):
     """Thorlabs 能量计统一诊断入口（只读，子进程隔离）。"""
     cfg = config if config is not None else ENERGYMETER_CONFIG.get_config()
@@ -497,6 +644,7 @@ def probe_thorlabs_energymeter(config=None, runner=subprocess.run, bridge_exe=No
             'summary': summary,
             'guidance': '能量计连接正常；采集会话请在实验流程中按需打开，本检测不占用设备。',
             'evidence': evidence + [f'可用设备 {len(available)} 台：{serial}'],
+            'presets': build_device_presets(first),
         }
 
     serials = '、'.join(item.get('serial_number') or '未知序列号' for item in result_devices)

@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-08T14:05:57.050Z",
+  "collectedAt": "2026-12-08T15:05:43.189Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -11,15 +11,15 @@
       "kind": "windows-x64-application",
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
-      "bytes": 5260800,
-      "sha256": "bfc6b5a734bc80f161efe5d036b850dbfcc431c096f1ffeee100392cace21965"
+      "bytes": 5269504,
+      "sha256": "d2c0b9f7f1fa18824be40471086cf7ffd9ad0657f39510ac937718321137f84b"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6129054,
-      "sha256": "429b3f4c94ebf1cbae96b41a655333148020245b2fc200b38ee7585c61f2a49e"
+      "bytes": 6143522,
+      "sha256": "0aed62639b4e17b3f8ce9205a66c887ffdb099d561359bc833dc990230dab812"
     },
     {
       "kind": "python-backend-resource",
@@ -90,8 +90,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_energymeter.py",
-      "bytes": 25202,
-      "sha256": "b452c0d0e7c6538f35d3659f755fda5161199b0c8634e53d5b8e779d1103b19a"
+      "bytes": 31308,
+      "sha256": "160bff377287e44bbad50e327b997e40c1de6ccd19d51d49f6eb2a09330d0cb3"
     },
     {
       "kind": "python-backend-resource",
@@ -102,8 +102,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_stage.py",
-      "bytes": 36912,
-      "sha256": "f4e7f2ce607912221d9804265539023be24eabd2869ca11ddde2107b2ca626bd"
+      "bytes": 49174,
+      "sha256": "62cc1c8cd989138da21c226ec211f54fc73bfcd7fbebf199f6020603f0a4ce74"
     },
     {
       "kind": "python-backend-resource",
@@ -168,8 +168,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/runtime_diagnostics.py",
-      "bytes": 17164,
-      "sha256": "d34ea0190bf2be728b96d086bbdd37431e75e7fe8cfb6badd19d718d2b4a5dde"
+      "bytes": 17198,
+      "sha256": "358c828bc57f28e7d658857879b23404cf73b020daee4d1f4b438ccb09f634ab"
     },
     {
       "kind": "python-backend-resource",
@@ -282,8 +282,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/web/server.py",
-      "bytes": 25162,
-      "sha256": "b14be5c6de3c25e1b545630ce9471561e0a81eb35e4f0b04bf9b193bce13acc4"
+      "bytes": 25698,
+      "sha256": "8b31c069c6fef1b9ff53fcc32b33f40571a021fd686e085207fbec75f749defe"
     },
     {
       "kind": "python-backend-resource",
@@ -780,8 +780,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/stage_bridge/SimLIBS.StageBridge9030.exe",
-      "bytes": 23040,
-      "sha256": "3ccc43c5be503f77be4337330bf5bb583408bbb49de81b6ae6b88fd618bb6dc5"
+      "bytes": 26624,
+      "sha256": "9b938aa441c1aac08f12b20db05ef967b170727226e00e59d556171341fd1d1f"
     },
     {
       "kind": "python-backend-resource",
@@ -792,8 +792,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/energymeter_bridge/SimLIBS.EnergyMeterBridge.exe",
-      "bytes": 12800,
-      "sha256": "fe7c5d6d56f6f4e4ca8914c430cedb44aa04fdf4c2071356bc472c022122a425"
+      "bytes": 16896,
+      "sha256": "30af283b382392dcd28165d9855157af0ad60f8ea087ddfe9ad651663e52bf0a"
     }
   ]
 }
