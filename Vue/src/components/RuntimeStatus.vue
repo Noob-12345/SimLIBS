@@ -22,7 +22,12 @@ const library = computed<RuntimeState>(() => {
   if (!local.value) return service.busy ? 'checking' : 'unknown'
   return local.value.ready && local.value.elements?.length ? local.value.error || Object.keys(local.value.issues ?? {}).length ? 'warning' : 'ok' : 'error'
 })
-const lights = computed(() => [{ id: 'connection', label: '后端连接', state: connection.value }, { id: 'dependencies', label: 'Python 依赖', state: dependencies.value }, { id: 'library', label: '本地谱库', state: library.value }])
+const experimentState = computed<RuntimeState>(() => {
+  const state = runtime.report?.experiment?.state
+  if (state) return state
+  return busy.value ? 'checking' : 'unknown'
+})
+const lights = computed(() => [{ id: 'connection', label: '后端连接', state: connection.value }, { id: 'dependencies', label: 'Python 依赖', state: dependencies.value }, { id: 'library', label: '本地谱库', state: library.value }, { id: 'experiment', label: '实验硬件', state: experimentState.value }])
 const overall = computed(() => (['error', 'checking', 'warning', 'unknown', 'ok'] as RuntimeState[]).find(state => lights.value.some(light => light.state === state))!)
 const accessibleLabel = computed(() => '运行状态，打开诊断详情：' + lights.value.map(light => light.label + stateText[light.state]).join('，'))
 const checkedTime = (time: number) => time ? new Date(time).toLocaleString('zh-CN') : '尚未检查'
@@ -37,6 +42,7 @@ async function show() { opened.value = true; await nextTick(); if (!dialog.value
 function close() { dialog.value?.close() }
 function closed() { opened.value = false; trigger.value?.focus({ preventScroll: true }) }
 function settings() { close(); page.value = 'settings' }
+function gotoExperiment() { close(); page.value = 'experiment' }
 function trapTab(event: KeyboardEvent) {
   if (event.key !== 'Tab') return
   const buttons = Array.from(dialog.value?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? []).filter(button => button.getClientRects().length)
@@ -53,6 +59,7 @@ function schedule() {
 }
 function focusCheck() { if (service.connected) void checkRuntime(false) }
 watch(() => service.connected, connected => { if (connected) void checkRuntime(true) })
+watch(() => runtime.dialogRequested, () => { if (runtime.dialogRequested > 0) show() })
 onMounted(() => { if (service.connected) void checkRuntime(true); schedule(); window.addEventListener('focus', focusCheck) })
 onUnmounted(() => { disposed = true; clearTimeout(timer); window.removeEventListener('focus', focusCheck); dialog.value?.close(); disposeRuntime() })
 </script>
@@ -68,7 +75,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); window.removeEventList
       <dialog ref="dialog" class="runtime-dialog" aria-labelledby="runtime-title" aria-describedby="runtime-scope" @close="closed" @keydown="trapTab">
         <header class="runtime-dialog-heading"><h2 id="runtime-title">运行诊断</h2><button class="icon-btn" type="button" aria-label="关闭运行诊断" autofocus @click="close"><AppIcon name="close" :size="18" /></button></header>
         <div class="runtime-details">
-          <p id="runtime-scope" class="hint">只读检查服务、依赖导入与本地资源。导入通过不代表模拟正确性；在线条件单独列为未检测。</p>
+          <p id="runtime-scope" class="hint">只读检查服务、依赖导入、本地资源与实验硬件就绪情况（位移平台与光谱仪）。导入通过不代表模拟正确性；在线条件单独列为未检测。本次检查不触发控制卡初始化或电机运动。</p>
           <p class="runtime-time" role="status" aria-live="polite">连接检查：{{ checkedTime(runtime.pingAt) }}<br />依赖检查：{{ checkedTime(runtime.checkedAt) }}{{ busy ? ' · 检查中' : '' }}</p>
           <section class="runtime-detail"><h3 :data-state="connection"><i aria-hidden="true" />后端连接 · {{ stateText[connection] }}</h3><p>{{ service.connected ? '当前服务已响应鉴权存活检查。' : safeRuntimeText(service.error) || '尚未取得服务连接证据。' }}</p><p v-if="!service.connected" class="hint">{{ connectionGuidance }}</p><p class="hint">所选 / 实际服务 Python：<span class="runtime-path">{{ selectedPython }}</span></p></section>
           <section class="runtime-detail"><h3 :data-state="dependencies"><i aria-hidden="true" />Python 依赖 · {{ stateText[dependencies] }}</h3>
@@ -79,6 +86,28 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); window.removeEventList
           </section>
           <section class="runtime-detail"><h3 :data-state="library"><i aria-hidden="true" />本地谱库 · {{ stateText[library] }}</h3><template v-if="local"><p>{{ local.elements?.length || 0 }} 个可用元素 · {{ local.csv_count ?? '未知' }} 个 CSV</p><p class="runtime-path hint">{{ local.root }}</p><p v-if="local.error">{{ safeRuntimeText(local.error) }}</p><ul v-if="local.issues && Object.keys(local.issues).length" class="runtime-issues"><li v-for="(issue, symbol) in local.issues" :key="symbol">{{ symbol }}：{{ safeRuntimeText(Array.isArray(issue) ? issue.join('；') : issue) }}</li></ul><p class="hint">{{ library === 'ok' ? '仅验证现有谱线与静态元数据；可用元素 / 离子以任务预检为准。' : '影响本地模式：请恢复完整 backend/Linedatabase 谱线与静态元数据，再重新检查。' }}</p></template><p v-else>尚未取得本地资源证据；连接恢复后重新检查。</p></section>
           <section class="runtime-detail"><h3 data-state="unknown"><i aria-hidden="true" />在线条件 · 未检测</h3><p>{{ runtime.report?.online.summary || '未访问 NIST、未启动 Chrome、未验证驱动兼容性；本地模式无需这些在线条件。' }}</p><p class="hint">{{ runtime.report?.online.guidance || '在线模式需要可用网络与匹配的浏览器驱动，可在设置中配置；本次不会下载或安装。' }}</p></section>
+          <section class="runtime-detail"><h3 :data-state="experimentState"><i aria-hidden="true" />实验硬件 · {{ stateText[experimentState] }}</h3>
+            <template v-if="runtime.report?.experiment">
+              <section class="runtime-detail runtime-subdetail">
+                <h4 :data-state="runtime.report.experiment.stage.state"><i aria-hidden="true" />位移平台（DFJZH9030） · {{ stateText[runtime.report.experiment.stage.state] }}</h4>
+                <p>{{ runtime.report.experiment.stage.summary }}</p>
+                <p v-if="runtime.report.experiment.stage.bridge_exe" class="runtime-path hint">桥接程序：{{ runtime.report.experiment.stage.bridge_exe }}{{ runtime.report.experiment.stage.bridge_exists ? '' : '（缺失）' }}</p>
+                <p v-if="runtime.report.experiment.stage.dll_dir" class="runtime-path hint">控制卡驱动目录：{{ runtime.report.experiment.stage.dll_dir }}</p>
+                <ul v-if="runtime.report.experiment.stage.evidence.length" class="runtime-evidence"><li v-for="item in runtime.report.experiment.stage.evidence" :key="item">{{ item }}</li></ul>
+                <p v-if="runtime.report.experiment.stage.last_error" class="runtime-repair">最近错误：{{ safeRuntimeText(runtime.report.experiment.stage.last_error) }}</p>
+                <p class="hint">{{ runtime.report.experiment.stage.guidance }}</p>
+                <button type="button" class="btn" @click="gotoExperiment">前往实验模块<AppIcon name="arrow" :size="14" /></button>
+              </section>
+              <section class="runtime-detail runtime-subdetail">
+                <h4 :data-state="runtime.report.experiment.spectrometer.state"><i aria-hidden="true" />光谱仪 · {{ stateText[runtime.report.experiment.spectrometer.state] }}</h4>
+                <p>{{ runtime.report.experiment.spectrometer.summary }}</p>
+                <p class="runtime-path hint">驱动标识：{{ runtime.report.experiment.spectrometer.driver === 'none' ? '未接入' : runtime.report.experiment.spectrometer.driver }}</p>
+                <ul v-if="runtime.report.experiment.spectrometer.evidence.length" class="runtime-evidence"><li v-for="item in runtime.report.experiment.spectrometer.evidence" :key="item">{{ item }}</li></ul>
+                <p class="hint">{{ runtime.report.experiment.spectrometer.guidance }}</p>
+              </section>
+            </template>
+            <p v-else>{{ runtime.note || (busy ? '正在读取实验硬件就绪证据…' : '未取得实验硬件证据；连接恢复后重新检查。') }}</p>
+          </section>
         </div>
         <footer class="runtime-actions"><p class="hint">{{ running ? '任务运行中：可只读重查；请待任务结束再更换 Python。' : '重新检查保持当前任务与设置；启动失败时可重试连接本机服务。' }}</p><div><button type="button" class="btn" :disabled="busy" @click="recheckRuntime">{{ busy ? '检查中…' : '重新检查' }}</button><button type="button" class="btn primary" @click="settings">前往设置<AppIcon name="arrow" :size="14" /></button></div></footer>
       </dialog>
@@ -122,6 +151,11 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); window.removeEventList
 .runtime-imports li p,.runtime-imports li small{font-size:11px;margin-top:4px}
 .runtime-imports li small{color:var(--muted)}
 .runtime-issues{padding-left:18px;font-size:12px}
+.runtime-subdetail{padding:10px 12px;margin-top:10px;border:1px solid var(--border);border-radius:8px;background:var(--panel-soft)}
+.runtime-subdetail h4{display:flex;align-items:center;gap:7px;margin:0 0 7px;font-size:12px}
+.runtime-subdetail .btn{margin-top:9px}
+.runtime-evidence{list-style:none;padding:0;margin:8px 0}
+.runtime-evidence li{padding:3px 0;font-size:11px;color:var(--muted)}
 .runtime-actions{padding:12px 18px;border-top:1px solid var(--border);background:var(--panel);flex:none}
 .runtime-actions>div{display:flex;gap:8px;justify-content:flex-end;margin-top:9px;flex-wrap:wrap}
 @media(max-width:900px){.runtime-trigger{padding:10px 7px}.runtime-full{display:none}.runtime-compact{display:flex}}

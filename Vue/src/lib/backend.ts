@@ -10,8 +10,35 @@ export interface RuntimeReport {
   dependencies: { state: RuntimeState; summary: string; checks: { module: string; distribution: string; state: RuntimeState; summary: string; affected: string }[] }
   local: { state: RuntimeState; summary: string; root: string; evidence: string[]; guidance: string }
   online: { state: RuntimeState; summary: string; guidance: string }
+  experiment?: ExperimentDiagnostics
 }
-export const runtime = reactive({ checking: false, heartbeat: 'unknown' as RuntimeState, pingAt: 0, checkedAt: 0, report: null as RuntimeReport | null, note: '' })
+export const runtime = reactive({ checking: false, heartbeat: 'unknown' as RuntimeState, pingAt: 0, checkedAt: 0, report: null as RuntimeReport | null, note: '', dialogRequested: 0 })
+export interface ExperimentDeviceDiagnostic {
+  id: string
+  name: string
+  state: RuntimeState
+  ready: boolean
+  initialized?: boolean
+  driver: string
+  bridge_exe?: string
+  bridge_exists?: boolean
+  dll_dir?: string | null
+  dll_found?: boolean
+  last_error?: string | null
+  configured?: boolean
+  summary: string
+  guidance: string
+  evidence: string[]
+}
+export interface ExperimentDiagnostics {
+  id: string
+  name: string
+  state: RuntimeState
+  stage: ExperimentDeviceDiagnostic
+  spectrometer: ExperimentDeviceDiagnostic
+  summary: string
+  guidance: string
+}
 let runtimeRevision = 0, runtimeAbort: AbortController | undefined, runtimeFlight: Promise<void> | undefined
 export function safeRuntimeText(value: unknown): string {
   let text = String(value ?? '')
@@ -100,6 +127,7 @@ export async function recheckRuntime() {
   await checkRuntime(true)
 }
 export function disposeRuntime() { resetRuntime() }
+export function openRuntimeDiagnostics() { runtime.dialogRequested++ }
 export async function request<T = any>(path: string, body?: unknown, ensure = true, signal?: AbortSignal): Promise<T> {
   if (ensure && !service.connected) await connectBackend()
   const response = await fetch(service.endpoint + '/api' + path, { method: body === undefined ? 'GET' : 'POST', headers: { 'X-SimLIBS-Token': service.token, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120000)]) : AbortSignal.timeout(120000) })

@@ -1,5 +1,5 @@
 import { reactive, watch } from 'vue'
-import { request, service } from './backend'
+import { checkRuntime, request, service } from './backend'
 import { numeric } from './model'
 
 export interface StageParams {
@@ -88,6 +88,7 @@ export async function initStage() {
   const status = await request<StageStatus>('/experiment/init', body)
   applyStatus(status)
   syncDrafts(status)
+  if (service.connected) void checkRuntime(true).catch(() => {})
 }
 
 export async function moveStage(axis: 'x' | 'y', raw: string) {
@@ -103,6 +104,7 @@ export async function exitStage() {
   const status = await request<StageStatus>('/experiment/exit', {})
   applyStatus(status)
   syncDrafts(status)
+  if (service.connected) void checkRuntime(true).catch(() => {})
 }
 
 export async function homeStage(axis: 'x' | 'y' | 'both') {
@@ -122,6 +124,7 @@ export async function saveStageParams() {
   const status = await request<StageStatus>('/experiment/params', body)
   applyStatus(status)
   syncDrafts(status)
+  if (service.connected) void checkRuntime(true).catch(() => {})
 }
 
 export async function setStageLimits(enabled: boolean) {

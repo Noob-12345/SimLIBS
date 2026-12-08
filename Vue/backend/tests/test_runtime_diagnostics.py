@@ -1,0 +1,302 @@
+"""运行诊断中的实验硬件（位移平台 + 光谱仪）只读检测单元测试。纯 unittest，无 pytest。"""
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+for path in (str(ROOT), str(ROOT / 'web')):
+    if path not in sys.path:
+        sys.path.insert(0, path)
+
+from simlibs_ui import experiment_stage
+from simlibs_ui import runtime_diagnostics as rd
+from simlibs_ui.experiment_stage import StageError, StageManager
+
+
+def make_manager(mock=False, exe_path=None, data_dir=None, **fields):
+    """构造 StageManager 并直接覆写内部运行态（单线程测试，无需走公开接口）。"""
+    manager = StageManager(mock=mock, exe_path=exe_path, data_dir=data_dir)
+    for key, value in fields.items():
+        setattr(manager, '_' + key, value)
+    return manager
+
+
+def ok_probe():
+    return dict(state='ok', ready=True, configured=True, driver='x', summary='', guidance='', evidence=[])
+
+
+class StageEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.exe = Path(self._tmp.name) / 'SimLIBS.StageBridge9030.exe'
+        self.exe.write_text('dummy', encoding='utf-8')
+        self.dll_dir = Path(self._tmp.name) / 'dll'
+        self.dll_dir.mkdir()
+        (self.dll_dir / 'dfjzh9030dll.dll').write_bytes(b'dll')
+
+    def test_uninitialized_never_spawns_bridge_or_touches_client(self):
+        # 未初始化时绝不拉起桥接进程、绝不调用 client.init()/client.read_status()
+        with patch('simlibs_ui.experiment_stage.subprocess.Popen') as popen, \
+             patch.object(StageManager, 'init') as init, \
+             patch.object(StageManager, 'read_status') as read_status, \
+             patch.object(rd, 'resolve_dll_dir', return_value=self.dll_dir):
+            manager = make_manager(mock=False, exe_path=self.exe, data_dir=self._tmp.name,
+                                   initialized=False, dll_path=None, last_error=None)
+            evidence = rd.stage_evidence(manager)
+        popen.assert_not_called()
+        init.assert_not_called()
+        read_status.assert_not_called()
+        self.assertEqual(evidence['state'], 'warning')
+        self.assertTrue(evidence['ready'])
+        self.assertFalse(evidence['initialized'])
+
+    def test_bridge_exe_missing_is_error(self):
+        manager = make_manager(mock=False, exe_path=Path(self._tmp.name) / 'missing.exe',
+                               data_dir=self._tmp.name, initialized=False, dll_path=None, last_error=None)
+        with patch.object(rd, 'resolve_dll_dir', return_value=self.dll_dir):
+            evidence = rd.stage_evidence(manager)
+        self.assertEqual(evidence['state'], 'error')
+        self.assertFalse(evidence['ready'])
+        self.assertFalse(evidence['bridge_exists'])
+        self.assertTrue(any('桥接程序' in item for item in evidence['evidence']))
+
+    def test_dll_missing_is_error(self):
+        manager = make_manager(mock=False, exe_path=self.exe, data_dir=self._tmp.name,
+                               initialized=False, dll_path=None, last_error=None)
+        with patch.object(rd, 'resolve_dll_dir', side_effect=StageError('未找到 dfjzh9030dll.dll')):
+            evidence = rd.stage_evidence(manager)
+        self.assertEqual(evidence['state'], 'error')
+        self.assertFalse(evidence['ready'])
+        self.assertFalse(evidence['dll_found'])
+        self.assertIsNone(evidence['dll_dir'])
+
+    def test_bridge_and_dll_ready_but_uninitialized_is_warning(self):
+        manager = make_manager(mock=False, exe_path=self.exe, data_dir=self._tmp.name,
+                               initialized=False, dll_path=None, last_error=None)
+        with patch.object(rd, 'resolve_dll_dir', return_value=self.dll_dir):
+            evidence = rd.stage_evidence(manager)
+        self.assertEqual(evidence['state'], 'warning')
+        self.assertTrue(evidence['ready'])
+        self.assertTrue(evidence['bridge_exists'])
+        self.assertTrue(evidence['dll_found'])
+        self.assertEqual(evidence['dll_dir'], str(self.dll_dir))
+
+    def test_bridge_initialized_without_error_is_ok(self):
+        manager = make_manager(mock=False, exe_path=self.exe, data_dir=self._tmp.name,
+                               initialized=True, dll_path=None, last_error=None)
+        with patch.object(rd, 'resolve_dll_dir', return_value=self.dll_dir):
+            evidence = rd.stage_evidence(manager)
+        self.assertEqual(evidence['state'], 'ok')
+        self.assertTrue(evidence['ready'])
+        self.assertEqual(evidence['driver'], 'bridge')
+
+    def test_bridge_last_error_is_error_with_cleaned_message(self):
+        manager = make_manager(mock=False, exe_path=self.exe, data_dir=self._tmp.name,
+                               initialized=True, dll_path=None,
+                               last_error='控制卡被占用 SIMLIBS_SESSION_TOKEN=abcdef1234567890')
+        with patch.object(rd, 'resolve_dll_dir', return_value=self.dll_dir):
+            evidence = rd.stage_evidence(manager)
+        self.assertEqual(evidence['state'], 'error')
+        self.assertFalse(evidence['ready'])
+        self.assertIn('控制卡被占用', evidence['last_error'])
+        self.assertNotIn('abcdef1234567890', evidence['last_error'])
+
+    def test_mock_states(self):
+        # mock 未初始化：warning；mock 已初始化无错：ok；mock 有错：warning（ready=False）
+        uninitialized = make_manager(mock=True, data_dir=self._tmp.name,
+                                     initialized=False, dll_path=None, last_error=None)
+        self.assertEqual(rd.stage_evidence(uninitialized)['state'], 'warning')
+
+        initialized = StageManager(mock=True, data_dir=self._tmp.name)
+        initialized.init()
+        self.addCleanup(initialized.shutdown)
+        evidence = rd.stage_evidence(initialized)
+        self.assertEqual(evidence['state'], 'ok')
+        self.assertTrue(evidence['ready'])
+        self.assertEqual(evidence['driver'], 'mock')
+
+        failed = make_manager(mock=True, data_dir=self._tmp.name, initialized=True,
+                              dll_path=None, last_error='模拟异常')
+        evidence = rd.stage_evidence(failed)
+        self.assertEqual(evidence['state'], 'warning')
+        self.assertFalse(evidence['ready'])
+
+
+class SpectrometerEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self._environ = dict(os.environ)
+        for key in ('SIMLIBS_SPECTROMETER_DLL', 'SIMLIBS_SPECTROMETER_DRIVER'):
+            os.environ.pop(key, None)
+        self.addCleanup(self._restore_environ)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dll = Path(self._tmp.name) / 'spectrometer.dll'
+        self.dll.write_bytes(b'dll')
+
+    def _restore_environ(self):
+        os.environ.clear()
+        os.environ.update(self._environ)
+
+    def test_default_not_configured(self):
+        evidence = rd.spectrometer_evidence()
+        self.assertEqual(evidence['state'], 'warning')
+        self.assertFalse(evidence['ready'])
+        self.assertFalse(evidence['configured'])
+        self.assertEqual(evidence['driver'], 'none')
+        self.assertIn('尚未接入光谱仪驱动', evidence['summary'])
+
+    def test_configured_missing_path_is_error(self):
+        os.environ['SIMLIBS_SPECTROMETER_DLL'] = str(Path(self._tmp.name) / 'missing.dll')
+        evidence = rd.spectrometer_evidence()
+        self.assertEqual(evidence['state'], 'error')
+        self.assertFalse(evidence['ready'])
+        self.assertTrue(evidence['configured'])
+
+    def test_configured_existing_file_is_warning(self):
+        os.environ['SIMLIBS_SPECTROMETER_DRIVER'] = str(self.dll)
+        evidence = rd.spectrometer_evidence()
+        self.assertEqual(evidence['state'], 'warning')
+        self.assertFalse(evidence['ready'])
+        self.assertTrue(evidence['configured'])
+        self.assertEqual(evidence['driver'], str(self.dll))
+
+    def test_registered_probe_ok(self):
+        rd.register_spectrometer_probe(lambda: dict(state='ok', ready=True, configured=True,
+                                                    driver='custom', summary='自定义探针正常',
+                                                    guidance='无', evidence=['ok']))
+        try:
+            evidence = rd.spectrometer_evidence()
+        finally:
+            rd.register_spectrometer_probe(None)
+        self.assertEqual(evidence['state'], 'ok')
+        self.assertEqual(evidence['summary'], '自定义探针正常')
+
+    def test_registered_probe_error(self):
+        rd.register_spectrometer_probe(lambda: dict(state='error', ready=False, configured=False,
+                                                   driver='custom', summary='自定义探针异常',
+                                                   guidance='无', evidence=['err']))
+        try:
+            evidence = rd.spectrometer_evidence()
+        finally:
+            rd.register_spectrometer_probe(None)
+        self.assertEqual(evidence['state'], 'error')
+
+    def test_probe_exception_is_contained(self):
+        def boom():
+            raise RuntimeError('探针内部故障 token=secret-value')
+        rd.register_spectrometer_probe(boom)
+        try:
+            evidence = rd.spectrometer_evidence()
+        finally:
+            rd.register_spectrometer_probe(None)
+        self.assertEqual(evidence['state'], 'error')
+        self.assertIn('探针内部故障', evidence['evidence'][0])
+        self.assertNotIn('secret-value', evidence['evidence'][0])
+
+    def test_injected_probe_parameter(self):
+        evidence = rd.spectrometer_evidence(lambda: dict(state='ok', ready=True, configured=True,
+                                                        driver='injected', summary='注入探针',
+                                                        guidance='无', evidence=[]))
+        self.assertEqual(evidence['state'], 'ok')
+        self.assertEqual(evidence['driver'], 'injected')
+
+
+class ExperimentEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.exe = Path(self._tmp.name) / 'SimLIBS.StageBridge9030.exe'
+        self.exe.write_text('dummy', encoding='utf-8')
+
+    def test_both_ok(self):
+        stage = make_manager(mock=True, data_dir=self._tmp.name)
+        stage.init()
+        self.addCleanup(stage.shutdown)
+        evidence = rd.experiment_evidence(stage_manager=stage, spectrometer_probe=ok_probe)
+        self.assertEqual(evidence['state'], 'ok')
+        self.assertEqual(evidence['summary'], '位移平台正常 · 光谱仪正常')
+
+    def test_stage_error_wins(self):
+        stage = make_manager(mock=False, exe_path=self.exe, data_dir=self._tmp.name,
+                             initialized=False, dll_path=None, last_error=None)
+        with patch.object(rd, 'resolve_dll_dir', side_effect=StageError('未找到')):
+            evidence = rd.experiment_evidence(stage_manager=stage, spectrometer_probe=ok_probe)
+        self.assertEqual(evidence['state'], 'error')
+        self.assertEqual(evidence['stage']['state'], 'error')
+        self.assertEqual(evidence['spectrometer']['state'], 'ok')
+        self.assertIn('位移平台异常', evidence['summary'])
+
+    def test_warning_aggregation(self):
+        stage = make_manager(mock=True, data_dir=self._tmp.name, initialized=False,
+                             dll_path=None, last_error=None)
+        evidence = rd.experiment_evidence(stage_manager=stage, spectrometer_probe=None)
+        self.assertEqual(evidence['state'], 'warning')
+        self.assertEqual(evidence['summary'], '位移平台未就绪 · 光谱仪未就绪')
+
+
+class DiagnosticsRouteTests(unittest.TestCase):
+    def setUp(self):
+        os.environ['SIMLIBS_SESSION_TOKEN'] = 'diagnostics-test-token'
+        # 本机 Python 3.7 无法导入 backend_api（typing.Protocol），
+        # 用桩模块替换 backend_api / real_backend，仅加载 server.py 的真实 Handler。
+        backend = MagicMock()
+        backend.engine_status.return_value = {'local': {'ready': True, 'elements': ['H'],
+                                                         'csv_count': 1, 'root': 'x', 'issues': {}, 'error': None}}
+        backend.get_settings.return_value = {'python': ''}
+        stub_api = MagicMock()
+        stub_real = MagicMock()
+        stub_real.RealBackend.return_value = backend
+        sys.modules['backend_api'] = stub_api
+        sys.modules['real_backend'] = stub_real
+        self.addCleanup(lambda: sys.modules.pop('backend_api', None))
+        self.addCleanup(lambda: sys.modules.pop('real_backend', None))
+        spec = importlib.util.spec_from_file_location('diagnostics_test_server', ROOT / 'web' / 'server.py')
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), self.module.Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = f'http://127.0.0.1:{self.server.server_port}'
+
+    def get(self, path):
+        request = Request(self.url + path, headers={'X-SimLIBS-Token': 'diagnostics-test-token'})
+        with urlopen(request, timeout=10) as response:
+            return response.status, json.loads(response.read().decode('utf-8'))
+
+    def test_diagnostics_returns_schema_1_with_experiment(self):
+        captured = {}
+
+        def fake_inspect_runtime(local, settings, stage_manager=None, spectrometer_probe=None):
+            captured['stage_manager'] = stage_manager
+            return {
+                'schema': 1, 'checked_at': '2026-12-08T00:00:00+00:00',
+                'interpreter': {'executable': sys.executable, 'version': '3.x', 'worker_executable': ''},
+                'dependencies': {'state': 'ok', 'checks': [], 'summary': 'ok'},
+                'local': {'state': 'ok', 'summary': 'ok', 'root': '', 'evidence': [], 'guidance': ''},
+                'online': {'state': 'unknown', 'summary': '', 'guidance': ''},
+                'experiment': rd.experiment_evidence(stage_manager=stage_manager),
+            }
+
+        with patch('simlibs_ui.runtime_diagnostics.inspect_runtime', side_effect=fake_inspect_runtime):
+            status, report = self.get('/api/diagnostics')
+        self.assertEqual(status, 200)
+        self.assertEqual(report['schema'], 1)
+        self.assertIs(captured['stage_manager'], experiment_stage.STAGE_MANAGER)
+        self.assertEqual(report['experiment']['stage']['id'], 'stage')
+        self.assertEqual(report['experiment']['spectrometer']['id'], 'spectrometer')
+        self.assertIn(report['experiment']['state'], ('ok', 'warning', 'error', 'unknown'))
+
+
+if __name__ == '__main__':
+    unittest.main()

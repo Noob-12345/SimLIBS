@@ -7,9 +7,52 @@ import {
   initStage, moveStage, stopStage, exitStage, homeStage, zeroStage,
   saveStageParams, setStageLimits, execStageScript,
 } from '../lib/experiment'
+import { checkRuntime, openRuntimeDiagnostics, recheckRuntime, runtime, service } from '../lib/backend'
 import { page } from '../lib/workbench'
 
 const dllExpanded = ref(false)
+
+const stageDiagnostic = computed(() => runtime.report?.experiment?.stage ?? null)
+const spectrometerDiagnostic = computed(() => runtime.report?.experiment?.spectrometer ?? null)
+const stageNeedsAttention = computed(() => {
+  const stage = stageDiagnostic.value
+  if (runtime.checking && !stage) return false
+  return !stage || stage.state !== 'ok'
+})
+const stageBannerClass = computed(() => {
+  const stage = stageDiagnostic.value
+  if (!stage || stage.state === 'warning') return 'is-warning'
+  return 'is-error'
+})
+const stageBannerTitle = computed(() => {
+  const stage = stageDiagnostic.value
+  if (!stage) return '位移平台（DFJZH9030）检测未通过'
+  return stage.state === 'error' ? '位移平台（DFJZH9030）异常' : stage.state === 'warning' ? '位移平台（DFJZH9030）驱动就绪但未初始化' : '位移平台（DFJZH9030）'
+})
+const stageBannerText = computed(() => {
+  const stage = stageDiagnostic.value
+  if (!stage) return '尚未取得位移平台检测结果，请点击「重新检测」获取只读证据。'
+  return stage.summary + ' ' + stage.guidance
+})
+const stageConfigureDll = computed(() => {
+  const stage = stageDiagnostic.value
+  return !!stage && stage.state === 'error' && !stage.dll_found
+})
+const spectrometerNeedsAttention = computed(() => {
+  const spectrometer = spectrometerDiagnostic.value
+  if (runtime.checking && !spectrometer) return false
+  return !spectrometer || spectrometer.state !== 'ok'
+})
+const spectrometerBannerClass = computed(() => {
+  const spectrometer = spectrometerDiagnostic.value
+  if (!spectrometer) return 'is-warning'
+  return spectrometer.state === 'error' ? 'is-error' : 'is-warning'
+})
+const spectrometerBannerText = computed(() => {
+  const spectrometer = spectrometerDiagnostic.value
+  if (!spectrometer) return '尚未取得光谱仪检测结果，请点击「重新检测」获取只读证据。'
+  return spectrometer.summary + ' ' + spectrometer.guidance
+})
 
 const initTag = computed(() => (state.initialized ? '已初始化' : '未初始化'))
 const statusText = computed(() => `X位置：${state.xPos.toFixed(1)} ；Y位置：${state.yPos.toFixed(1)} ；X状态：${state.xState} ；Y状态：${state.yState}`)
@@ -57,6 +100,7 @@ function gotoSpectrumBrowser() { page.value = 'spectrum-browser' }
 
 onMounted(() => {
   void ensureExperimentConnected().catch((e) => { state.error = e instanceof Error ? e.message : '连接失败' })
+  if (service.connected && !runtime.checkedAt && !runtime.checking) void checkRuntime(true).catch(() => {})
 })
 </script>
 
@@ -83,6 +127,31 @@ onMounted(() => {
 
     <p v-if="state.error" class="error-text" role="alert">{{ state.error }}</p>
     <p v-if="state.notice" class="hint" role="status">{{ state.notice }}</p>
+
+    <div v-if="stageNeedsAttention" class="device-banner" :class="stageBannerClass" role="alert">
+      <div class="device-banner-head">
+        <strong>{{ stageBannerTitle }}</strong>
+        <span v-if="runtime.checking" class="hint">检测中…</span>
+      </div>
+      <p>{{ stageBannerText }}</p>
+      <div class="device-banner-actions">
+        <button v-if="stageConfigureDll" type="button" class="btn" @click="dllExpanded = true">配置 DLL 路径</button>
+        <button type="button" class="btn" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
+        <button type="button" class="btn" @click="openRuntimeDiagnostics">查看运行诊断</button>
+      </div>
+    </div>
+
+    <div v-if="spectrometerNeedsAttention" class="device-banner" :class="spectrometerBannerClass" role="alert">
+      <div class="device-banner-head">
+        <strong>光谱仪</strong>
+        <span v-if="runtime.checking" class="hint">检测中…</span>
+      </div>
+      <p>{{ spectrometerBannerText }}</p>
+      <div class="device-banner-actions">
+        <button type="button" class="btn" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
+        <button type="button" class="btn" @click="openRuntimeDiagnostics">查看运行诊断</button>
+      </div>
+    </div>
 
     <div class="experiment-grid">
       <section class="panel experiment-card">
@@ -160,8 +229,15 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.experiment-page { display: flex; flex-direction: column; gap: 16px }
+.experiment-page { --runtime-warning: #94600d; display: flex; flex-direction: column; gap: 16px }
+:global(:root[data-theme=dark] .experiment-page) { --runtime-warning: #efbe66 }
 .experiment-topbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap }
+.device-banner { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--panel-soft); display: flex; flex-direction: column; gap: 8px }
+.device-banner.is-error { border-color: color-mix(in srgb, var(--bad) 45%, var(--border)); background: color-mix(in srgb, var(--bad) 8%, var(--panel)) }
+.device-banner.is-warning { border-color: color-mix(in srgb, var(--runtime-warning, #94600d) 45%, var(--border)); background: color-mix(in srgb, var(--runtime-warning, #94600d) 8%, var(--panel)) }
+.device-banner-head { display: flex; align-items: center; justify-content: space-between; gap: 10px }
+.device-banner p { margin: 0; font-size: var(--text-meta) }
+.device-banner-actions { display: flex; gap: 8px; flex-wrap: wrap }
 .experiment-title { display: flex; align-items: center; gap: 10px; min-width: 0 }
 .experiment-title h2 { margin: 0 }
 .experiment-tag { flex: none; padding: 2px 10px; border-radius: 999px; font-size: var(--text-meta); border: 1px solid var(--border); color: var(--muted) }

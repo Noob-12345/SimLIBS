@@ -156,7 +156,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._experiment_stream()
             elif parts == ['api', 'diagnostics']:
                 from simlibs_ui.runtime_diagnostics import inspect_runtime
-                self._json(inspect_runtime(BACKEND.engine_status('local').get('local'), BACKEND.get_settings()))
+                self._json(inspect_runtime(BACKEND.engine_status('local').get('local'), BACKEND.get_settings(),
+                                           stage_manager=STAGE_MANAGER))
             elif parts == ["api", "params"]:
                 self._json(BACKEND.default_params())
             elif parts == ["api", "settings"]:
