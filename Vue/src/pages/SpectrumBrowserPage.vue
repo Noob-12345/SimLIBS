@@ -81,7 +81,7 @@ function handleClearSharedY(){state.splitAdaptiveY=null}
     <p v-if="state.failedFiles.length" class="error-text" role="alert"><template v-for="(f,i) in state.failedFiles" :key="f.name+i">{{ f.name }}：{{ f.error }}<br /></template>其余文件已正常加载。</p>
     <p class="sr-only" role="status" aria-live="polite" aria-atomic="true">{{ state.pending?(state.importing?'正在逐个读取所选文件…':'正在更新光谱选择…'):state.notice }}</p>
     <BrowserSidebar v-if="showControls"><template #controls>
-      <section class="panel browser-panel"><h2>已加载文件 · {{ state.docs.length }}</h2><p class="hint">点击行切换下方选择面板的文件；图例或行内按钮控制显示。</p>
+      <section class="panel browser-panel"><h2>已加载文件 · {{ state.docs.length }}</h2>
         <div class="doc-list">
           <div v-for="doc in state.docs" :key="doc.key" :class="['doc-row',{active:doc.key===state.activeKey}]" role="button" tabindex="0" :aria-label="'选择文件 '+doc.name" @click="setActiveDocument(doc.key)" @keydown.enter.prevent="setActiveDocument(doc.key)">
             <button type="button" :class="['doc-dot',{muted:!doc.visible}]" :style="{'--doc-color':dotColor(doc.colorIndex)}" :aria-pressed="doc.visible" :aria-label="(doc.visible?'隐藏':'显示')+'文件 '+doc.name" :title="(doc.visible?'点击隐藏':'点击显示')+' '+doc.name" @click.stop="toggleDocumentVisible(doc.key)" />
