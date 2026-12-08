@@ -1,5 +1,5 @@
 import { reactive, watch } from 'vue'
-import { checkRuntime, request, service } from './backend'
+import { checkRuntime, request, runtime, service } from './backend'
 import { numeric } from './model'
 
 export interface StageParams {
@@ -47,6 +47,7 @@ export const state = reactive({
   xAcc: '10',
   yAcc: '10',
   dllPath: '',
+  spectrometerDllPath: '',
   scriptText: 'G,30,2,5',
 })
 
@@ -129,6 +130,25 @@ export async function saveStageParams() {
 
 export async function setStageLimits(enabled: boolean) {
   await request('/experiment/limits', { enabled })
+}
+
+export async function refreshSpectrometerConfig() {
+  if (!service.connected) return
+  try {
+    const config = await request<{ dll_path: string | null }>('/experiment/spectrometer/config', undefined, false)
+    state.spectrometerDllPath = config.dll_path ? String(config.dll_path) : ''
+  } catch (error) {
+    // 旧后端无该接口时静默忽略，不影响实验功能
+    if (!(error instanceof Error && /HTTP 404|未知接口/.test(error.message))) {
+      console.warn('读取光谱仪 DLL 配置失败', error)
+    }
+  }
+}
+
+export async function saveSpectrometerConfig() {
+  const path = state.spectrometerDllPath.trim()
+  await request('/experiment/spectrometer/config', { dll_path: path || null })
+  if (service.connected) void checkRuntime(true).catch(() => {})
 }
 
 export async function execStageScript() {
@@ -214,8 +234,14 @@ watch(() => state.initialized, (value) => {
   else stopExperimentStream()
 })
 
+// 后端自动初始化（检测即连）后同步前端状态：initialized 变 true 时刷新状态，SSE 流由上面的 watcher 启动。
+watch(() => runtime.report?.experiment?.stage?.initialized, () => {
+  if (!state.initialized) void refreshExperimentStatus()
+})
+
 export async function ensureExperimentConnected() {
   await refreshExperimentStatus()
+  void refreshSpectrometerConfig().catch(() => {})
   startExperimentStream()
 }
 

@@ -12,6 +12,7 @@ import sys
 import threading
 
 from simlibs_ui.experiment_stage import STAGE_MANAGER, StageError, _DEFAULT_EXE, resolve_dll_dir
+from simlibs_ui import experiment_spectrometer
 
 # These imports are used by the existing worker/adapter and export paths.
 # Import names deliberately differ from pip distribution names where required.
@@ -125,23 +126,8 @@ def register_spectrometer_probe(probe):
 
 
 def default_spectrometer_probe():
-    """默认光谱仪探针：尚无驱动/SDK，仅检查预留的环境变量配置。"""
-    configured = os.environ.get('SIMLIBS_SPECTROMETER_DLL') or os.environ.get('SIMLIBS_SPECTROMETER_DRIVER')
-    if configured:
-        path = Path(configured)
-        if path.is_file() or path.is_dir():
-            return dict(state='warning', ready=False, configured=True, driver=str(path),
-                        summary='光谱仪驱动文件已配置，但尚未接入采集 SDK',
-                        guidance='驱动文件存在仅代表环境已预留；接入采集 SDK 前光谱仪不可用。',
-                        evidence=[f'配置路径：{path}', '驱动文件存在；采集 SDK 尚未接入'])
-        return dict(state='error', ready=False, configured=True, driver=str(configured),
-                    summary='光谱仪驱动配置路径不存在',
-                    guidance='请修正 SIMLIBS_SPECTROMETER_DLL / SIMLIBS_SPECTROMETER_DRIVER 指向实际驱动文件，或清除该环境变量回到未接入状态。',
-                    evidence=[f'配置路径不存在：{path}'])
-    return dict(state='warning', ready=False, configured=False, driver='none',
-                summary='尚未接入光谱仪驱动（预留检测接口）',
-                guidance='光谱仪为预留检测槽位；接入驱动/SDK 后可注册自定义探针，当前不影响位移平台等其他功能。',
-                evidence=['未配置 SIMLIBS_SPECTROMETER_DLL / SIMLIBS_SPECTROMETER_DRIVER', '光谱仪检测接口已预留，暂无采集 SDK'])
+    """默认光谱仪探针：接入 Avantes AvaSpec 驱动检测（子进程隔离，只读枚举）。"""
+    return experiment_spectrometer.probe_avantes_spectrometer()
 
 
 def spectrometer_evidence(probe=None):
@@ -160,11 +146,14 @@ def spectrometer_evidence(probe=None):
                       guidance='请检查探针实现；本次诊断不影响其余检查项。',
                       evidence=[safe_message(error)])
     return dict(
-        id='spectrometer', name='光谱仪',
+        id='spectrometer', name=str(result.get('name') or '光谱仪'),
         state=str(result.get('state') or 'unknown'),
         ready=bool(result.get('ready')),
         configured=bool(result.get('configured')),
         driver=str(result.get('driver') or 'none'),
+        dll_path=safe_message(result['dll_path']) if isinstance(result.get('dll_path'), str) else result.get('dll_path'),
+        dll_found=bool(result.get('dll_found')),
+        devices=[{key: safe_message(value) for key, value in device.items()} for device in (result.get('devices') or [])],
         summary=str(result.get('summary') or ''),
         guidance=str(result.get('guidance') or ''),
         evidence=[str(item) for item in (result.get('evidence') or [])],
@@ -184,6 +173,7 @@ def stage_evidence(stage_manager=None):
         dll_path = getattr(manager, '_dll_path', None)
         last_error = getattr(manager, '_last_error', None)
         exe_path = getattr(manager, '_exe_path', None)
+        user_exited = bool(getattr(manager, 'user_exited', False))
     bridge_exe = str(exe_path) if exe_path else str(_DEFAULT_EXE)
     bridge_exists = Path(bridge_exe).is_file()
 
@@ -241,8 +231,12 @@ def stage_evidence(stage_manager=None):
             guidance = '只读检测通过；运动与初始化请在实验模块中操作。'
         else:
             state, ready = 'warning', True
-            summary = '位移平台驱动就绪，尚未初始化控制卡'
-            guidance = '驱动环境已具备；只读检测不触发初始化，请在实验模块中初始化平台。'
+            if user_exited:
+                summary = '位移平台已手动退出'
+                guidance = '驱动环境正常；如需重新控制位移平台，请在实验模块点击「初始化」。'
+            else:
+                summary = '位移平台驱动就绪，尚未初始化控制卡'
+                guidance = '驱动环境已具备；只读检测不触发初始化，请在实验模块中初始化平台。'
 
     return dict(
         id='stage', name='位移平台（DFJZH9030）', state=state, ready=ready,
@@ -250,6 +244,7 @@ def stage_evidence(stage_manager=None):
         bridge_exe=bridge_exe, bridge_exists=bridge_exists,
         dll_dir=dll_dir, dll_found=dll_found,
         last_error=safe_message(last_error) if last_error else None,
+        user_exited=user_exited,
         summary=summary, guidance=guidance, evidence=evidence,
     )
 

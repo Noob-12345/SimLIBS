@@ -146,28 +146,38 @@ class SpectrometerEvidenceTests(unittest.TestCase):
         os.environ.clear()
         os.environ.update(self._environ)
 
-    def test_default_not_configured(self):
-        evidence = rd.spectrometer_evidence()
-        self.assertEqual(evidence['state'], 'warning')
-        self.assertFalse(evidence['ready'])
-        self.assertFalse(evidence['configured'])
-        self.assertEqual(evidence['driver'], 'none')
-        self.assertIn('尚未接入光谱仪驱动', evidence['summary'])
+    def fake_probe(self, **overrides):
+        payload = dict(state='warning', ready=False, configured=False, driver='none',
+                       dll_path=None, dll_found=False, devices=[],
+                       name='光谱仪（Avantes AvaSpec）', summary='Avantes 探测占位',
+                       guidance='无', evidence=['占位证据'])
+        payload.update(overrides)
+        return payload
 
-    def test_configured_missing_path_is_error(self):
-        os.environ['SIMLIBS_SPECTROMETER_DLL'] = str(Path(self._tmp.name) / 'missing.dll')
-        evidence = rd.spectrometer_evidence()
+    def test_default_probe_delegates_to_avantes(self):
+        # 默认探针接入 Avantes：mock 探测结果后验证委托与字段透传
+        fake = self.fake_probe(state='ok', ready=True, configured=True,
+                              driver=str(self.dll), dll_path=str(self.dll),
+                              dll_found=True,
+                              devices=[{'serial_number': 'SN123', 'status_name': 'USB_AVAILABLE'}])
+        with patch.object(rd.experiment_spectrometer, 'probe_avantes_spectrometer', return_value=fake):
+            evidence = rd.spectrometer_evidence()
+        self.assertEqual(evidence['state'], 'ok')
+        self.assertTrue(evidence['ready'])
+        self.assertEqual(evidence['name'], '光谱仪（Avantes AvaSpec）')
+        self.assertEqual(evidence['dll_path'], str(self.dll))
+        self.assertTrue(evidence['dll_found'])
+        self.assertEqual(evidence['devices'][0]['serial_number'], 'SN123')
+
+    def test_default_probe_error_state(self):
+        fake = self.fake_probe(state='error', ready=False, configured=True,
+                               driver='none', dll_path='/missing/avaspecx64.dll',
+                               dll_found=False, summary='光谱仪驱动配置路径不存在')
+        with patch.object(rd.experiment_spectrometer, 'probe_avantes_spectrometer', return_value=fake):
+            evidence = rd.default_spectrometer_probe()
+            evidence = rd.spectrometer_evidence()
         self.assertEqual(evidence['state'], 'error')
-        self.assertFalse(evidence['ready'])
-        self.assertTrue(evidence['configured'])
-
-    def test_configured_existing_file_is_warning(self):
-        os.environ['SIMLIBS_SPECTROMETER_DRIVER'] = str(self.dll)
-        evidence = rd.spectrometer_evidence()
-        self.assertEqual(evidence['state'], 'warning')
-        self.assertFalse(evidence['ready'])
-        self.assertTrue(evidence['configured'])
-        self.assertEqual(evidence['driver'], str(self.dll))
+        self.assertEqual(evidence['dll_path'], '/missing/avaspecx64.dll')
 
     def test_registered_probe_ok(self):
         rd.register_spectrometer_probe(lambda: dict(state='ok', ready=True, configured=True,
@@ -238,7 +248,10 @@ class ExperimentEvidenceTests(unittest.TestCase):
     def test_warning_aggregation(self):
         stage = make_manager(mock=True, data_dir=self._tmp.name, initialized=False,
                              dll_path=None, last_error=None)
-        evidence = rd.experiment_evidence(stage_manager=stage, spectrometer_probe=None)
+        warning_probe = lambda: dict(state='warning', ready=False, configured=False,
+                                    driver='none', dll_path=None, dll_found=False, devices=[],
+                                    summary='光谱仪未就绪', guidance='', evidence=[])
+        evidence = rd.experiment_evidence(stage_manager=stage, spectrometer_probe=warning_probe)
         self.assertEqual(evidence['state'], 'warning')
         self.assertEqual(evidence['summary'], '位移平台未就绪 · 光谱仪未就绪')
 

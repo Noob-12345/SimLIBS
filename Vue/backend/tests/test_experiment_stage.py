@@ -442,6 +442,83 @@ class StageManagerMockTests(unittest.TestCase):
         self.assertIsNone(mgr._poll_thread)
 
 
+class AutoInitTests(unittest.TestCase):
+    """auto_init_if_ready：检测到桥接 EXE 与 DLL 均存在时自动初始化，含全部保护分支。"""
+
+    def _make_mgr(self):
+        import shutil
+        td = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, td, True)
+        dll_dir = Path(td) / 'dll'
+        dll_dir.mkdir()
+        (dll_dir / 'dfjzh9030dll.dll').write_bytes(b'dll')
+        exe = Path(td) / 'bridge.exe'
+        exe.write_bytes(b'exe')
+        mgr = StageManager(data_dir=td, exe_path=str(exe))
+        mgr._dll_path = str(dll_dir)
+        return mgr
+
+    def test_auto_init_when_ready(self):
+        mgr = self._make_mgr()
+        calls = []
+        def fake_init(*a, **k):
+            calls.append(1)
+            mgr._initialized = True
+            return mgr.read_status()
+        mgr.init = fake_init
+        self.assertTrue(mgr.auto_init_if_ready())
+        self.assertEqual(len(calls), 1)
+
+    def test_no_reinit_when_initialized(self):
+        mgr = self._make_mgr()
+        mgr._initialized = True
+        calls = []
+        mgr.init = lambda *a, **k: calls.append(1) or mgr.read_status()
+        self.assertTrue(mgr.auto_init_if_ready())
+        self.assertEqual(calls, [])
+
+    def test_user_exit_respected_even_with_force_retry(self):
+        mgr = self._make_mgr()
+        mgr._initialized = True
+        mgr.exit()
+        self.assertTrue(mgr.user_exited)
+        calls = []
+        mgr.init = lambda *a, **k: calls.append(1) or mgr.read_status()
+        self.assertFalse(mgr.auto_init_if_ready(force_retry=True))
+        self.assertEqual(calls, [])
+
+    def test_failure_once_then_no_retry_until_force(self):
+        mgr = self._make_mgr()
+        calls = []
+        def fail_init(*a, **k):
+            calls.append(1)
+            raise StageError('9030初始化失败！')
+        mgr.init = fail_init
+        self.assertFalse(mgr.auto_init_if_ready())
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(mgr.auto_init_if_ready())   # 不再重试
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(mgr.auto_init_if_ready(force_retry=True))   # recheck=1 才重试
+        self.assertEqual(len(calls), 2)
+
+    def test_missing_dll_does_not_attempt(self):
+        mgr = self._make_mgr()
+        mgr._dll_path = None   # 解析不到 DLL
+        calls = []
+        mgr.init = lambda *a, **k: calls.append(1)
+        self.assertFalse(mgr.auto_init_if_ready())
+        self.assertEqual(calls, [])
+        self.assertFalse(mgr._auto_init_attempted)
+
+    def test_set_params_resets_flags(self):
+        mgr = self._make_mgr()
+        mgr._user_exited = True
+        mgr._auto_init_attempted = True
+        mgr.set_params(dll_path=str(Path(mgr._data_dir) / 'dll'))
+        self.assertFalse(mgr._user_exited)
+        self.assertFalse(mgr._auto_init_attempted)
+
+
 class ExperimentApiTests(unittest.TestCase):
     """server.py 真实 Handler：X-SimLIBS-Token 鉴权、TRUSTED Origin、全部实验路由。"""
 
@@ -451,6 +528,7 @@ class ExperimentApiTests(unittest.TestCase):
         os.environ['SIMLIBS_SESSION_TOKEN'] = 'test-token'
         self.backend = Mock()
         self.backend.engine_status.return_value = {'engine_label': 'mock'}
+        self.backend.get_settings.return_value = {'python': ''}
         if ExperimentApiTests._module is None:
             spec = importlib.util.spec_from_file_location(
                 'exp_server', BACKEND_DIR / 'web' / 'server.py')
@@ -502,6 +580,22 @@ class ExperimentApiTests(unittest.TestCase):
         status, body = self._request('GET', '/api/experiment/status', token=None)
         self.assertEqual(status, 401)
         self.assertIn('error', body)
+
+    def test_diagnostics_recheck_triggers_auto_init(self):
+        calls = []
+        with patch.object(self._stage_manager, 'auto_init_if_ready',
+                          side_effect=lambda force_retry=False: calls.append(force_retry) or False):
+            status, body = self._request('GET', '/api/diagnostics?recheck=1')
+        self.assertEqual(status, 200)
+        self.assertEqual(calls, [True])
+
+    def test_diagnostics_without_recheck_passes_false(self):
+        calls = []
+        with patch.object(self._stage_manager, 'auto_init_if_ready',
+                          side_effect=lambda force_retry=False: calls.append(force_retry) or False):
+            status, _ = self._request('GET', '/api/diagnostics')
+        self.assertEqual(status, 200)
+        self.assertEqual(calls, [False])
 
     def test_untrusted_origin_returns_403(self):
         status, body = self._request('GET', '/api/experiment/status', origin='http://evil.example')

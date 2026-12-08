@@ -48,6 +48,7 @@ BACKEND = create_backend()
 from simlibs_ui.spectrum_browser import BrowserStore
 SPECTRUM_BROWSER = BrowserStore()
 from simlibs_ui.experiment_stage import CLOSE_SENTINEL, STAGE_MANAGER, StageError
+from simlibs_ui.experiment_spectrometer import SPECTROMETER_CONFIG
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -152,10 +153,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(BACKEND.engine_status(q.get('mode',['local'])[0]))
             elif parts == ['api', 'experiment', 'status']:
                 self._json(STAGE_MANAGER.read_status())
+            elif parts == ['api', 'experiment', 'spectrometer', 'config']:
+                self._json(SPECTROMETER_CONFIG.get_config())
             elif parts == ['api', 'experiment', 'stream']:
                 self._experiment_stream()
             elif parts == ['api', 'diagnostics']:
                 from simlibs_ui.runtime_diagnostics import inspect_runtime
+                recheck = q.get('recheck', ['0'])[0] in ('1', 'true', 'yes')
+                try:
+                    STAGE_MANAGER.auto_init_if_ready(force_retry=recheck)
+                except Exception:
+                    pass
                 self._json(inspect_runtime(BACKEND.engine_status('local').get('local'), BACKEND.get_settings(),
                                            stage_manager=STAGE_MANAGER))
             elif parts == ["api", "params"]:
@@ -339,6 +347,11 @@ class Handler(BaseHTTPRequestHandler):
         """实验集成 POST 路由：init/move/stop/exit/home/zero/params/limits/script/exec。"""
         if parts == ['api', 'experiment', 'init']:
             self._json(STAGE_MANAGER.init(dll_path=body.get('dll_path'), mock=body.get('mock')))
+        elif parts == ['api', 'experiment', 'spectrometer', 'config']:
+            dll_path = body.get('dll_path')
+            if dll_path is not None and not isinstance(dll_path, str):
+                raise ApiError(400, 'dll_path 必须为字符串或 null', 'validation')
+            self._json(SPECTROMETER_CONFIG.set_dll_path(dll_path))
         elif parts == ['api', 'experiment', 'move']:
             axis = body.get('axis')
             if axis not in ('x', 'y'):
@@ -366,10 +379,16 @@ class Handler(BaseHTTPRequestHandler):
             STAGE_MANAGER.zero(axis)
             self._json({'axis': axis})
         elif parts == ['api', 'experiment', 'params']:
+            dll_path = body.get('dll_path')
             STAGE_MANAGER.set_params(
                 x_speed=body.get('x_speed'), y_speed=body.get('y_speed'),
                 x_acc=body.get('x_acc'), y_acc=body.get('y_acc'),
-                dll_path=body.get('dll_path'))
+                dll_path=dll_path)
+            if dll_path:
+                try:
+                    STAGE_MANAGER.auto_init_if_ready(force_retry=True)
+                except Exception:
+                    pass
             self._json(STAGE_MANAGER.read_status())
         elif parts == ['api', 'experiment', 'limits']:
             enabled = bool(body.get('enabled', True))

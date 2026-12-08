@@ -27,9 +27,31 @@ const experimentState = computed<RuntimeState>(() => {
   if (state) return state
   return busy.value ? 'checking' : 'unknown'
 })
-const lights = computed(() => [{ id: 'connection', label: '后端连接', state: connection.value }, { id: 'dependencies', label: 'Python 依赖', state: dependencies.value }, { id: 'library', label: '本地谱库', state: library.value }, { id: 'experiment', label: '实验硬件', state: experimentState.value }])
+interface RuntimeLight { id: string; label: string; state: RuntimeState; text: string; title?: string }
+const experimentLight = computed<RuntimeLight>(() => {
+  const stage = runtime.report?.experiment?.stage
+  const spec = runtime.report?.experiment?.spectrometer
+  if (!stage || !spec) return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: busy.value ? '检查中' : '未检测' }
+  if (stage.state === 'ok' && spec.state === 'ok') return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: '正常' }
+  if (stage.state === 'ok' && spec.state !== 'ok') {
+    const occupied = (spec.devices ?? []).some((d) => d.in_use_by_other)
+    return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: occupied ? '光谱仪被占用' : '光谱仪连接失败' }
+  }
+  if (spec.state === 'ok' && stage.state !== 'ok') {
+    return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: stage.user_exited ? '位移平台已退出' : '位移平台连接失败' }
+  }
+  if (stage.user_exited) return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: '光谱仪连接失败', title: '位移平台已退出、光谱仪连接失败' }
+  const occupied = (spec.devices ?? []).some((d) => d.in_use_by_other)
+  return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: '平台/光谱仪未连', title: ['位移平台连接失败', occupied ? '光谱仪被占用' : '光谱仪连接失败'].join('、') }
+})
+const lights = computed<RuntimeLight[]>(() => [
+  { id: 'connection', label: '后端连接', state: connection.value, text: stateText[connection.value] },
+  { id: 'dependencies', label: 'Python 依赖', state: dependencies.value, text: stateText[dependencies.value] },
+  { id: 'library', label: '本地谱库', state: library.value, text: stateText[library.value] },
+  experimentLight.value,
+])
 const overall = computed(() => (['error', 'checking', 'warning', 'unknown', 'ok'] as RuntimeState[]).find(state => lights.value.some(light => light.state === state))!)
-const accessibleLabel = computed(() => '运行状态，打开诊断详情：' + lights.value.map(light => light.label + stateText[light.state]).join('，'))
+const accessibleLabel = computed(() => '运行状态，打开诊断详情：' + lights.value.map(light => light.label + light.text).join('，'))
 const checkedTime = (time: number) => time ? new Date(time).toLocaleString('zh-CN') : '尚未检查'
 const selectedPython = computed(() => runtime.report?.interpreter.executable || service.python || savedPreferences.value.pythonPath || '由桌面启动器选择；启动失败时见下方证据')
 const connectionGuidance = computed(() => {
@@ -68,7 +90,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); window.removeEventList
   <div class="runtime-status">
     <button ref="trigger" type="button" class="runtime-trigger" :aria-label="accessibleLabel" aria-haspopup="dialog" :aria-expanded="opened" @click="show">
       <span class="runtime-full runtime-heading">运行状态 <AppIcon name="chevron" :size="12" /></span>
-      <span v-for="light in lights" :key="light.id" class="runtime-full runtime-light" :data-runtime="light.id" :data-state="light.state"><i aria-hidden="true" /><span>{{ light.label }}</span><b>{{ stateText[light.state] }}</b></span>
+<span v-for="light in lights" :key="light.id" class="runtime-full runtime-light" :data-runtime="light.id" :data-state="light.state" :title="light.title || (light.label + '：' + light.text)"><i aria-hidden="true" /><span>{{ light.label }}</span><b>{{ light.text }}</b></span>
       <span class="runtime-compact" :data-state="overall"><AppIcon name="monitor" :size="21" /><i aria-hidden="true" /><span class="sr-only">{{ accessibleLabel }}</span></span>
     </button>
     <Teleport to="body">
@@ -99,9 +121,14 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); window.removeEventList
                 <button type="button" class="btn" @click="gotoExperiment">前往实验模块<AppIcon name="arrow" :size="14" /></button>
               </section>
               <section class="runtime-detail runtime-subdetail">
-                <h4 :data-state="runtime.report.experiment.spectrometer.state"><i aria-hidden="true" />光谱仪 · {{ stateText[runtime.report.experiment.spectrometer.state] }}</h4>
+                <h4 :data-state="runtime.report.experiment.spectrometer.state"><i aria-hidden="true" />{{ runtime.report.experiment.spectrometer.name || '光谱仪' }} · {{ stateText[runtime.report.experiment.spectrometer.state] }}</h4>
                 <p>{{ runtime.report.experiment.spectrometer.summary }}</p>
-                <p class="runtime-path hint">驱动标识：{{ runtime.report.experiment.spectrometer.driver === 'none' ? '未接入' : runtime.report.experiment.spectrometer.driver }}</p>
+                <p v-if="runtime.report.experiment.spectrometer.dll_path" class="runtime-path hint">驱动 DLL：{{ runtime.report.experiment.spectrometer.dll_path }}</p>
+                <p v-if="runtime.report.experiment.spectrometer.devices && runtime.report.experiment.spectrometer.devices.length" class="runtime-evidence">
+                  <span v-for="item in runtime.report.experiment.spectrometer.devices" :key="item.serial_number">
+                    序列号 {{ item.serial_number || '未知' }} · {{ item.user_friendly_name || '未命名' }} · {{ item.status_label || item.status_name }}{{ item.in_use_by_other ? '（被其他程序占用）' : '' }}
+                  </span>
+                </p>
                 <ul v-if="runtime.report.experiment.spectrometer.evidence.length" class="runtime-evidence"><li v-for="item in runtime.report.experiment.spectrometer.evidence" :key="item">{{ item }}</li></ul>
                 <p class="hint">{{ runtime.report.experiment.spectrometer.guidance }}</p>
               </section>
@@ -124,8 +151,9 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); window.removeEventList
 .runtime-trigger{width:100%;padding:9px 10px;border:1px solid var(--border);border-radius:8px;background:var(--sidebar-hover);color:var(--sidebar-muted);text-align:left}
 .runtime-trigger:hover{background:var(--sidebar-active)}
 .runtime-heading{display:flex;align-items:center;justify-content:space-between;color:var(--text);font-size:12px;font-weight:600;margin-bottom:5px}
-.runtime-light{display:flex;align-items:center;gap:6px;font-size:11px;line-height:22px}
-.runtime-light b{margin-left:auto;font-size:10px;font-weight:500;white-space:nowrap}
+.runtime-light{display:flex;align-items:center;gap:6px;font-size:11px;line-height:22px;min-width:0}
+.runtime-light span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.runtime-light b{flex:none;margin-left:auto;font-size:10px;font-weight:500;white-space:nowrap}
 [data-state]{--runtime-color:var(--faint)}
 [data-state=ok]{--runtime-color:var(--good)}
 [data-state=warning],[data-state=checking]{--runtime-color:var(--runtime-warning)}

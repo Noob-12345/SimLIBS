@@ -563,6 +563,8 @@ class StageManager:
         self._initialized = False
         self._dll_path = None
         self._last_error = None
+        self._user_exited = False
+        self._auto_init_attempted = False
         self._load_params()
 
     # ---- 参数持久化 ----
@@ -619,6 +621,8 @@ class StageManager:
                 raise
             self._last_error = None
             self._initialized = True
+            self._user_exited = False
+            self._auto_init_attempted = False
             self._save_params()
             self._start_polling()
             return self.read_status()
@@ -636,6 +640,7 @@ class StageManager:
             finally:
                 self._client.close()
             self._initialized = False
+            self._user_exited = True
             return self.read_status()
 
     def shutdown(self):
@@ -742,6 +747,8 @@ class StageManager:
                 self._params['y_acc'] = float(y_acc)
             if dll_path is not None:
                 self._dll_path = str(dll_path) if dll_path != '' else None
+                self._user_exited = False
+                self._auto_init_attempted = False
             params = dict(self._params)
         if self._initialized:
             self._client.set_params(
@@ -827,6 +834,41 @@ class StageManager:
     @property
     def dll_path(self):
         return self._dll_path
+
+    @property
+    def user_exited(self):
+        with self._lock:
+            return bool(self._user_exited)
+
+    def auto_init_if_ready(self, force_retry=False):
+        """检测到桥接 EXE 与 DLL 均存在时自动初始化平台（免手动点击「初始化」）。
+
+        保护：已初始化绝不重复 InitCard；mock 模式不自动初始化；
+        用户手动退出后不擅自重连（force_retry 也不重连，尊重手动退出）；
+        一次失败后不再反复重试（force_retry=True 才重试）。
+        """
+        with self._lock:
+            if self._initialized:
+                return True
+            if self._mock:
+                return False
+            if self._user_exited:
+                return False
+            if self._auto_init_attempted and not force_retry:
+                return False
+            exe_path = Path(self._exe_path) if self._exe_path else _DEFAULT_EXE
+            if not exe_path.is_file():
+                return False
+            try:
+                resolve_dll_dir(self._dll_path)
+            except StageError:
+                return False
+            self._auto_init_attempted = True
+        try:
+            self.init()
+            return True
+        except StageError:
+            return False
 
 
 # 进程级单例：server.py 与测试共用

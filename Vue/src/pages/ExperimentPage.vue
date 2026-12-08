@@ -6,11 +6,13 @@ import {
   ensureExperimentConnected,
   initStage, moveStage, stopStage, exitStage, homeStage, zeroStage,
   saveStageParams, setStageLimits, execStageScript,
+  saveSpectrometerConfig,
 } from '../lib/experiment'
 import { checkRuntime, openRuntimeDiagnostics, recheckRuntime, runtime, service } from '../lib/backend'
 import { page } from '../lib/workbench'
 
 const dllExpanded = ref(false)
+const spectrometerExpanded = ref(false)
 
 const stageDiagnostic = computed(() => runtime.report?.experiment?.stage ?? null)
 const spectrometerDiagnostic = computed(() => runtime.report?.experiment?.spectrometer ?? null)
@@ -52,6 +54,10 @@ const spectrometerBannerText = computed(() => {
   const spectrometer = spectrometerDiagnostic.value
   if (!spectrometer) return '尚未取得光谱仪检测结果，请点击「重新检测」获取只读证据。'
   return spectrometer.summary + ' ' + spectrometer.guidance
+})
+const spectrometerConfigureDll = computed(() => {
+  const spectrometer = spectrometerDiagnostic.value
+  return !!spectrometer && spectrometer.state === 'error' && !spectrometer.dll_found
 })
 
 const initTag = computed(() => (state.initialized ? '已初始化' : '未初始化'))
@@ -95,6 +101,7 @@ function onHomeY() { void runAction(undefined, () => homeStage('y')) }
 function onSetLimits() { void runAction('限位已设置', () => setStageLimits(true)) }
 function onCancelLimits() { void runAction('限位已取消', () => setStageLimits(false)) }
 function onSaveParams() { void runAction('参数已设置', () => saveStageParams()) }
+function onSaveSpectrometer() { void runAction('光谱仪 DLL 配置已保存', () => saveSpectrometerConfig()) }
 function onExec() { void runAction(undefined, () => execStageScript()) }
 function gotoSpectrumBrowser() { page.value = 'spectrum-browser' }
 
@@ -110,14 +117,26 @@ onMounted(() => {
       <div class="experiment-title">
         <h2>位移平台（DFJZH9030）</h2>
         <span class="experiment-tag" :class="state.initialized ? 'is-good' : 'is-bad'">{{ initTag }}</span>
+        <span v-if="spectrometerDiagnostic" class="experiment-tag spectrometer-tag" :class="spectrometerDiagnostic.state">
+          {{ spectrometerDiagnostic.state === 'ok' ? '光谱仪就绪' + (spectrometerDiagnostic.devices?.[0]?.serial_number ? ' (' + spectrometerDiagnostic.devices[0].serial_number + ')' : '') : spectrometerDiagnostic.state === 'warning' ? '光谱仪被占用' : '光谱仪未检出' }}
+        </span>
       </div>
       <div class="experiment-topbar-actions">
         <button type="button" class="btn sm" :aria-expanded="dllExpanded" @click="dllExpanded = !dllExpanded">
-          <AppIcon name="folder" :size="14" /> DLL 路径
+          <AppIcon name="folder" :size="14" /> 位移平台 DLL
         </button>
         <div v-if="dllExpanded" class="experiment-dll">
           <input v-model="state.dllPath" type="text" placeholder="留空自动检测 dfjzh9030dll.dll" aria-label="DLL 路径" />
           <p class="hint">可选输入 dfjzh9030dll.dll 路径，留空自动检测</p>
+          <button type="button" class="btn sm" :disabled="state.busy" @click="onSaveParams">保存并连接</button>
+        </div>
+        <button type="button" class="btn sm" :aria-expanded="spectrometerExpanded" @click="spectrometerExpanded = !spectrometerExpanded">
+          <AppIcon name="folder" :size="14" /> 光谱仪 DLL
+        </button>
+        <div v-if="spectrometerExpanded" class="experiment-dll">
+          <input v-model="state.spectrometerDllPath" type="text" placeholder="留空自动检测 avaspecx64.dll（AvaSoft 8 / SDK）" aria-label="光谱仪 DLL 路径" />
+          <p class="hint">可选输入 avaspecx64.dll 路径，留空自动检测</p>
+          <button type="button" class="btn sm" :disabled="state.busy" @click="onSaveSpectrometer">保存并检测</button>
         </div>
         <button type="button" class="btn" @click="gotoSpectrumBrowser">
           <AppIcon name="external-link" :size="15" /> 前往光谱浏览
@@ -148,6 +167,7 @@ onMounted(() => {
       </div>
       <p>{{ spectrometerBannerText }}</p>
       <div class="device-banner-actions">
+        <button v-if="spectrometerConfigureDll" type="button" class="btn" @click="spectrometerExpanded = true">配置光谱仪 DLL</button>
         <button type="button" class="btn" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
         <button type="button" class="btn" @click="openRuntimeDiagnostics">查看运行诊断</button>
       </div>
@@ -242,6 +262,10 @@ onMounted(() => {
 .experiment-title h2 { margin: 0 }
 .experiment-tag { flex: none; padding: 2px 10px; border-radius: 999px; font-size: var(--text-meta); border: 1px solid var(--border); color: var(--muted) }
 .experiment-tag.is-good { color: var(--good); border-color: color-mix(in srgb, var(--good) 40%, var(--border)); background: color-mix(in srgb, var(--good) 10%, var(--panel)) }
+.spectrometer-tag { margin-left: 2px }
+.spectrometer-tag.ok { color: var(--good); border-color: color-mix(in srgb, var(--good) 40%, var(--border)); background: color-mix(in srgb, var(--good) 10%, var(--panel)) }
+.spectrometer-tag.warning { color: var(--runtime-warning, #94600d); border-color: color-mix(in srgb, var(--runtime-warning, #94600d) 40%, var(--border)); background: color-mix(in srgb, var(--runtime-warning, #94600d) 10%, var(--panel)) }
+.spectrometer-tag.error { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, var(--border)); background: color-mix(in srgb, var(--bad) 10%, var(--panel)) }
 .experiment-topbar-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap }
 .experiment-dll { display: flex; flex-direction: column; gap: 4px; min-width: 260px }
 .experiment-dll input { width: 100% }

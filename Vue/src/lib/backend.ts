@@ -24,11 +24,24 @@ export interface ExperimentDeviceDiagnostic {
   bridge_exists?: boolean
   dll_dir?: string | null
   dll_found?: boolean
+  dll_path?: string | null
+  devices?: SpectrometerDeviceInfo[]
   last_error?: string | null
   configured?: boolean
+  user_exited?: boolean
   summary: string
   guidance: string
   evidence: string[]
+}
+export interface SpectrometerDeviceInfo {
+  serial_number: string
+  user_friendly_name: string
+  status_code: number
+  status_name: string
+  status_label: string
+  interface: string
+  available: boolean
+  in_use_by_other: boolean
 }
 export interface ExperimentDiagnostics {
   id: string
@@ -71,7 +84,7 @@ export async function connectBackend(restart = false, python?: string, preferenc
   finally { if (connecting === attempt) connecting = undefined }
 }
 // Status checks never restart a live service or alter request/task semantics.
-export function checkRuntime(full = true): Promise<void> {
+export function checkRuntime(full = true, recheck = false): Promise<void> {
   if (runtimeFlight) return runtimeFlight
   if (!service.connected || service.busy) return Promise.resolve()
   const revision = runtimeRevision, endpoint = service.endpoint, token = service.token
@@ -101,7 +114,7 @@ export function checkRuntime(full = true): Promise<void> {
       if (status.local && typeof status.local === 'object') service.capabilities = status.local as typeof service.capabilities
       if (!full) return
       try {
-        const report = await read('/diagnostics', 22000)
+        const report = await read(recheck ? '/diagnostics?recheck=1' : '/diagnostics', 22000)
         if (!current()) return
         if (report?.schema !== 1 || !report.interpreter || !Array.isArray(report.dependencies?.checks) || !report.local || !report.online) throw new Error('诊断格式不受支持')
         runtime.report = JSON.parse(safeRuntimeText(JSON.stringify(report))) as RuntimeReport
