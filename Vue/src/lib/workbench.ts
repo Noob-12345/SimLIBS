@@ -2,7 +2,7 @@ import { computed, reactive, ref } from 'vue'
 import { defaults, elementDraft, type BatchSample, type DemoTask, type JobKind, type Page, type ScanResult, type Spectrum, type TaskKind } from './model'
 import type { RandomRules } from './demo'
 import { request, spectrumResult, fromParameters } from './backend'
-export const page = ref<Page>('spectrum-browser')
+export const page = ref<Page>('experiment')
 export const settingsFocusTarget = ref<'outputDirectory' | null>(null)
 export function navigateToSettingsTarget(target: 'outputDirectory') {
   settingsFocusTarget.value = target

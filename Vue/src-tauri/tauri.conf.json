@@ -45,6 +45,7 @@
       "../backend/Linedatabase/*.md": "backend/Linedatabase/",
       "../backend/README.md": "backend/README.md",
       "../backend/stage_bridge/SimLIBS.StageBridge9030.exe": "backend/stage_bridge/SimLIBS.StageBridge9030.exe",
+      "../backend/spectrometer_bridge/SimLIBS.AvantesBridge.exe": "backend/spectrometer_bridge/SimLIBS.AvantesBridge.exe",
       "../backend/requirements.txt": "backend/requirements.txt"
     },
     "shortDescription": "SimLIBS 真实光谱工作台",

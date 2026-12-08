@@ -1,0 +1,142 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import type { ExperimentDeviceDiagnostic, SpectrometerDeviceInfo } from '../lib/backend'
+
+const props = defineProps<{ diagnostic: ExperimentDeviceDiagnostic | null; checking?: boolean }>()
+const emit = defineEmits<{ (e: 'repair'): void; (e: 'recheck'): void; (e: 'open-browser'): void }>()
+
+const state = computed(() => {
+  if (props.diagnostic) return props.diagnostic.state
+  return props.checking ? 'checking' : 'unknown'
+})
+const needsAttention = computed(() => state.value === 'error' || state.value === 'warning')
+const badgeClass = computed(() => state.value === 'ok' ? 'is-ok' : state.value === 'warning' ? 'is-warning' : state.value === 'error' ? 'is-error' : 'is-muted')
+const badgeText = computed(() => state.value === 'ok' ? '已就绪' : state.value === 'warning' ? '被占用' : state.value === 'error' ? '连接异常' : state.value === 'checking' ? '检测中…' : '未检测')
+
+const device = computed(() => (props.diagnostic?.devices?.[0] as SpectrometerDeviceInfo | undefined) ?? null)
+const serial = computed(() => device.value?.serial_number ?? '')
+const userName = computed(() => device.value?.user_friendly_name ?? '')
+const archTag = computed(() => {
+  const d = props.diagnostic
+  if (!d) return ''
+  const joined = (d.evidence ?? []).join(' ') + ' ' + (d.dll_path ?? '')
+  if (joined.indexOf('x86') >= 0 || joined.indexOf('32-bit') >= 0 || joined.indexOf('桥接') >= 0) return '32-bit 桥接'
+  if (joined.indexOf('x64') >= 0 || joined.indexOf('64-bit') >= 0 || joined.indexOf('直连') >= 0) return '64-bit 直连'
+  return ''
+})
+
+// 采集接口待下一轮接入：采集动作按钮禁用，绝不生成虚假光谱。
+const collectDisabledTitle = '硬件检测已打通，实时采集驱动待下一轮接入'
+const integrationTime = ref('1.05')
+const average = ref('1')
+const triggerMode = ref('软件内触发')
+const delayUs = ref('1.0')
+const darkBackground = ref(false)
+</script>
+
+<template>
+  <section class="spec-panel" aria-label="光谱仪采集界面">
+    <header class="spec-head">
+      <div class="spec-title">
+        <h3>光谱仪 · Avantes AvaSpec-ULS2048CL-EVO-RS</h3>
+        <span class="state-badge" :class="badgeClass">{{ badgeText }}{{ state === 'ok' && serial ? ' · SN: ' + serial : '' }}</span>
+        <span v-if="archTag" class="arch-tag">{{ archTag }}</span>
+      </div>
+      <div class="spec-actions">
+        <button v-if="needsAttention" type="button" class="btn sm" :class="state === 'error' ? 'danger' : 'warn'" @click="emit('repair')">去修复</button>
+        <button type="button" class="btn sm ghost" @click="emit('recheck')">重新检测</button>
+        <button type="button" class="btn sm ghost" @click="emit('open-browser')">打开光谱浏览</button>
+      </div>
+    </header>
+
+    <div class="spec-params-bar">
+      <label class="param">积分时间 (ms)<input v-model="integrationTime" type="text" inputmode="decimal" aria-label="积分时间" /></label>
+      <label class="param">平均次数<input v-model="average" type="text" inputmode="decimal" aria-label="平均次数" /></label>
+      <label class="param">触发模式<select v-model="triggerMode" aria-label="触发模式"><option>软件内触发</option><option>硬件外触发（LIBS 同步）</option></select></label>
+      <label class="param">触发延时 (μs)<input v-model="delayUs" type="text" inputmode="decimal" aria-label="触发延时" /></label>
+      <label class="param check"><input v-model="darkBackground" type="checkbox" />扣暗背景</label>
+      <div class="spec-actions-bar">
+        <button type="button" class="btn" disabled :title="collectDisabledTitle">采暗谱</button>
+        <button type="button" class="btn primary" disabled :title="collectDisabledTitle">单次采集</button>
+        <button type="button" class="btn" disabled :title="collectDisabledTitle">连续采集</button>
+        <button type="button" class="btn danger" disabled title="实时采集驱动待接入">停止</button>
+        <button type="button" class="btn" disabled :title="collectDisabledTitle">保存/送入光谱浏览</button>
+      </div>
+    </div>
+
+    <div class="spec-viewport">
+      <div class="spec-statusbar">
+        <span>波段范围：-- nm</span>
+        <span>像素数：2048</span>
+        <span>峰值：-- counts</span>
+        <span>饱和预警：正常</span>
+      </div>
+
+      <div class="spec-canvas">
+        <span class="axis-y">强度 Intensity (counts)</span>
+        <span class="axis-x">波长 λ (nm)</span>
+
+        <div v-if="state === 'error' && diagnostic" class="canvas-state is-error" role="alert">
+          <strong>光谱仪连接异常</strong>
+          <p>{{ diagnostic.summary }}</p>
+          <p class="hint">{{ diagnostic.guidance }}</p>
+          <button type="button" class="btn danger" @click="emit('repair')">查看详情并修复驱动</button>
+        </div>
+        <div v-else-if="state === 'warning' && diagnostic" class="canvas-state is-warning">
+          <strong>光谱仪被占用</strong>
+          <p>{{ diagnostic.summary }}</p>
+          <div class="canvas-actions">
+            <button type="button" class="btn warn" @click="emit('repair')">去修复</button>
+            <button type="button" class="btn ghost" @click="emit('recheck')">重新检测</button>
+          </div>
+        </div>
+        <div v-else-if="state === 'ok' && diagnostic" class="canvas-state is-ok">
+          <strong>设备已就绪，等待采集驱动接入</strong>
+          <p>序列号 {{ serial || '未知' }}{{ userName ? ' · ' + userName : '' }} 已完成硬件检测。</p>
+          <p class="hint">当前采集参数：积分 {{ integrationTime }} ms · 平均 {{ average }} 次 · {{ triggerMode }} · 延时 {{ delayUs }} μs{{ darkBackground ? ' · 扣暗背景' : '' }}。接入采集驱动后即可实时出谱。</p>
+        </div>
+        <div v-else class="canvas-state is-idle">
+          <template v-if="state === 'checking'">正在检测光谱仪连接…</template>
+          <template v-else>等待光谱仪检测结果</template>
+        </div>
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.spec-panel { --runtime-warning: #94600d; display: flex; flex-direction: column; gap: 10px; min-height: 0; flex: 1 1 auto }
+:global(:root[data-theme=dark] .spec-panel) { --runtime-warning: #efbe66 }
+.spec-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap }
+.spec-title { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap }
+.spec-title h3 { margin: 0; font-size: var(--text-body) }
+.state-badge { flex: none; padding: 2px 9px; border-radius: 999px; font-size: var(--text-aux); border: 1px solid var(--border); color: var(--muted); white-space: nowrap }
+.state-badge.is-ok { color: var(--good); border-color: color-mix(in srgb, var(--good) 45%, var(--border)); background: color-mix(in srgb, var(--good) 10%, var(--panel)) }
+.state-badge.is-warning { color: var(--runtime-warning); border-color: color-mix(in srgb, var(--runtime-warning) 45%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 10%, var(--panel)) }
+.state-badge.is-error { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--border)); background: color-mix(in srgb, var(--bad) 10%, var(--panel)) }
+.state-badge.is-muted { color: var(--muted) }
+.arch-tag { flex: none; padding: 2px 8px; border-radius: 6px; font-size: var(--text-aux); border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--border)); color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--panel)) }
+.spec-actions, .spec-actions-bar { display: flex; gap: 6px; flex-wrap: wrap }
+.btn.warn { color: var(--runtime-warning); border-color: color-mix(in srgb, var(--runtime-warning) 45%, var(--border)) }
+.btn.ghost { border-color: var(--border); color: var(--muted) }
+.spec-params-bar { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) auto auto; gap: 8px; align-items: end; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft) }
+.param { display: flex; flex-direction: column; gap: 3px; font-size: var(--text-aux); color: var(--muted) }
+.param input, .param select { min-height: 30px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-meta) }
+.param.check { flex-direction: row; align-items: center; gap: 6px; padding-bottom: 6px }
+.spec-viewport { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 420px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); overflow: hidden }
+.spec-statusbar { display: flex; gap: 14px; flex-wrap: wrap; padding: 7px 12px; border-bottom: 1px solid var(--border); background: var(--panel-soft); font-size: var(--text-aux); color: var(--muted) }
+.spec-canvas { position: relative; flex: 1 1 auto; min-height: 0; background-color: var(--panel-soft); background-image: repeating-linear-gradient(to right, color-mix(in srgb, var(--border) 55%, transparent) 0 1px, transparent 1px 20%), repeating-linear-gradient(to bottom, color-mix(in srgb, var(--border) 55%, transparent) 0 1px, transparent 1px 16.66%) }
+.axis-y { position: absolute; top: 8px; left: 10px; font-size: var(--text-aux); color: var(--faint) }
+.axis-x { position: absolute; bottom: 8px; right: 10px; font-size: var(--text-aux); color: var(--faint) }
+.canvas-state { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 16px; text-align: center; background: color-mix(in srgb, var(--panel) 82%, transparent) }
+.canvas-state strong { font-size: var(--text-body) }
+.canvas-state p { margin: 0; font-size: var(--text-meta); color: var(--muted); max-width: 520px; overflow-wrap: anywhere }
+.canvas-state.is-error { background: color-mix(in srgb, var(--bad) 12%, var(--panel)) }
+.canvas-state.is-error strong { color: var(--bad) }
+.canvas-state.is-warning { background: color-mix(in srgb, var(--runtime-warning) 10%, var(--panel)) }
+.canvas-state.is-warning strong { color: var(--runtime-warning) }
+.canvas-state.is-ok strong { color: var(--good) }
+.canvas-actions { display: flex; gap: 8px; margin-top: 4px }
+@media (max-width: 1080px) { .spec-params-bar { grid-template-columns: repeat(2, minmax(0, 1fr)) } .spec-actions-bar { grid-column: 1 / -1 } }
+@media (max-width: 640px) { .spec-params-bar { grid-template-columns: 1fr } }
+</style>

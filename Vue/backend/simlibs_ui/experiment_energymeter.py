@@ -1,0 +1,452 @@
+"""Thorlabs PM100USB + ES220C 能量计连接检测模块。
+
+职责（只读）：
+  - EnergyMeterConfig：dll_path 配置持久化（energymeter_config.json）；
+  - read_pe_machine：PE 头位数识别（x64/x86）；
+  - resolve_thorlabs_dll：按优先级解析 64 位 TLPMX_64.dll，识别 32 位误配；
+  - probe_thorlabs_dll_inprocess：ctypes 只读枚举（TLPM_findRsrc →
+    TLPM_getRsrcName → TLPM_getRsrcInfo → TLPM_init → TLPM_getSensorInfo →
+    TLPM_close，finally 必释放，绝不锁死硬件）；
+  - run_thorlabs_probe_subprocess：受限子进程隔离探针（原生 DLL 崩溃不拖垮 server.py）；
+  - probe_thorlabs_energymeter：统一诊断入口，输出与运行诊断兼容的证据字典。
+
+安全约定：枚举全程只读；init 使用 IDQuery=False、resetDevice=False；
+子进程带超时；任何异常都被收敛为证据文本。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import struct
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+from simlibs_ui.experiment_stage import default_data_dir
+
+# PE Machine 字段
+PE_MACHINE_X64 = 0x8664
+PE_MACHINE_X86 = 0x014C
+
+# IVI TLPM 传感器类型常量映射
+SENSOR_TYPE_INFO = {
+    0x0: ('NO_SENSOR', '未接探头'),
+    0x1: ('PD_SINGLE', '光电二极管功率探头'),
+    0x2: ('THERMO', '热电堆功率探头'),
+    0x3: ('PYRO', '热释电脉冲能量探头'),
+}
+UNKNOWN_SENSOR_TYPE = ('UNKNOWN', '未知传感器类型')
+
+# 常见安装与实验目录（未显式配置时按序探测）
+COMMON_DLL_DIRS = [
+    r'C:\Program Files\IVI Foundation\VISA\Win64\Bin',
+    r'C:\Program Files\Thorlabs\Optical Power Monitor',
+    r'C:\Program Files (x86)\Thorlabs\Optical Power Monitor',
+    r'C:\Program Files (x86)\IVI Foundation\VISA\WinNT\Bin',
+    r'D:\LIBS\能量计',
+    r'D:\LIBS\Thorlabs',
+    r'D:\LIBS',
+]
+
+# 64 位优先，其次 32 位；仅用于目录扫描与位数判断
+DLL_NAME_PRIORITY = ('TLPMX_64.dll', 'TLPM_64.dll', 'TLPMX_32.dll', 'TLPM_32.dll')
+
+
+class EnergyMeterConfig:
+    """能量计 dll_path 配置（线程安全，持久化到 energymeter_config.json）。"""
+
+    def __init__(self, data_dir=None):
+        self._lock = threading.RLock()
+        base = Path(data_dir) if data_dir is not None else default_data_dir()
+        self._path = base / 'energymeter_config.json'
+        self._dll_path = None
+        self._load()
+
+    def _load(self):
+        try:
+            if self._path.is_file():
+                payload = json.loads(self._path.read_text(encoding='utf-8'))
+                if isinstance(payload, dict):
+                    value = payload.get('dll_path')
+                    if isinstance(value, str):
+                        self._dll_path = value or None
+        except (OSError, ValueError, TypeError):
+            self._dll_path = None
+
+    def _save(self):
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._path.write_text(
+                json.dumps({'dll_path': self._dll_path}, ensure_ascii=False, indent=2),
+                encoding='utf-8')
+        except OSError:
+            pass
+
+    def get_config(self):
+        with self._lock:
+            return {'dll_path': self._dll_path}
+
+    def set_dll_path(self, dll_path):
+        value = dll_path.strip() if isinstance(dll_path, str) else ''
+        with self._lock:
+            self._dll_path = value or None
+            self._save()
+        return self.get_config()
+
+
+ENERGYMETER_CONFIG = EnergyMeterConfig()
+
+
+def read_pe_machine(path):
+    """读取 PE 头 Machine 字段：0x8664=x64，0x014C=x86；非 PE 返回 None。"""
+    try:
+        with open(path, 'rb') as handle:
+            header = handle.read(0x40)
+    except OSError:
+        return None
+    if len(header) < 0x40 or header[:2] != b'MZ':
+        return None
+    try:
+        e_lfanew = struct.unpack_from('<I', header, 0x3C)[0]
+        with open(path, 'rb') as handle:
+            handle.seek(e_lfanew)
+            if handle.read(4) != b'PE\x00\x00':
+                return None
+            return struct.unpack('<H', handle.read(2))[0]
+    except (OSError, struct.error, IndexError):
+        return None
+
+
+def _text(value):
+    """把 ctypes 字符缓冲或任意文本值解码为去除 NUL 的字符串。"""
+    if value is None:
+        return ''
+    if isinstance(value, bytes):
+        return value.decode('utf-8', 'replace').split('\x00', 1)[0].strip()
+    return str(value).strip()
+
+
+def _dll_candidates(dll_path=None):
+    """按优先级收集候选 DLL；返回 (candidates, configured_missing)。"""
+    env = os.environ.get('SIMLIBS_ENERGYMETER_DLL') or os.environ.get('SIMLIBS_ENERGYMETER_DRIVER')
+    explicit = str(dll_path).strip() if dll_path else (str(env).strip() if env else '')
+    if explicit:
+        path = Path(explicit)
+        if path.is_file():
+            return [path], False
+        if path.is_dir():
+            found = []
+            for name in DLL_NAME_PRIORITY:
+                candidate = path / name
+                if candidate.is_file():
+                    found.append(candidate)
+            return found, False
+        return [path], True  # 显式配置但路径不存在
+
+    candidates = []
+    for entry in COMMON_DLL_DIRS:
+        base = Path(entry)
+        if not base.is_dir():
+            continue
+        for name in DLL_NAME_PRIORITY:
+            candidate = base / name
+            if candidate.is_file():
+                candidates.append(candidate)
+    # TLPMX_64 优先于 TLPM_64，再保持目录顺序
+    candidates.sort(key=lambda item: (DLL_NAME_PRIORITY.index(item.name), str(item.parent)))
+    return candidates, False
+
+
+def resolve_thorlabs_dll(dll_path=None):
+    """解析 64 位 Thorlabs OPM DLL；识别 32 位误配与显式配置缺失。"""
+    candidates, configured_missing = _dll_candidates(dll_path)
+    summary = {
+        'dll_path': str(candidates[0]) if candidates else None,
+        'found': False,
+        'configured_missing': configured_missing,
+        'arch_mismatch': False,
+        'candidates': [str(item) for item in candidates],
+    }
+    if configured_missing:
+        return summary
+    for candidate in candidates:
+        if read_pe_machine(candidate) == PE_MACHINE_X64:
+            summary.update(dll_path=str(candidate), found=True)
+            return summary
+    if any(read_pe_machine(candidate) == PE_MACHINE_X86 for candidate in candidates):
+        summary['arch_mismatch'] = True
+    return summary
+
+
+def _sensor_type_fields(sensor_type, sensor_flags, sensor_name):
+    """根据传感器类型、常量标记与探头名判定能量探头。"""
+    try:
+        type_value = int(sensor_type)
+    except (TypeError, ValueError):
+        type_value = 0
+    try:
+        flags_value = int(sensor_flags) & 0xFFFF
+    except (TypeError, ValueError):
+        flags_value = 0
+    sensor_type_name, sensor_type_label = SENSOR_TYPE_INFO.get(type_value, UNKNOWN_SENSOR_TYPE)
+    is_energy_sensor = (
+        type_value == 0x3
+        or bool(flags_value & 0x02)
+        or 'ES' in _text(sensor_name).upper()
+    )
+    return type_value, sensor_type_name, sensor_type_label, is_energy_sensor
+
+
+def probe_thorlabs_dll_inprocess(dll_path, loader=None):
+    """加载 Thorlabs OPM DLL 并只读枚举资源；finally 中必释放已打开会话。"""
+    lib = None
+    added_dir = None
+    try:
+        if loader is None:
+            parent = Path(dll_path).parent
+            try:
+                added_dir = os.add_dll_directory(str(parent))
+            except (AttributeError, OSError):
+                added_dir = None
+            lib = ctypes.CDLL(str(dll_path))
+        else:
+            lib = loader(str(dll_path))
+
+        prefix = 'TLPMX_' if hasattr(lib, 'TLPMX_findRsrc') else 'TLPM_'
+        find_rsrc = getattr(lib, prefix + 'findRsrc')
+        get_rsrc_name = getattr(lib, prefix + 'getRsrcName')
+        get_rsrc_info = getattr(lib, prefix + 'getRsrcInfo')
+        init = getattr(lib, prefix + 'init')
+        get_sensor_info = getattr(lib, prefix + 'getSensorInfo')
+        close = getattr(lib, prefix + 'close')
+        if not all(callable(func) for func in
+                   (find_rsrc, get_rsrc_name, get_rsrc_info, init, get_sensor_info, close)):
+            return {'devices': [], 'error': f'DLL 缺少 {prefix} 导出函数'}
+
+        find_rsrc.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+        find_rsrc.restype = ctypes.c_int32
+        get_rsrc_name.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        get_rsrc_name.restype = ctypes.c_int32
+        get_rsrc_info.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                                  ctypes.c_void_p, ctypes.c_void_p,
+                                  ctypes.POINTER(ctypes.c_int16)]
+        get_rsrc_info.restype = ctypes.c_int32
+        init.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16,
+                         ctypes.POINTER(ctypes.c_uint32)]
+        init.restype = ctypes.c_int32
+        get_sensor_info.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p,
+                                    ctypes.c_void_p, ctypes.POINTER(ctypes.c_int16),
+                                    ctypes.POINTER(ctypes.c_int16), ctypes.POINTER(ctypes.c_int16)]
+        get_sensor_info.restype = ctypes.c_int32
+        close.argtypes = [ctypes.c_uint32]
+        close.restype = ctypes.c_int32
+
+        count = ctypes.c_uint32(0)
+        status = find_rsrc(ctypes.c_uint32(0), ctypes.byref(count))
+        if status < 0:
+            return {'devices': [], 'error': f'{prefix}findRsrc 返回错误码 {status}'}
+
+        devices = []
+        for index in range(count.value):
+            resource_buf = ctypes.create_string_buffer(512)
+            model_buf = ctypes.create_string_buffer(256)
+            serial_buf = ctypes.create_string_buffer(256)
+            manufacturer_buf = ctypes.create_string_buffer(256)
+            get_rsrc_name(ctypes.c_uint32(0), ctypes.c_uint32(index), resource_buf)
+            available_flag = ctypes.c_int16(0)
+            get_rsrc_info(ctypes.c_uint32(0), ctypes.c_uint32(index), model_buf, serial_buf,
+                          manufacturer_buf, ctypes.byref(available_flag))
+
+            available = available_flag.value != 0
+            in_use_by_other = not available
+            device = {
+                'resource_name': _text(resource_buf.value),
+                'model_name': _text(model_buf.value),
+                'serial_number': _text(serial_buf.value),
+                'manufacturer': _text(manufacturer_buf.value),
+                'available': available,
+                'in_use_by_other': in_use_by_other,
+                'sensor_name': None,
+                'sensor_serial': None,
+                'sensor_type': None,
+                'sensor_type_label': None,
+                'is_energy_sensor': False,
+                'status_label': '被其他程序占用（如 Thorlabs OPM）' if in_use_by_other else '空闲可用',
+            }
+
+            if available:
+                init_status = -1
+                session = ctypes.c_uint32(0)
+                try:
+                    init_status = init(resource_buf, ctypes.c_uint16(0), ctypes.c_uint16(0),
+                                      ctypes.byref(session))
+                    if init_status < 0:
+                        device['status_label'] = f'初始化失败（{init_status}）'
+                    else:
+                        sensor_name_buf = ctypes.create_string_buffer(256)
+                        sensor_serial_buf = ctypes.create_string_buffer(256)
+                        sensor_message_buf = ctypes.create_string_buffer(256)
+                        sensor_type = ctypes.c_int16(0)
+                        sensor_subtype = ctypes.c_int16(0)
+                        sensor_flags = ctypes.c_int16(0)
+                        get_sensor_info(session, sensor_name_buf, sensor_serial_buf,
+                                        sensor_message_buf, ctypes.byref(sensor_type),
+                                        ctypes.byref(sensor_subtype), ctypes.byref(sensor_flags))
+                        sensor_name = _text(sensor_name_buf.value)
+                        sensor_serial = _text(sensor_serial_buf.value)
+                        type_value, type_name, type_label, is_energy = _sensor_type_fields(
+                            sensor_type.value, sensor_flags.value, sensor_name)
+                        device.update({
+                            'sensor_name': sensor_name,
+                            'sensor_serial': sensor_serial,
+                            'sensor_type': type_value,
+                            'sensor_type_label': type_label,
+                            'is_energy_sensor': is_energy,
+                            'status_label': '空闲可用',
+                        })
+                except Exception as error:
+                    device['status_label'] = f'探头信息读取异常：{type(error).__name__}'
+                finally:
+                    if init_status >= 0:
+                        close(session)
+            devices.append(device)
+
+        return {'devices': devices, 'error': None}
+    finally:
+        if added_dir is not None and hasattr(added_dir, 'close'):
+            try:
+                added_dir.close()
+            except Exception:
+                pass
+
+
+def run_thorlabs_probe_subprocess(dll_path, runner=subprocess.run, timeout=8):
+    """受限子进程隔离探针：原生 DLL 崩溃不会拖垮 server.py。"""
+    command = [sys.executable, '-B', str(Path(__file__).resolve()), '--probe', str(dll_path)]
+    try:
+        completed = runner(command, capture_output=True, text=True, encoding='utf-8',
+                          timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'error': '探测子进程超时（可能 DLL 初始化阻塞）', 'devices': []}
+    except Exception as error:
+        return {'ok': False, 'error': f'探测子进程启动失败：{type(error).__name__}', 'devices': []}
+    if getattr(completed, 'returncode', 1) != 0:
+        detail = str(getattr(completed, 'stderr', '') or '').strip()
+        return {'ok': False, 'error': f'探测子进程退出码非零：{detail[:200] or "无输出"}', 'devices': []}
+    try:
+        payload = json.loads(str(getattr(completed, 'stdout', '') or ''))
+    except (ValueError, TypeError):
+        return {'ok': False, 'error': '探测子进程输出无法解析', 'devices': []}
+    if not isinstance(payload, dict):
+        return {'ok': False, 'error': '探测子进程输出格式错误', 'devices': []}
+    return {'ok': True, 'error': payload.get('error'), 'devices': payload.get('devices') or []}
+
+
+def _available_devices(devices):
+    return [item for item in devices if item.get('available')]
+
+
+def _no_probe_hint(device):
+    if device.get('sensor_name'):
+        return ''
+    return '未识别到探头，请确认 ES220C 已连接'
+
+
+def probe_thorlabs_energymeter(config=None, runner=subprocess.run):
+    """Thorlabs 能量计统一诊断入口（只读，子进程隔离）。"""
+    cfg = config if config is not None else ENERGYMETER_CONFIG.get_config()
+    resolved = resolve_thorlabs_dll(cfg.get('dll_path'))
+    dll_path = resolved.get('dll_path')
+    evidence = [
+        f"驱动解析：{'找到 64 位 Thorlabs OPM DLL' if resolved['found'] else '未找到 64 位 Thorlabs OPM DLL'}",
+        f"候选路径：{'；'.join(resolved['candidates']) or '（无）'}",
+    ]
+
+    if resolved['configured_missing']:
+        return {
+            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'error',
+            'ready': False, 'configured': True, 'driver': 'none', 'dll_path': cfg.get('dll_path'),
+            'dll_found': False, 'devices': [], 'summary': '能量计驱动配置路径不存在',
+            'guidance': '请修正已配置的 TLPMX_64.dll/TLPM_64.dll 路径，或清空配置回到自动检测。',
+            'evidence': evidence + [f"配置路径不存在：{cfg.get('dll_path')}"],
+        }
+    if resolved['arch_mismatch']:
+        return {
+            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'error',
+            'ready': False, 'configured': True, 'driver': 'none', 'dll_path': cfg.get('dll_path'),
+            'dll_found': False, 'devices': [], 'summary': '检测到 32 位 Thorlabs OPM DLL，与 64 位后端不匹配',
+            'guidance': '当前后端为 64 位 Python，请改选 64 位 TLPMX_64.dll 或 TLPM_64.dll。',
+            'evidence': evidence + ['PE Machine=0x014C（x86），需要 0x8664（x64）'],
+        }
+    if not resolved['found']:
+        return {
+            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'error',
+            'ready': False, 'configured': False, 'driver': 'none', 'dll_path': None,
+            'dll_found': False, 'devices': [], 'summary': '未检测到 64 位 Thorlabs OPM DLL',
+            'guidance': '请安装 Thorlabs Optical Power Monitor 驱动/SDK，或在实验页填写 TLPMX_64.dll 的完整路径。',
+            'evidence': evidence,
+        }
+
+    result = run_thorlabs_probe_subprocess(dll_path, runner=runner)
+    result_devices = result.get('devices') or []
+    if not result.get('ok') or result.get('error'):
+        return {
+            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'error',
+            'ready': False, 'configured': bool(cfg.get('dll_path')), 'driver': str(dll_path),
+            'dll_path': str(dll_path), 'dll_found': True, 'devices': result_devices,
+            'summary': f'Thorlabs 驱动加载/枚举失败：{result.get("error") or "未知原因"}',
+            'guidance': '请确认 DLL 未被占用、依赖 DLL 齐全，且无其他程序（如 Thorlabs OPM）独占设备。',
+            'evidence': evidence + [f'子进程探测失败：{result.get("error")}'],
+        }
+    if not result_devices:
+        return {
+            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'error',
+            'ready': False, 'configured': bool(cfg.get('dll_path')), 'driver': str(dll_path),
+            'dll_path': str(dll_path), 'dll_found': True, 'devices': [],
+            'summary': 'Thorlabs 驱动已就绪，但未检测到已连接的能量计',
+            'guidance': '请确认 PM100USB 已通过 USB 连接且驱动识别成功；本检测为只读。',
+            'evidence': evidence + ['枚举到 0 台设备'],
+        }
+
+    available = _available_devices(result_devices)
+    first = available[0] if available else result_devices[0]
+    model = first.get('model_name') or 'Thorlabs PM100USB'
+    serial = first.get('serial_number') or '未知序列号'
+    if available:
+        probe_name = first.get('sensor_name') or '未识别探头'
+        hint = _no_probe_hint(first)
+        summary = f'已检测到 {model}（序列号 {serial}，探头 {probe_name}，可用）'
+        if hint:
+            summary += f'；{hint}'
+        return {
+            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'ok',
+            'ready': True, 'configured': bool(cfg.get('dll_path')), 'driver': str(dll_path),
+            'dll_path': str(dll_path), 'dll_found': True, 'devices': result_devices,
+            'summary': summary,
+            'guidance': '能量计连接正常；采集会话请在实验流程中按需打开，本检测不占用设备。',
+            'evidence': evidence + [f'可用设备 {len(available)} 台：{serial}'],
+        }
+
+    serials = '、'.join(item.get('serial_number') or '未知序列号' for item in result_devices)
+    return {
+        'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'warning',
+        'ready': False, 'configured': bool(cfg.get('dll_path')), 'driver': str(dll_path),
+        'dll_path': str(dll_path), 'dll_found': True, 'devices': result_devices,
+        'summary': f'已检测到 {model}（序列号 {serials}），当前被其他程序占用（如 Thorlabs OPM）',
+        'guidance': '请关闭占用能量计的其他程序（如 Thorlabs OPM）后重新检测；本次检测为只读。',
+        'evidence': evidence + [f'检测到设备 {len(result_devices)} 台，但均不可用'],
+    }
+
+
+if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] == '--probe':
+    sys.stdout.reconfigure(encoding='utf-8')
+    dll = Path(sys.argv[2])
+    try:
+        payload = probe_thorlabs_dll_inprocess(dll)
+    except Exception as error:
+        print(json.dumps({'error': f'{type(error).__name__}: {error}', 'devices': []}, ensure_ascii=False))
+        sys.exit(1)
+    print(json.dumps(payload, ensure_ascii=False))

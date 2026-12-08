@@ -28,21 +28,34 @@ const experimentState = computed<RuntimeState>(() => {
   return busy.value ? 'checking' : 'unknown'
 })
 interface RuntimeLight { id: string; label: string; state: RuntimeState; text: string; title?: string }
+function deviceFriendlyName(item: any): string { return String(item?.user_friendly_name || '未命名') }
+function deviceStatusName(item: any): string { return String(item?.status_label || item?.status_name || '') }
 const experimentLight = computed<RuntimeLight>(() => {
   const stage = runtime.report?.experiment?.stage
   const spec = runtime.report?.experiment?.spectrometer
-  if (!stage || !spec) return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: busy.value ? '检查中' : '未检测' }
-  if (stage.state === 'ok' && spec.state === 'ok') return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: '正常' }
-  if (stage.state === 'ok' && spec.state !== 'ok') {
+  const em = runtime.report?.experiment?.energymeter
+  if (!stage || !spec || !em) return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: busy.value ? '检查中' : '未检测' }
+  if (stage.state === 'ok' && spec.state === 'ok' && em.state === 'ok') return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: '正常' }
+  const failed: Array<{ name: string; text: string }> = []
+  if (stage.state !== 'ok') {
+    failed.push({ name: '位移平台', text: stage.user_exited ? '已退出' : '连接失败' })
+  }
+  if (spec.state !== 'ok') {
     const occupied = (spec.devices ?? []).some((d) => d.in_use_by_other)
-    return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: occupied ? '光谱仪被占用' : '光谱仪连接失败' }
+    failed.push({ name: '光谱仪', text: occupied ? '被占用' : '连接失败' })
   }
-  if (spec.state === 'ok' && stage.state !== 'ok') {
-    return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: stage.user_exited ? '位移平台已退出' : '位移平台连接失败' }
+  if (em.state !== 'ok') {
+    const occupied = (em.devices ?? []).some((d) => d.in_use_by_other)
+    failed.push({ name: '能量计', text: occupied ? '被占用' : '连接失败' })
   }
-  if (stage.user_exited) return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: '光谱仪连接失败', title: '位移平台已退出、光谱仪连接失败' }
-  const occupied = (spec.devices ?? []).some((d) => d.in_use_by_other)
-  return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: '平台/光谱仪未连', title: ['位移平台连接失败', occupied ? '光谱仪被占用' : '光谱仪连接失败'].join('、') }
+  if (failed.length === 1) {
+    const f = failed[0]
+    return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: f.text === '被占用' ? f.name + '被占用' : (f.name === '位移平台' && stage.user_exited ? '位移平台已退出' : f.name + '连接失败') }
+  }
+  const hasOccupiedOrExited = failed.some(f => f.text === '被占用' || (f.name === '位移平台' && stage.user_exited))
+  const shortText = failed.length + '项硬件' + (hasOccupiedOrExited ? '异常' : '未连')
+  const titleParts = failed.map(f => f.text === '被占用' ? f.name + '被占用' : (f.name === '位移平台' && stage.user_exited ? '位移平台已退出' : f.name + '连接失败'))
+  return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: shortText, title: titleParts.join('、') }
 })
 const lights = computed<RuntimeLight[]>(() => [
   { id: 'connection', label: '后端连接', state: connection.value, text: stateText[connection.value] },
@@ -126,7 +139,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); window.removeEventList
                 <p v-if="runtime.report.experiment.spectrometer.dll_path" class="runtime-path hint">驱动 DLL：{{ runtime.report.experiment.spectrometer.dll_path }}</p>
                 <p v-if="runtime.report.experiment.spectrometer.devices && runtime.report.experiment.spectrometer.devices.length" class="runtime-evidence">
                   <span v-for="item in runtime.report.experiment.spectrometer.devices" :key="item.serial_number">
-                    序列号 {{ item.serial_number || '未知' }} · {{ item.user_friendly_name || '未命名' }} · {{ item.status_label || item.status_name }}{{ item.in_use_by_other ? '（被其他程序占用）' : '' }}
+                    序列号 {{ item.serial_number || '未知' }} · {{ deviceFriendlyName(item) }} · {{ deviceStatusName(item) }}{{ item.in_use_by_other ? '（被其他程序占用）' : '' }}
                   </span>
                 </p>
                 <ul v-if="runtime.report.experiment.spectrometer.evidence.length" class="runtime-evidence"><li v-for="item in runtime.report.experiment.spectrometer.evidence" :key="item">{{ item }}</li></ul>

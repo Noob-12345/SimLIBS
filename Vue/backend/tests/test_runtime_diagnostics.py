@@ -9,6 +9,7 @@ import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -220,6 +221,119 @@ class SpectrometerEvidenceTests(unittest.TestCase):
         self.assertEqual(evidence['driver'], 'injected')
 
 
+
+
+class EnergyMeterEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self._environ = dict(os.environ)
+        for key in ('SIMLIBS_ENERGYMETER_DLL', 'SIMLIBS_ENERGYMETER_DRIVER'):
+            os.environ.pop(key, None)
+        self.addCleanup(self._restore_environ)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dll = Path(self._tmp.name) / 'TLPMX_64.dll'
+        self.dll.write_bytes(b'dll')
+
+    def _restore_environ(self):
+        os.environ.clear()
+        os.environ.update(self._environ)
+
+    def fake_probe(self, **overrides):
+        payload = dict(state='warning', ready=False, configured=False, driver='none',
+                       dll_path=None, dll_found=False, devices=[],
+                       name='能量计（Thorlabs PM100USB）', summary='Thorlabs 探测占位',
+                       guidance='无', evidence=['占位证据'])
+        payload.update(overrides)
+        return payload
+
+    def test_default_probe_delegates_to_thorlabs(self):
+        fake = self.fake_probe(state='ok', ready=True, configured=True,
+                              driver=str(self.dll), dll_path=str(self.dll),
+                              dll_found=True,
+                              devices=[{'resource_name': 'USB0::PM100USB', 'model_name': 'PM100USB',
+                                        'serial_number': 'SN123', 'manufacturer': 'Thorlabs',
+                                        'available': True, 'in_use_by_other': False,
+                                        'sensor_name': 'ES220C', 'sensor_serial': 'ES-123',
+                                        'sensor_type': 3, 'sensor_type_label': '热释电脉冲量探头',
+                                        'is_energy_sensor': True, 'status_label': '空闲可用'}])
+        with patch.object(rd.experiment_energymeter, 'probe_thorlabs_energymeter', return_value=fake):
+            evidence = rd.energymeter_evidence()
+        self.assertEqual(evidence['state'], 'ok')
+        self.assertTrue(evidence['ready'])
+        self.assertEqual(evidence['name'], '能量计（Thorlabs PM100USB）')
+        self.assertEqual(evidence['dll_path'], str(self.dll))
+        self.assertTrue(evidence['dll_found'])
+        self.assertEqual(evidence['devices'][0]['serial_number'], 'SN123')
+
+    def test_default_probe_error_state(self):
+        fake = self.fake_probe(state='error', ready=False, configured=True,
+                               driver='none', dll_path='/missing/TLPMX_64.dll',
+                               dll_found=False, summary='能量计驱动配置路径不存在')
+        with patch.object(rd.experiment_energymeter, 'probe_thorlabs_energymeter', return_value=fake):
+            evidence = rd.default_energymeter_probe()
+            evidence = rd.energymeter_evidence()
+        self.assertEqual(evidence['state'], 'error')
+        self.assertEqual(evidence['dll_path'], '/missing/TLPMX_64.dll')
+
+    def test_registered_probe_ok(self):
+        rd.register_energymeter_probe(lambda: dict(state='ok', ready=True, configured=True,
+                                                  driver='custom', summary='自定义探针正常',
+                                                  guidance='无', evidence=['ok']))
+        try:
+            evidence = rd.energymeter_evidence()
+        finally:
+            rd.register_energymeter_probe(None)
+        self.assertEqual(evidence['state'], 'ok')
+        self.assertEqual(evidence['summary'], '自定义探针正常')
+
+    def test_registered_probe_error(self):
+        rd.register_energymeter_probe(lambda: dict(state='error', ready=False, configured=False,
+                                                  driver='custom', summary='自定义探针异常',
+                                                  guidance='无', evidence=['err']))
+        try:
+            evidence = rd.energymeter_evidence()
+        finally:
+            rd.register_energymeter_probe(None)
+        self.assertEqual(evidence['state'], 'error')
+
+    def test_probe_exception_is_contained(self):
+        def boom():
+            raise RuntimeError('探针内部故障 token=secret-value')
+        rd.register_energymeter_probe(boom)
+        try:
+            evidence = rd.energymeter_evidence()
+        finally:
+            rd.register_energymeter_probe(None)
+        self.assertEqual(evidence['state'], 'error')
+        self.assertIn('探针内部故障', evidence['evidence'][0])
+        self.assertNotIn('secret-value', evidence['evidence'][0])
+
+    def test_injected_probe_parameter(self):
+        evidence = rd.energymeter_evidence(lambda: dict(state='ok', ready=True, configured=True,
+                                                      driver='injected', summary='注入探针',
+                                                      guidance='无', evidence=[]))
+        self.assertEqual(evidence['state'], 'ok')
+        self.assertEqual(evidence['driver'], 'injected')
+
+    def test_device_types_preserved(self):
+        fake = self.fake_probe(state='ok', ready=True, configured=True,
+                              driver='x', dll_path='x', dll_found=True,
+                              devices=[{'resource_name': 'USB0', 'model_name': 'PM100USB',
+                                        'serial_number': 'SN1', 'manufacturer': 'Thorlabs',
+                                        'available': True, 'in_use_by_other': False,
+                                        'sensor_name': None, 'sensor_serial': None,
+                                        'sensor_type': None, 'sensor_type_label': None,
+                                        'is_energy_sensor': True, 'status_label': '空闲'}])
+        with patch.object(rd.experiment_energymeter, 'probe_thorlabs_energymeter', return_value=fake):
+            evidence = rd.energymeter_evidence()
+        dev = evidence['devices'][0]
+        self.assertIs(dev['in_use_by_other'], False)
+        self.assertIs(dev['available'], True)
+        self.assertIsNone(dev['sensor_name'])
+        self.assertIsNone(dev['sensor_type'])
+        self.assertIs(dev['is_energy_sensor'], True)
+
+
 class ExperimentEvidenceTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -231,15 +345,15 @@ class ExperimentEvidenceTests(unittest.TestCase):
         stage = make_manager(mock=True, data_dir=self._tmp.name)
         stage.init()
         self.addCleanup(stage.shutdown)
-        evidence = rd.experiment_evidence(stage_manager=stage, spectrometer_probe=ok_probe)
+        evidence = rd.experiment_evidence(stage_manager=stage, spectrometer_probe=ok_probe, energymeter_probe=ok_probe)
         self.assertEqual(evidence['state'], 'ok')
-        self.assertEqual(evidence['summary'], '位移平台正常 · 光谱仪正常')
+        self.assertEqual(evidence['summary'], '位移平台正常 · 光谱仪正常 · 能量计正常')
 
     def test_stage_error_wins(self):
         stage = make_manager(mock=False, exe_path=self.exe, data_dir=self._tmp.name,
                              initialized=False, dll_path=None, last_error=None)
         with patch.object(rd, 'resolve_dll_dir', side_effect=StageError('未找到')):
-            evidence = rd.experiment_evidence(stage_manager=stage, spectrometer_probe=ok_probe)
+            evidence = rd.experiment_evidence(stage_manager=stage, spectrometer_probe=ok_probe, energymeter_probe=ok_probe)
         self.assertEqual(evidence['state'], 'error')
         self.assertEqual(evidence['stage']['state'], 'error')
         self.assertEqual(evidence['spectrometer']['state'], 'ok')
@@ -251,9 +365,12 @@ class ExperimentEvidenceTests(unittest.TestCase):
         warning_probe = lambda: dict(state='warning', ready=False, configured=False,
                                     driver='none', dll_path=None, dll_found=False, devices=[],
                                     summary='光谱仪未就绪', guidance='', evidence=[])
-        evidence = rd.experiment_evidence(stage_manager=stage, spectrometer_probe=warning_probe)
+        energymeter_probe = lambda: dict(state='ok', ready=True, configured=True,
+                                        driver='none', dll_path=None, dll_found=False, devices=[],
+                                        summary='能量计正常', guidance='', evidence=[])
+        evidence = rd.experiment_evidence(stage_manager=stage, spectrometer_probe=warning_probe, energymeter_probe=energymeter_probe)
         self.assertEqual(evidence['state'], 'warning')
-        self.assertEqual(evidence['summary'], '位移平台未就绪 · 光谱仪未就绪')
+        self.assertEqual(evidence['summary'], '位移平台未就绪 · 光谱仪未就绪 · 能量计正常')
 
 
 class DiagnosticsRouteTests(unittest.TestCase):
@@ -308,8 +425,99 @@ class DiagnosticsRouteTests(unittest.TestCase):
         self.assertIs(captured['stage_manager'], experiment_stage.STAGE_MANAGER)
         self.assertEqual(report['experiment']['stage']['id'], 'stage')
         self.assertEqual(report['experiment']['spectrometer']['id'], 'spectrometer')
+        self.assertEqual(report['experiment']['energymeter']['id'], 'energymeter')
         self.assertIn(report['experiment']['state'], ('ok', 'warning', 'error', 'unknown'))
 
+    def test_inspect_runtime_passes_energymeter_probe(self):
+        captured = {}
+        def fake_inspect(local, settings, stage_manager=None, spectrometer_probe=None, energymeter_probe=None):
+            captured['energymeter_probe'] = energymeter_probe
+            return dict(schema=1, checked_at='', interpreter={}, dependencies={}, local={}, online={},
+                        experiment=rd.experiment_evidence(stage_manager=None, spectrometer_probe=None, energymeter_probe=energymeter_probe))
+        custom_probe = lambda: dict(state='ok', ready=True, configured=True, driver='x',
+                                   summary='custom', guidance='', evidence=[])
+        with patch('simlibs_ui.runtime_diagnostics.inspect_runtime', side_effect=fake_inspect):
+            rd.inspect_runtime({}, {}, energymeter_probe=custom_probe)
+        self.assertIs(captured['energymeter_probe'], custom_probe)
+
+
+
+
+
+
+class _StubApiError(Exception):
+    def __init__(self, status, message, code):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.code = code
+
+    def to_dict(self):
+        return {"error": self.message, "code": self.code}
+
+class EnergymeterConfigRouteTests(unittest.TestCase):
+    def setUp(self):
+        os.environ['SIMLIBS_SESSION_TOKEN'] = 'energymeter-config-test-token'
+        backend = MagicMock()
+        backend.engine_status.return_value = {'local': {'ready': True, 'elements': [],
+                                                         'csv_count': 0, 'root': 'x',
+                                                         'issues': {}, 'error': None}}
+        backend.get_settings.return_value = {'python': ''}
+        stub_api = MagicMock()
+        stub_real = MagicMock()
+        stub_real.RealBackend.return_value = backend
+        sys.modules['backend_api'] = stub_api
+        sys.modules['real_backend'] = stub_real
+        stub_api.ApiError = _StubApiError
+        self.addCleanup(lambda: sys.modules.pop('backend_api', None))
+        self.addCleanup(lambda: sys.modules.pop('real_backend', None))
+        spec = importlib.util.spec_from_file_location('energymeter_route_server', ROOT / 'web' / 'server.py')
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), self.module.Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = f'http://127.0.0.1:{self.server.server_port}'
+        self._config_patch = patch.object(self.module, 'ENERGYMETER_CONFIG', MagicMock(
+            get_config=MagicMock(return_value={'dll_path': None}),
+            set_dll_path=MagicMock(side_effect=lambda p: {'dll_path': p or None})))
+        self._config_patch.start()
+        self.addCleanup(self._config_patch.stop)
+
+    def request(self, method, path, payload=None):
+        data = json.dumps(payload).encode('utf-8') if payload is not None else None
+        request = Request(self.url + path, data=data, method=method,
+                          headers={'X-SimLIBS-Token': 'energymeter-config-test-token'})
+        with urlopen(request, timeout=10) as response:
+            return response.status, json.loads(response.read().decode('utf-8'))
+
+    def test_get_config(self):
+        status, body = self.request('GET', '/api/experiment/energymeter/config')
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {'dll_path': None})
+
+    def test_post_config_sets_and_returns(self):
+        status, body = self.request('POST', '/api/experiment/energymeter/config',
+                                    {'dll_path': str(Path(tempfile.mkdtemp()) / 'd.dll')})
+        self.assertEqual(status, 200)
+        status, body = self.request('GET', '/api/experiment/energymeter/config')
+        self.assertEqual(status, 200)
+
+    def test_post_config_rejects_non_string(self):
+        request = Request(self.url + '/api/experiment/energymeter/config',
+                          data=json.dumps({'dll_path': 123}).encode('utf-8'), method='POST',
+                          headers={'X-SimLIBS-Token': 'energymeter-config-test-token'})
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(request, timeout=10)
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_missing_token_returns_401(self):
+        request = Request(self.url + '/api/experiment/energymeter/config')
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(request, timeout=10)
+        self.assertEqual(ctx.exception.code, 401)
 
 if __name__ == '__main__':
     unittest.main()

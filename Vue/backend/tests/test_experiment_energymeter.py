@@ -1,0 +1,397 @@
+"""Thorlabs PM100USB + ES220C 能量计检测模块单元测试。纯 unittest，无 pytest。"""
+import ctypes
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from simlibs_ui import experiment_energymeter as em
+from simlibs_ui.experiment_energymeter import (
+    EnergyMeterConfig, read_pe_machine, resolve_thorlabs_dll,
+    probe_thorlabs_dll_inprocess, probe_thorlabs_energymeter,
+    run_thorlabs_probe_subprocess,
+)
+
+
+def make_pe_file(path, machine):
+    """构造最小 PE 文件：MZ 头 + e_lfanew + PE 签名 + Machine。"""
+    header = bytearray(0x40)
+    header[0:2] = b'MZ'
+    struct.pack_into('<I', header, 0x3C, 0x40)
+    path.write_bytes(bytes(header) + b'PE\x00\x00' + struct.pack('<H', machine))
+
+
+class FakeLpmLib:
+    """模拟 TLPMX_/TLPM_ DLL：记录调用并按 IVI-C 缓冲语义写回数据。"""
+
+    def __init__(self, prefix, resources, sensor_error=None):
+        self.prefix = prefix
+        self.resources = resources
+        self.sensor_error = sensor_error
+        self.calls = []
+        self.init_args = []
+        self.sensor_sessions = []
+        self.close_sessions = []
+        for name in ('findRsrc', 'getRsrcName', 'getRsrcInfo', 'init',
+                     'getSensorInfo', 'close'):
+            setattr(self, prefix + name, MagicMock(side_effect=getattr(self, '_' + name)))
+
+    def _findRsrc(self, session, count_ref):
+        self.calls.append('findRsrc')
+        ctypes.cast(count_ref, ctypes.POINTER(ctypes.c_uint32))[0] = len(self.resources)
+        return 0
+
+    def _getRsrcName(self, session, index, buffer):
+        self.calls.append('getRsrcName')
+        resource = self.resources[int(index.value)]
+        buffer.value = resource['resource_name'].encode('utf-8')
+        return 0
+
+    def _getRsrcInfo(self, session, index, model_buf, serial_buf, mfg_buf, available_ref):
+        self.calls.append('getRsrcInfo')
+        resource = self.resources[int(index.value)]
+        model_buf.value = resource['model_name'].encode('utf-8')
+        serial_buf.value = resource['serial_number'].encode('utf-8')
+        mfg_buf.value = resource['manufacturer'].encode('utf-8')
+        ctypes.cast(available_ref, ctypes.POINTER(ctypes.c_int16))[0] = resource['available']
+        return 0
+
+    def _init(self, resource_buf, id_query, reset_device, session_ref):
+        self.calls.append('init')
+        self.init_args.append((id_query.value, reset_device.value))
+        ctypes.cast(session_ref, ctypes.POINTER(ctypes.c_uint32))[0] = 12345
+        return 0
+
+    def _getSensorInfo(self, session, name_buf, serial_buf, message_buf,
+                       type_ref, subtype_ref, flags_ref):
+        self.calls.append('getSensorInfo')
+        self.sensor_sessions.append(session)
+        if self.sensor_error is not None:
+            raise self.sensor_error
+        sensor = self.resources[0].get('sensor', {})
+        name_buf.value = sensor.get('name', '').encode('utf-8')
+        serial_buf.value = sensor.get('serial', '').encode('utf-8')
+        message_buf.value = sensor.get('message', '').encode('utf-8')
+        ctypes.cast(type_ref, ctypes.POINTER(ctypes.c_int16))[0] = sensor.get('type', 0)
+        ctypes.cast(subtype_ref, ctypes.POINTER(ctypes.c_int16))[0] = sensor.get('subtype', 0)
+        ctypes.cast(flags_ref, ctypes.POINTER(ctypes.c_int16))[0] = sensor.get('flags', 0)
+        return 0
+
+    def _close(self, session):
+        self.calls.append('close')
+        self.close_sessions.append(session)
+        return 0
+
+
+class ConfigTests(unittest.TestCase):
+    def test_init_does_not_create_dir_and_persistence_clear(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / 'nested' / 'data'
+            config = EnergyMeterConfig(data_dir=data_dir)
+            self.assertEqual(config.get_config(), {'dll_path': None})
+            self.assertFalse(data_dir.exists())
+
+            saved = config.set_dll_path('  C:\\dlls\\TLPMX_64.dll  ')
+            self.assertEqual(saved, {'dll_path': 'C:\\dlls\\TLPMX_64.dll'})
+            self.assertTrue(data_dir.exists())
+            self.assertEqual((data_dir / 'energymeter_config.json').read_text(encoding='utf-8'),
+                             json.dumps({'dll_path': 'C:\\dlls\\TLPMX_64.dll'},
+                                        ensure_ascii=False, indent=2))
+
+            reloaded = EnergyMeterConfig(data_dir=data_dir)
+            self.assertEqual(reloaded.get_config(), {'dll_path': 'C:\\dlls\\TLPMX_64.dll'})
+            self.assertEqual(config.set_dll_path('   '), {'dll_path': None})
+            self.assertEqual(EnergyMeterConfig(data_dir=data_dir).get_config(),
+                             {'dll_path': None})
+
+
+class PeAndResolveTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.x64_a = Path(self._tmp.name) / 'TLPMX_64.dll'
+        self.x64_b = Path(self._tmp.name) / 'TLPM_64.dll'
+        self.x86 = Path(self._tmp.name) / 'TLPMX_32.dll'
+        make_pe_file(self.x64_a, 0x8664)
+        make_pe_file(self.x64_b, 0x8664)
+        make_pe_file(self.x86, 0x014C)
+
+    def test_read_pe_machine(self):
+        self.assertEqual(read_pe_machine(self.x64_a), 0x8664)
+        self.assertEqual(read_pe_machine(self.x86), 0x014C)
+        missing = Path(self._tmp.name) / 'notpe.dll'
+        missing.write_bytes(b'not a pe file')
+        self.assertIsNone(read_pe_machine(missing))
+
+    def test_explicit_x64_file(self):
+        result = resolve_thorlabs_dll(str(self.x64_a))
+        self.assertTrue(result['found'])
+        self.assertEqual(result['dll_path'], str(self.x64_a))
+        self.assertFalse(result['configured_missing'])
+        self.assertFalse(result['arch_mismatch'])
+
+    def test_explicit_directory_prefers_tlpmx64(self):
+        result = resolve_thorlabs_dll(str(self._tmp.name))
+        self.assertTrue(result['found'])
+        self.assertEqual(result['dll_path'], str(self.x64_a))
+
+    def test_explicit_missing_is_configured_missing(self):
+        result = resolve_thorlabs_dll(str(Path(self._tmp.name) / 'missing.dll'))
+        self.assertFalse(result['found'])
+        self.assertTrue(result['configured_missing'])
+        self.assertFalse(result['arch_mismatch'])
+
+    def test_x86_only_is_arch_mismatch(self):
+        result = resolve_thorlabs_dll(str(self.x86))
+        self.assertFalse(result['found'])
+        self.assertTrue(result['arch_mismatch'])
+
+    def test_common_dirs_prefer_tlpmx64(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            common = Path(tmp) / 'common'
+            common.mkdir()
+            make_pe_file(common / 'TLPM_64.dll', 0x8664)
+            with patch.object(em, 'COMMON_DLL_DIRS', [str(common)]):
+                result = resolve_thorlabs_dll()
+            self.assertEqual(Path(result['dll_path']).name, 'TLPM_64.dll')
+
+            tlpmx = Path(tmp) / 'tlpmx'
+            tlpmx.mkdir()
+            make_pe_file(tlpmx / 'TLPMX_64.dll', 0x8664)
+            make_pe_file(common / 'TLPMX_64.dll', 0x8664)
+            with patch.object(em, 'COMMON_DLL_DIRS', [str(common)]):
+                result = resolve_thorlabs_dll()
+            self.assertEqual(Path(result['dll_path']).name, 'TLPMX_64.dll')
+
+    def test_env_var_overrides_common_dirs(self):
+        os.environ['SIMLIBS_ENERGYMETER_DLL'] = str(self.x64_a)
+        self.addCleanup(os.environ.pop, 'SIMLIBS_ENERGYMETER_DLL', None)
+        result = resolve_thorlabs_dll()
+        self.assertTrue(result['found'])
+        self.assertEqual(result['dll_path'], str(self.x64_a))
+
+
+class InProcessProbeTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dll = Path(self._tmp.name) / 'TLPMX_64.dll'
+        self.dll.write_bytes(b'dll')
+
+    def test_tlpmx_full_chain(self):
+        lib = FakeLpmLib('TLPMX_', [{
+            'resource_name': 'USB0::0x1313::0x8073::SN123::INSTR',
+            'model_name': 'PM100USB',
+            'serial_number': 'SN123',
+            'manufacturer': 'Thorlabs',
+            'available': 1,
+            'sensor': {'name': 'ES220C', 'serial': 'ES-220C-1',
+                       'type': 3, 'subtype': 0, 'flags': 2, 'message': 'ok'},
+        }])
+        result = probe_thorlabs_dll_inprocess(self.dll, loader=lambda path: lib)
+        self.assertIsNone(result['error'])
+        self.assertEqual(result['devices'][0]['resource_name'],
+                         'USB0::0x1313::0x8073::SN123::INSTR')
+        self.assertEqual(result['devices'][0]['model_name'], 'PM100USB')
+        self.assertEqual(result['devices'][0]['serial_number'], 'SN123')
+        self.assertEqual(result['devices'][0]['manufacturer'], 'Thorlabs')
+        self.assertEqual(result['devices'][0]['sensor_name'], 'ES220C')
+        self.assertEqual(result['devices'][0]['sensor_serial'], 'ES-220C-1')
+        self.assertEqual(result['devices'][0]['sensor_type'], 3)
+        self.assertEqual(result['devices'][0]['sensor_type_label'], '热释电脉冲能量探头')
+        self.assertTrue(result['devices'][0]['is_energy_sensor'])
+        self.assertTrue(result['devices'][0]['available'])
+        self.assertFalse(result['devices'][0]['in_use_by_other'])
+        self.assertEqual(lib.calls,
+                         ['findRsrc', 'getRsrcName', 'getRsrcInfo', 'init',
+                          'getSensorInfo', 'close'])
+        self.assertEqual(lib.init_args, [(0, 0)])
+        self.assertEqual(len(lib.close_sessions), 1)
+
+    def test_tlpm_prefix_full_chain(self):
+        lib = FakeLpmLib('TLPM_', [{
+            'resource_name': 'USB0::PM100USB',
+            'model_name': 'PM100USB',
+            'serial_number': 'SN456',
+            'manufacturer': 'Thorlabs',
+            'available': 1,
+            'sensor': {'name': 'ES220C', 'serial': 'ES-456',
+                       'type': 3, 'subtype': 0, 'flags': 0, 'message': ''},
+        }])
+        result = probe_thorlabs_dll_inprocess(self.dll, loader=lambda path: lib)
+        self.assertIsNone(result['error'])
+        self.assertEqual(lib.calls,
+                         ['findRsrc', 'getRsrcName', 'getRsrcInfo', 'init',
+                          'getSensorInfo', 'close'])
+        self.assertEqual(result['devices'][0]['sensor_name'], 'ES220C')
+        self.assertTrue(result['devices'][0]['is_energy_sensor'])
+
+    def test_occupied_resource_skips_init(self):
+        lib = FakeLpmLib('TLPMX_', [{
+            'resource_name': 'USB0::PM100USB',
+            'model_name': 'PM100USB',
+            'serial_number': 'SN789',
+            'manufacturer': 'Thorlabs',
+            'available': 0,
+        }])
+        result = probe_thorlabs_dll_inprocess(self.dll, loader=lambda path: lib)
+        self.assertIsNone(result['error'])
+        self.assertEqual(lib.init_args, [])
+        self.assertEqual(lib.close_sessions, [])
+        device = result['devices'][0]
+        self.assertFalse(device['available'])
+        self.assertTrue(device['in_use_by_other'])
+        self.assertIsNone(device['sensor_name'])
+
+    def test_sensor_exception_still_closes_session(self):
+        lib = FakeLpmLib('TLPMX_', [{
+            'resource_name': 'USB0::PM100USB',
+            'model_name': 'PM100USB',
+            'serial_number': 'SN001',
+            'manufacturer': 'Thorlabs',
+            'available': 1,
+            'sensor': {'name': 'ES220C', 'serial': 'ES-001',
+                       'type': 3, 'subtype': 0, 'flags': 2, 'message': ''},
+        }], sensor_error=RuntimeError('sensor read failed'))
+        result = probe_thorlabs_dll_inprocess(self.dll, loader=lambda path: lib)
+        self.assertIsNone(result['error'])
+        self.assertEqual(len(lib.close_sessions), 1)
+        self.assertIn('探头信息读取异常', result['devices'][0]['status_label'])
+
+
+class SubprocessRunnerTests(unittest.TestCase):
+    def test_timeout_is_contained_and_command_shape(self):
+        seen = {}
+
+        def runner(command, **kwargs):
+            seen['command'] = command
+            seen['kwargs'] = kwargs
+            raise subprocess.TimeoutExpired(command, 8)
+
+        result = run_thorlabs_probe_subprocess('C:\\x\\TLPMX_64.dll', runner=runner)
+        self.assertFalse(result['ok'])
+        self.assertIn('超时', result['error'])
+        self.assertEqual(seen['command'][0], sys.executable)
+        self.assertEqual(seen['command'][1], '-B')
+        self.assertEqual(seen['command'][3], '--probe')
+        self.assertEqual(seen['kwargs']['timeout'], 8)
+
+    def test_nonzero_exit_is_contained(self):
+        runner = MagicMock(return_value=SimpleNamespace(returncode=1, stdout='', stderr='boom'))
+        result = run_thorlabs_probe_subprocess('C:\\x\\TLPMX_64.dll', runner=runner)
+        self.assertFalse(result['ok'])
+        self.assertIn('退出码非零', result['error'])
+
+    def test_bad_output_is_contained(self):
+        runner = MagicMock(return_value=SimpleNamespace(returncode=0, stdout='not json', stderr=''))
+        result = run_thorlabs_probe_subprocess('C:\\x\\TLPMX_64.dll', runner=runner)
+        self.assertFalse(result['ok'])
+        self.assertIn('无法解析', result['error'])
+
+    def test_parses_payload(self):
+        payload = {'error': None, 'devices': [{'serial_number': 'SN1'}]}
+        runner = MagicMock(return_value=SimpleNamespace(returncode=0,
+                                                        stdout=json.dumps(payload), stderr=''))
+        result = run_thorlabs_probe_subprocess('C:\\x\\TLPMX_64.dll', runner=runner)
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['devices'][0]['serial_number'], 'SN1')
+
+
+class ProbeStateTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.x64 = Path(self._tmp.name) / 'TLPMX_64.dll'
+        self.x86 = Path(self._tmp.name) / 'TLPMX_32.dll'
+        make_pe_file(self.x64, 0x8664)
+        make_pe_file(self.x86, 0x014C)
+
+    def runner_returning(self, payload):
+        return MagicMock(return_value=SimpleNamespace(returncode=0,
+                                                     stdout=json.dumps(payload), stderr=''))
+
+    def test_configured_missing_is_error(self):
+        evidence = probe_thorlabs_energymeter(
+            config={'dll_path': str(Path(self._tmp.name) / 'missing.dll')},
+            runner=MagicMock())
+        self.assertEqual(evidence['id'], 'energymeter')
+        self.assertEqual(evidence['state'], 'error')
+        self.assertFalse(evidence['ready'])
+        self.assertFalse(evidence['dll_found'])
+        self.assertTrue(evidence['configured'])
+
+    def test_arch_mismatch_is_error(self):
+        evidence = probe_thorlabs_energymeter(
+            config={'dll_path': str(self.x86)}, runner=MagicMock())
+        self.assertEqual(evidence['state'], 'error')
+        self.assertIn('32 位', evidence['summary'])
+        self.assertFalse(evidence['dll_found'])
+
+    def test_not_found_is_error(self):
+        os.environ.pop('SIMLIBS_ENERGYMETER_DLL', None)
+        os.environ.pop('SIMLIBS_ENERGYMETER_DRIVER', None)
+        with patch.object(em, 'COMMON_DLL_DIRS', []):
+            evidence = probe_thorlabs_energymeter(config={'dll_path': None}, runner=MagicMock())
+        self.assertEqual(evidence['state'], 'error')
+        self.assertFalse(evidence['dll_found'])
+        self.assertIn('未检测到 64 位', evidence['summary'])
+
+    def test_probe_failure_is_error_with_dll_found(self):
+        runner = MagicMock(side_effect=subprocess.TimeoutExpired(['x'], 8))
+        evidence = probe_thorlabs_energymeter(config={'dll_path': str(self.x64)}, runner=runner)
+        self.assertEqual(evidence['state'], 'error')
+        self.assertTrue(evidence['dll_found'])
+        self.assertFalse(evidence['ready'])
+
+    def test_zero_devices_is_error(self):
+        runner = self.runner_returning({'error': None, 'devices': []})
+        evidence = probe_thorlabs_energymeter(config={'dll_path': str(self.x64)}, runner=runner)
+        self.assertEqual(evidence['state'], 'error')
+        self.assertIn('未检测到已连接', evidence['summary'])
+
+    def test_pm100usb_es220c_available_is_ok(self):
+        devices = [{
+            'resource_name': 'USB0::PM100USB', 'model_name': 'PM100USB',
+            'serial_number': 'SN123', 'manufacturer': 'Thorlabs',
+            'available': True, 'in_use_by_other': False, 'sensor_name': 'ES220C',
+            'sensor_serial': 'ES-123', 'sensor_type': 3,
+            'sensor_type_label': '热释电脉冲能量探头', 'is_energy_sensor': True,
+            'status_label': '空闲可用',
+        }]
+        evidence = probe_thorlabs_energymeter(
+            config={'dll_path': str(self.x64)},
+            runner=self.runner_returning({'error': None, 'devices': devices}))
+        self.assertEqual(evidence['state'], 'ok')
+        self.assertTrue(evidence['ready'])
+        self.assertIn('PM100USB', evidence['summary'])
+        self.assertIn('SN123', evidence['summary'])
+        self.assertIn('ES220C', evidence['summary'])
+
+    def test_occupied_by_other_is_warning(self):
+        devices = [{
+            'resource_name': 'USB0::PM100USB', 'model_name': 'PM100USB',
+            'serial_number': 'SN456', 'manufacturer': 'Thorlabs',
+            'available': False, 'in_use_by_other': True, 'sensor_name': None,
+            'sensor_serial': None, 'sensor_type': None, 'sensor_type_label': None,
+            'is_energy_sensor': False, 'status_label': '被其他程序占用',
+        }]
+        evidence = probe_thorlabs_energymeter(
+            config={'dll_path': str(self.x64)},
+            runner=self.runner_returning({'error': None, 'devices': devices}))
+        self.assertEqual(evidence['state'], 'warning')
+        self.assertFalse(evidence['ready'])
+        self.assertIn('被其他程序占用', evidence['summary'])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -136,10 +136,17 @@ class ResolveDllTests(unittest.TestCase):
         self.assertFalse(result['found'])
         self.assertTrue(result['configured_missing'])
 
-    def test_x86_only_marks_arch_mismatch(self):
+    def test_x86_only_resolves_as_x86(self):
         result = resolve_avantes_dll(str(self.x86))
-        self.assertFalse(result['found'])
-        self.assertTrue(result['arch_mismatch'])
+        self.assertTrue(result['found'])
+        self.assertEqual(result['arch'], 'x86')
+        self.assertEqual(result['dll_path'], str(self.x86))
+
+    def test_x64_preferred_over_x86(self):
+        result = resolve_avantes_dll(str(self._tmp.name))
+        self.assertTrue(result['found'])
+        self.assertEqual(result['arch'], 'x64')
+        self.assertEqual(result['dll_path'], str(self.x64))
 
     def test_common_dirs_priority_and_subdir_scan(self):
         # 常见目录与一级子目录扫描：优先 AvaSoft8，再 AvaSpecX64，再子目录
@@ -282,6 +289,54 @@ class SubprocessRunnerTests(unittest.TestCase):
         self.assertTrue(result['ok'])
         self.assertEqual(result['devices'][0]['serial_number'], 'SN1')
 
+    def test_x86_routes_to_bridge_exe(self):
+        seen = {}
+        def runner(command, **kwargs):
+            seen['command'] = command
+            return SimpleNamespace(returncode=0, stdout=json.dumps({'devices': [], 'error': None}), stderr='')
+        bridge_exe = ROOT / 'spectrometer_bridge' / 'SimLIBS.AvantesBridge.exe'
+        result = run_avantes_probe_subprocess('C:\\x\\avaspec.dll', runner=runner, arch='x86',
+                                             bridge_exe=str(bridge_exe))
+        self.assertTrue(result['ok'])
+        self.assertEqual(seen['command'][0], str(bridge_exe))
+        self.assertEqual(seen['command'][1], '--probe')
+        self.assertEqual(seen['command'][2], 'C:\\x\\avaspec.dll')
+
+    def test_x86_missing_bridge_exe_returns_clear_error(self):
+        result = run_avantes_probe_subprocess('C:\\x\\avaspec.dll', runner=MagicMock(),
+                                             arch='x86', bridge_exe=r'C:\\nope\\SimLIBS.AvantesBridge.exe')
+        self.assertFalse(result['ok'])
+        self.assertIn('缺少 32 位 Avantes 桥接程序', result['error'])
+
+
+class BridgeExeBinaryTests(unittest.TestCase):
+    """真实 SimLIBS.AvantesBridge.exe 二进制：PE 架构、--ping、--probe 容错。"""
+
+    def setUp(self):
+        self.exe = ROOT / 'spectrometer_bridge' / 'SimLIBS.AvantesBridge.exe'
+
+    def test_exe_exists_and_is_x86(self):
+        self.assertTrue(self.exe.is_file(), f'桥接 EXE 缺失：{self.exe}')
+        self.assertEqual(read_pe_machine(self.exe), 0x014C)
+
+    def test_ping_returns_arch_json(self):
+        completed = subprocess.run([str(self.exe), '--ping'], capture_output=True,
+                                  text=True, encoding='utf-8', timeout=10,
+                                  creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(completed.returncode, 0)
+        payload = json.loads(completed.stdout.strip())
+        self.assertTrue(payload['pong'])
+        self.assertEqual(payload['arch'], 'x86')
+
+    def test_probe_missing_path_returns_valid_json(self):
+        completed = subprocess.run([str(self.exe), '--probe', r'Z:\\no\\such\\avaspec.dll'],
+                                  capture_output=True, text=True, encoding='utf-8', timeout=10,
+                                  creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertNotEqual(completed.returncode, 0)
+        payload = json.loads(completed.stdout.strip())
+        self.assertEqual(payload['devices'], [])
+        self.assertIsNotNone(payload['error'])
+
 
 class ProbeStateTests(unittest.TestCase):
     def setUp(self):
@@ -310,10 +365,29 @@ class ProbeStateTests(unittest.TestCase):
         self.assertFalse(evidence['dll_found'])
         self.assertTrue(evidence['configured'])
 
-    def test_arch_mismatch_is_error(self):
-        evidence = probe_avantes_spectrometer(config={'dll_path': str(self.x86)}, runner=MagicMock())
+    def test_x86_available_is_ok_via_bridge(self):
+        runner = self.runner_returning({'error': None, 'devices': self.devices(1)})
+        evidence = probe_avantes_spectrometer(config={'dll_path': str(self.x86)}, runner=runner)
+        self.assertEqual(evidence['state'], 'ok')
+        self.assertTrue(evidence['ready'])
+        self.assertTrue(any('x86 32-bit' in line for line in evidence['evidence']))
+
+    def test_x86_in_use_by_other_is_warning(self):
+        runner = self.runner_returning({'error': None, 'devices': self.devices(3)})
+        evidence = probe_avantes_spectrometer(config={'dll_path': str(self.x86)}, runner=runner)
+        self.assertEqual(evidence['state'], 'warning')
+        self.assertIn('被其他程序占用', evidence['summary'])
+
+    def test_x86_zero_devices_is_error(self):
+        runner = self.runner_returning({'error': None, 'devices': []})
+        evidence = probe_avantes_spectrometer(config={'dll_path': str(self.x86)}, runner=runner)
         self.assertEqual(evidence['state'], 'error')
-        self.assertIn('32 位', evidence['summary'])
+
+    def test_x86_bridge_missing_is_error(self):
+        evidence = probe_avantes_spectrometer(config={'dll_path': str(self.x86)}, runner=MagicMock(),
+                                              bridge_exe=r'C:\\nope\\SimLIBS.AvantesBridge.exe')
+        self.assertEqual(evidence['state'], 'error')
+        self.assertIn('缺少 32 位 Avantes 桥接程序', evidence['summary'])
 
     def test_not_found_is_error(self):
         with patch.object(es, 'COMMON_DLL_DIRS', []):

@@ -25,7 +25,7 @@ export interface ExperimentDeviceDiagnostic {
   dll_dir?: string | null
   dll_found?: boolean
   dll_path?: string | null
-  devices?: SpectrometerDeviceInfo[]
+  devices?: Array<SpectrometerDeviceInfo | EnergyMeterDeviceInfo>
   last_error?: string | null
   configured?: boolean
   user_exited?: boolean
@@ -43,12 +43,27 @@ export interface SpectrometerDeviceInfo {
   available: boolean
   in_use_by_other: boolean
 }
+export interface EnergyMeterDeviceInfo {
+  resource_name: string
+  model_name: string
+  serial_number: string
+  manufacturer: string
+  available: boolean
+  in_use_by_other: boolean
+  sensor_name: string | null
+  sensor_serial: string | null
+  sensor_type: number | null
+  sensor_type_label: string | null
+  is_energy_sensor: boolean
+  status_label: string
+}
 export interface ExperimentDiagnostics {
   id: string
   name: string
   state: RuntimeState
   stage: ExperimentDeviceDiagnostic
   spectrometer: ExperimentDeviceDiagnostic
+  energymeter?: ExperimentDeviceDiagnostic
   summary: string
   guidance: string
 }

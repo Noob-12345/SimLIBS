@@ -48,6 +48,7 @@ export const state = reactive({
   yAcc: '10',
   dllPath: '',
   spectrometerDllPath: '',
+  energymeterDllPath: '',
   scriptText: 'G,30,2,5',
 })
 
@@ -151,6 +152,25 @@ export async function saveSpectrometerConfig() {
   if (service.connected) void checkRuntime(true).catch(() => {})
 }
 
+export async function refreshEnergymeterConfig() {
+  if (!service.connected) return
+  try {
+    const config = await request<{ dll_path: string | null }>('/experiment/energymeter/config', undefined, false)
+    state.energymeterDllPath = config.dll_path ? String(config.dll_path) : ''
+  } catch (error) {
+    // Old backend without this endpoint: silently ignore, do not affect experiment features
+    if (!(error instanceof Error && /HTTP 404|Unknown interface/.test(error.message))) {
+      console.warn('Failed to read energy meter DLL config', error)
+    }
+  }
+}
+
+export async function saveEnergymeterConfig() {
+  const path = state.energymeterDllPath.trim()
+  await request('/experiment/energymeter/config', { dll_path: path || null })
+  if (service.connected) void checkRuntime(true).catch(() => {})
+}
+
 export async function execStageScript() {
   await request('/experiment/script/exec', { text: state.scriptText })
 }
@@ -242,6 +262,7 @@ watch(() => runtime.report?.experiment?.stage?.initialized, () => {
 export async function ensureExperimentConnected() {
   await refreshExperimentStatus()
   void refreshSpectrometerConfig().catch(() => {})
+  void refreshEnergymeterConfig().catch(() => {})
   startExperimentStream()
 }
 

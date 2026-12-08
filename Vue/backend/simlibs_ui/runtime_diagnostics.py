@@ -13,6 +13,7 @@ import threading
 
 from simlibs_ui.experiment_stage import STAGE_MANAGER, StageError, _DEFAULT_EXE, resolve_dll_dir
 from simlibs_ui import experiment_spectrometer
+from simlibs_ui import experiment_energymeter
 
 # These imports are used by the existing worker/adapter and export paths.
 # Import names deliberately differ from pip distribution names where required.
@@ -117,6 +118,7 @@ def library_evidence(local):
 # 光谱仪当前无驱动/SDK，提供可扩展探针槽位。
 
 _spectrometer_probe = None
+_energymeter_probe = None
 
 
 def register_spectrometer_probe(probe):
@@ -128,6 +130,49 @@ def register_spectrometer_probe(probe):
 def default_spectrometer_probe():
     """默认光谱仪探针：接入 Avantes AvaSpec 驱动检测（子进程隔离，只读枚举）。"""
     return experiment_spectrometer.probe_avantes_spectrometer()
+
+
+
+def register_energymeter_probe(probe):
+    global _energymeter_probe
+    _energymeter_probe = probe
+
+
+def default_energymeter_probe():
+    return experiment_energymeter.probe_thorlabs_energymeter()
+
+
+def _clean_device(device):
+    return {key: safe_message(value) if isinstance(value, str) else value for key, value in device.items()}
+
+
+def energymeter_evidence(probe=None):
+    if probe is None:
+        probe = _energymeter_probe
+    if probe is None:
+        probe = default_energymeter_probe
+    try:
+        result = probe() if callable(probe) else probe
+        if not isinstance(result, dict):
+            raise TypeError('探针必须返回字典')
+    except Exception as error:
+        result = dict(state='error', ready=False, configured=False, driver='none',
+                      summary='能量计探针执行失败',
+                      guidance='请检查探针实现；本次诊断不影响其余检查项。',
+                      evidence=[safe_message(error)])
+    return dict(
+        id='energymeter', name=str(result.get('name') or '能量计（Thorlabs PM100USB）'),
+        state=str(result.get('state') or 'unknown'),
+        ready=bool(result.get('ready')),
+        configured=bool(result.get('configured')),
+        driver=str(result.get('driver') or 'none'),
+        dll_path=safe_message(result['dll_path']) if isinstance(result.get('dll_path'), str) else result.get('dll_path'),
+        dll_found=bool(result.get('dll_found')),
+        devices=[_clean_device(device) for device in (result.get('devices') or [])],
+        summary=str(result.get('summary') or ''),
+        guidance=str(result.get('guidance') or ''),
+        evidence=[str(item) for item in (result.get('evidence') or [])],
+    )
 
 
 def spectrometer_evidence(probe=None):
@@ -153,7 +198,7 @@ def spectrometer_evidence(probe=None):
         driver=str(result.get('driver') or 'none'),
         dll_path=safe_message(result['dll_path']) if isinstance(result.get('dll_path'), str) else result.get('dll_path'),
         dll_found=bool(result.get('dll_found')),
-        devices=[{key: safe_message(value) for key, value in device.items()} for device in (result.get('devices') or [])],
+        devices=[_clean_device(device) for device in (result.get('devices') or [])],
         summary=str(result.get('summary') or ''),
         guidance=str(result.get('guidance') or ''),
         evidence=[str(item) for item in (result.get('evidence') or [])],
@@ -249,12 +294,13 @@ def stage_evidence(stage_manager=None):
     )
 
 
-def experiment_evidence(stage_manager=None, spectrometer_probe=None):
+def experiment_evidence(stage_manager=None, spectrometer_probe=None, energymeter_probe=None):
     """汇总位移平台与光谱仪检测结果。"""
     stage = stage_evidence(stage_manager)
     spectrometer = spectrometer_evidence(spectrometer_probe)
-    states = (stage['state'], spectrometer['state'])
-    if states == ('ok', 'ok'):
+    energymeter = energymeter_evidence(energymeter_probe)
+    states = (stage['state'], spectrometer['state'], energymeter['state'])
+    if states == ('ok', 'ok', 'ok'):
         state = 'ok'
     elif 'error' in states:
         state = 'error'
@@ -269,6 +315,7 @@ def experiment_evidence(stage_manager=None, spectrometer_probe=None):
     summary = ' · '.join([
         label(stage, '位移平台正常', '位移平台异常', '位移平台未就绪'),
         label(spectrometer, '光谱仪正常', '光谱仪异常', '光谱仪未就绪'),
+        label(energymeter, '能量计正常', '能量计异常', '能量计未就绪'),
     ])
     if state == 'ok':
         guidance = '实验硬件就绪。'
@@ -279,16 +326,16 @@ def experiment_evidence(stage_manager=None, spectrometer_probe=None):
     else:
         guidance = '请重新检测以取得实验硬件证据。'
     return dict(id='experiment', name='实验硬件', state=state, stage=stage,
-                spectrometer=spectrometer, summary=summary, guidance=guidance)
+                spectrometer=spectrometer, energymeter=energymeter, summary=summary, guidance=guidance)
 
 
-def inspect_runtime(local, settings, stage_manager=None, spectrometer_probe=None):
+def inspect_runtime(local, settings, stage_manager=None, spectrometer_probe=None, energymeter_probe=None):
     return dict(schema=1, checked_at=datetime.now(timezone.utc).isoformat(),
                 interpreter=dict(executable=sys.executable, version=platform.python_version(), worker_executable=settings.get('python', '')),
                 dependencies=dependency_evidence(), local=library_evidence(local),
                 online=dict(state='unknown', summary='未检测 NIST 连通性、Chrome 或驱动版本匹配；本地模式无需这些在线条件。',
                             guidance='需要在线模式时，可在设置中配置匹配的浏览器驱动；本次检查不启动浏览器、不下载驱动、不访问 NIST。'),
-                experiment=experiment_evidence(stage_manager=stage_manager, spectrometer_probe=spectrometer_probe))
+                experiment=experiment_evidence(stage_manager=stage_manager, spectrometer_probe=spectrometer_probe, energymeter_probe=energymeter_probe))
 
 
 if __name__ == '__main__' and sys.argv[1:] == ['--imports']:
