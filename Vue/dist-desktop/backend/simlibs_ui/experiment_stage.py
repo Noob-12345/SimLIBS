@@ -202,6 +202,10 @@ class Bridge9030Client:
     def move(self, axis, pos):
         return self._request('move', {'axis': axis, 'pos': float(pos)})
 
+    def move_xy(self, x, y):
+        """双轴同时定位：桥接依次下发 X、Y 的 MoveAxis（均为非阻塞硬件启动）。"""
+        return self._request('move_xy', {'x': float(x), 'y': float(y)})
+
     def stop(self):
         return self._request('stop')
 
@@ -225,6 +229,10 @@ class Bridge9030Client:
 
     def exec(self, lines):
         return self._request('exec', {'lines': list(lines)})
+
+    def resume_script(self):
+        """继续执行上次被 stop() 中断的脚本剩余步骤。"""
+        return self._request('resume')
 
     def read_status(self):
         return self._request('status')
@@ -264,6 +272,9 @@ class MockStageClient:
         self._script_error = None
         self._script_thread = None
         self._script_stop = threading.Event()
+        self._script_paused = False
+        self._script_steps = []
+        self._resume_index = 0
         self._animator = None
         self._animator_stop = threading.Event()
         self._home_thread = None
@@ -345,6 +356,12 @@ class MockStageClient:
         with self._lock:
             self._set_target(axis, pos)
 
+    def move_xy(self, x, y):
+        """双轴同时定位：与桥接 MoveXY 一致，两个目标同时下发（非阻塞）。"""
+        with self._lock:
+            self._set_target('x', x)
+            self._set_target('y', y)
+
     def stop(self):
         with self._lock:
             self._script_stop.set()
@@ -354,6 +371,9 @@ class MockStageClient:
     def exit(self):
         self.stop()
         with self._lock:
+            self._script_steps = []
+            self._resume_index = 0
+            self._script_paused = False
             self._initialized = False
             self._animator_stop.set()
 
@@ -423,69 +443,110 @@ class MockStageClient:
         with self._lock:
             if self._script_running:
                 raise StageError('程序正在执行，请先终止程序后再执行')
-            self._script_running = True
             self._script_error = None
+            steps = self._parse_steps(list(lines))
+            if self._script_error:
+                raise StageError(self._script_error)
+            self._script_running = True
             self._script_stop.clear()
-            self._script_thread = threading.Thread(
-                target=self._run_script, args=(list(lines),), daemon=True)
+            self._script_steps = steps
+            self._resume_index = 0
+            self._script_paused = False
+            self._script_thread = threading.Thread(target=self._run_script, daemon=True)
             self._script_thread.start()
 
-    def _run_script(self, lines):
-        try:
-            for raw in lines:
-                if self._script_stop.is_set():
-                    return
-                parts = [p.strip() for p in raw.split(',')]
-                cmd = parts[0].upper() if parts else ''
+    def _parse_steps(self, lines):
+        """把脚本展开为绝对坐标步骤；G 在启动时捕获起点并展开为 count*4 步。"""
+        steps = []
+        for raw in lines:
+            parts = [p.strip() for p in str(raw).split(',')]
+            cmd = parts[0].upper() if parts else ''
+            try:
                 if cmd == 'G':
-                    self._fun_g(parts)
+                    x_target = float(parts[1])
+                    y_step = float(parts[2])
+                    count = int(parts[3])
+                    xstart = self._x_pos
+                    cur_y = self._y_pos
+                    for _ in range(count):
+                        steps.append({'axis': 'x', 'target': xstart + x_target})
+                        cur_y += y_step
+                        steps.append({'axis': 'y', 'target': cur_y})
+                        steps.append({'axis': 'x', 'target': xstart})
+                        cur_y += y_step
+                        steps.append({'axis': 'y', 'target': cur_y})
                 elif cmd == 'HOMEX':
-                    self._go_home('x')
+                    steps.append({'home': 'x'})
                 elif cmd == 'HOMEY':
-                    self._go_home('y')
+                    steps.append({'home': 'y'})
                 elif cmd == 'X':
-                    self.move('x', float(parts[1]))
-                    self._wait_settled('x')
+                    steps.append({'axis': 'x', 'target': float(parts[1])})
                 elif cmd == 'XI':
-                    with self._lock:
-                        start = self._x_pos
-                    self.move('x', start + float(parts[1]))
-                    self._wait_settled('x')
+                    steps.append({'axis': 'x', 'delta': float(parts[1])})
                 elif cmd == 'Y':
-                    self.move('y', float(parts[1]))
-                    self._wait_settled('y')
+                    steps.append({'axis': 'y', 'target': float(parts[1])})
                 elif cmd == 'YI':
-                    # 修正原上位机笔误：按 Y 轴增量（读取 ReadAxisPos(1)）
-                    with self._lock:
-                        start = self._y_pos
-                    self.move('y', start + float(parts[1]))
-                    self._wait_settled('y')
+                    # 修正原上位机笔误：按 Y 轴增量（读取 Y 当前位置）
+                    steps.append({'axis': 'y', 'delta': float(parts[1])})
+            except (ValueError, IndexError):
+                self._script_error = '脚本指令格式错误'
+                return []
+        return steps
+
+    def _run_script(self):
+        interrupted = False
+        try:
+            while self._resume_index < len(self._script_steps):
+                if self._script_stop.is_set():
+                    interrupted = True
+                    break
+                step = self._script_steps[self._resume_index]
+                if 'home' in step:
+                    self._go_home(step['home'])
+                    if self._script_stop.is_set():
+                        interrupted = True
+                        break
+                else:
+                    axis = step['axis']
+                    if 'delta' in step and 'target' not in step:
+                        # 相对指令：执行该步时计算并记录绝对目标，续跑沿同一目标走
+                        with self._lock:
+                            start = self._x_pos if axis == 'x' else self._y_pos
+                        step['target'] = start + step['delta']
+                    self.move(axis, step['target'])
+                    self._wait_settled(axis)
+                    if self._script_stop.is_set():
+                        interrupted = True
+                        break
+                self._resume_index += 1
                 time.sleep(0.02)
         except (StageError, ValueError, IndexError):
             with self._lock:
                 self._script_error = '脚本指令格式错误'
+            interrupted = True
         finally:
             with self._lock:
                 self._script_running = False
+                if interrupted and self._resume_index < len(self._script_steps):
+                    self._script_paused = True
+                else:
+                    self._script_steps = []
+                    self._resume_index = 0
+                    self._script_paused = False
 
-    def _fun_g(self, parts):
-        x_target = float(parts[1])
-        y_step = float(parts[2])
-        count = int(parts[3])
+    def resume_script(self):
+        """从断点继续执行被 stop() 中断的脚本剩余步骤。"""
         with self._lock:
-            xstart, ystart = self._x_pos, self._y_pos
-        cur_y = ystart
-        for _ in range(count):
-            self.move('x', xstart + x_target)
-            self._wait_settled('x')
-            self.move('y', cur_y + y_step)
-            self._wait_settled('y')
-            cur_y += y_step
-            self.move('x', xstart)
-            self._wait_settled('x')
-            self.move('y', cur_y + y_step)
-            self._wait_settled('y')
-            cur_y += y_step
+            if self._script_running:
+                raise StageError('程序正在执行，请勿重复启动')
+            if (not self._script_paused or not self._script_steps
+                    or self._resume_index >= len(self._script_steps)):
+                raise StageError('当前没有可继续运行的已中断程序')
+            self._script_paused = False
+            self._script_running = True
+            self._script_stop.clear()
+            self._script_thread = threading.Thread(target=self._run_script, daemon=True)
+            self._script_thread.start()
 
     def close(self):
         with self._lock:
@@ -502,6 +563,9 @@ class MockStageClient:
                 'y_state': self._y_state,
                 'io_bits': list(self._io_bits[1:7]),
                 'script_running': self._script_running,
+                'script_paused': self._script_paused,
+                'script_step': self._resume_index,
+                'script_total': len(self._script_steps),
                 'limits_enabled': self._limits,
             }
 class _SnapshotQueue:
@@ -715,6 +779,11 @@ class StageManager:
         self._require_initialized()
         self._client.move(axis, float(pos))
 
+    def move_xy(self, x, y):
+        """双轴同时定位：一次请求同时下发 X、Y 目标。"""
+        self._require_initialized()
+        self._client.move_xy(float(x), float(y))
+
     def stop(self):
         # 未初始化时静默返回（no-op）；已初始化时立即下发，不被 home/脚本阻塞
         if not self._initialized:
@@ -780,6 +849,11 @@ class StageManager:
     # exec_script 别名（server.py 与测试可用任一名字）
     exec_script = exec
 
+    def resume_script(self):
+        """继续执行上次 stop() 中断的脚本剩余步骤。"""
+        self._require_initialized()
+        return self._client.resume_script()
+
     def _require_initialized(self):
         if not self._initialized:
             raise StageError('平台未初始化，请先初始化')
@@ -811,6 +885,9 @@ class StageManager:
             'y_state': data.get('y_state', 0),
             'io_bits': data.get('io_bits', [0, 0, 0, 0, 0, 0]),
             'script_running': data.get('script_running', False),
+            'script_paused': data.get('script_paused', False),
+            'script_step': data.get('script_step', 0),
+            'script_total': data.get('script_total', 0),
             'limits_enabled': data.get('limits_enabled', True),
             'params': params,
             'dll_path': dll_path,
