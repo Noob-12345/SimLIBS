@@ -85,9 +85,17 @@ export function resolvePaneCurves(docs:LoadedDocument[],paneVisibleKeys:string[]
   for(const doc of drawnDocs){
     const hidden=paneHiddenCurves?paneHiddenCurves[doc.key]??[]:doc.hiddenCurves
     for(const curve of doc.spectrum.curves){
-      if(hidden.includes(curve.id))continue
       const tk=processingTargetKey(doc.key,curve.id)
       const res=spectrumBrowser.processingResults[tk],mode=spectrumBrowser.processingViews[tk]
+      if(res&&mode==='backgroundWithOriginal'){
+        // Estimated background drawn alongside the raw spectrum: the raw
+        // curve keeps its own visibility key, the background entry uses
+        // 'bg:'+curve.id so either can be hidden independently.
+        if(!hidden.includes(curve.id))curves.push({xs:doc.spectrum.xs,ys:curve.ys})
+        if(res.background&&!hidden.includes('bg:'+curve.id))curves.push({xs:doc.spectrum.xs,ys:res.background})
+        continue
+      }
+      if(hidden.includes(curve.id))continue
       if(res&&mode&&mode!=='original'){
         if(mode==='driftCorrected'&&res.corrected_xs&&res.corrected_xs.length===doc.spectrum.xs.length){curves.push({xs:res.corrected_xs,ys:curve.ys});continue}
         const ys=mode==='background'?res.background:mode==='efficiencyCorrected'?res.efficiency_corrected:res.corrected
@@ -108,6 +116,13 @@ export function resolveAllUnitCurves(docs:LoadedDocument[],unit:'nm'|'pixel'|nul
     for(const curve of doc.spectrum.curves){
       const tk=processingTargetKey(doc.key,curve.id)
       const res=spectrumBrowser.processingResults[tk],mode=spectrumBrowser.processingViews[tk]
+      if(res&&mode==='backgroundWithOriginal'){
+        // Both the raw spectrum and its estimated background feed the global
+        // Y range so the scale stays stable while in this mode.
+        out.push({xs:doc.spectrum.xs,ys:curve.ys})
+        if(res.background)out.push({xs:doc.spectrum.xs,ys:res.background})
+        continue
+      }
       if(res&&mode&&mode!=='original'){
         if(mode==='driftCorrected'&&res.corrected_xs&&res.corrected_xs.length===doc.spectrum.xs.length){out.push({xs:res.corrected_xs,ys:curve.ys});continue}
         const ys=mode==='background'?res.background:mode==='efficiencyCorrected'?res.efficiency_corrected:res.corrected
@@ -615,6 +630,7 @@ export function setAllProcessingView(view:string){
     const result=s.processingResults[tk]
     if(!result)continue
     if(view==='background'&&!result.background)continue
+    if(view==='backgroundWithOriginal'&&!result.background)continue
     if(view==='corrected'&&!result.corrected)continue
     if(view==='efficiencyCorrected'&&!result.efficiency_corrected)continue
     if(view==='driftCorrected'&&!result.corrected_xs)continue

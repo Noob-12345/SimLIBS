@@ -125,12 +125,21 @@ function stageCaption(stage: ProcessingStage): string {
 }
 const wavelets = ['mexh', 'morl', 'gaus1', 'gaus2'].map(value => ({ value, label: value }))
 const efficiencyDiagnostic = computed(() => state.processingResult?.efficiency_diagnostic)
-const views = computed(() => [
-  { value: 'original', label: '原始测量曲线' },
-  ...(result.value?.background ? [{ value: 'background', label: '估计背景' }, { value: 'corrected', label: '扣背景曲线' }] : []),
-  ...(result.value?.efficiency_corrected ? [{ value: 'efficiencyCorrected', label: '效率校正曲线' }] : []),
-  ...(result.value?.corrected_xs ? [{ value: 'driftCorrected', label: '漂移校正曲线' }] : [])
-])
+const views = computed(() => {
+  const res = result.value
+  if (res?.background && res?.corrected) {
+    // 去背景完成后只提供两种显示：扣背景曲线 / 背景+原始光谱。
+    return [
+      { value: 'corrected', label: '扣背景曲线' },
+      { value: 'backgroundWithOriginal', label: '背景+原始光谱' }
+    ]
+  }
+  return [
+    { value: 'original', label: '原始测量曲线' },
+    ...(res?.efficiency_corrected ? [{ value: 'efficiencyCorrected', label: '效率校正曲线' }] : []),
+    ...(res?.corrected_xs ? [{ value: 'driftCorrected', label: '漂移校正曲线' }] : [])
+  ]
+})
 
 function encodeBase64(bytes: Uint8Array): string {
   let binary = ''
