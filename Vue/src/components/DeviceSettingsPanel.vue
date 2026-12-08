@@ -232,9 +232,9 @@ onMounted(async () => {
         </div>
       </div>
       <div class="dll-config-row">
-        <div class="dll-config-label">能量计驱动（TLPMX_64.dll / TLPM_64.dll）</div>
+          <div class="dll-config-label">能量计驱动（TLPMX_64.dll / TLPM_64.dll / TLPMX_32.dll / TLPM_32.dll）</div>
         <div class="input-with-action">
-          <input v-model="state.energymeterDllPath" type="text" placeholder="留空自动检测 TLPMX_64.dll / TLPM_64.dll（Thorlabs OPM）" aria-label="能量计 DLL 路径" />
+            <input v-model="state.energymeterDllPath" type="text" placeholder="留空自动检测 TLPMX_64.dll / TLPM_64.dll / TLPMX_32.dll / TLPM_32.dll（Thorlabs OPM）" aria-label="能量计 DLL 路径" />
           <button type="button" class="field-action-btn" title="选择 DLL 文件" aria-label="选择能量计 DLL" :disabled="!desktopHost" @click="chooseDll('energymeter')"><AppIcon name="file" :size="16" /></button>
         </div>
         <div class="dll-config-actions">

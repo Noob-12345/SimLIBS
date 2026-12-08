@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 from simlibs_ui.experiment_stage import default_data_dir
 
@@ -52,7 +53,7 @@ COMMON_DLL_DIRS = [
 ]
 
 # 64 位优先，其次 32 位；仅用于目录扫描与位数判断
-DLL_NAME_PRIORITY = ('TLPMX_64.dll', 'TLPM_64.dll', 'TLPMX_32.dll', 'TLPM_32.dll')
+DLL_NAME_PRIORITY = ('TLPMX_64.dll', 'TLPM_64.dll', 'TLPMX_32.dll', 'TLPM_32.dll', 'TLPMX.dll', 'TLPM.dll')
 
 
 class EnergyMeterConfig:
@@ -98,6 +99,12 @@ class EnergyMeterConfig:
 
 
 ENERGYMETER_CONFIG = EnergyMeterConfig()
+
+# x86 bridge EXE for 32-bit DLL enumeration
+_DEFAULT_ENERGYMETER_BRIDGE_EXE = Path(__file__).resolve().parents[1] / 'energymeter_bridge' / 'SimLIBS.EnergyMeterBridge.exe'
+
+# 串行化探测，防止并发桥接进程争抢设备
+_PROBE_LOCK = threading.Lock()
 
 
 def read_pe_machine(path):
@@ -161,22 +168,30 @@ def _dll_candidates(dll_path=None):
 
 
 def resolve_thorlabs_dll(dll_path=None):
-    """解析 64 位 Thorlabs OPM DLL；识别 32 位误配与显式配置缺失。"""
+    """解析 Thorlabs OPM DLL：优先 64 位直连，其次 32 位走桥接。"""
     candidates, configured_missing = _dll_candidates(dll_path)
     summary = {
         'dll_path': str(candidates[0]) if candidates else None,
         'found': False,
         'configured_missing': configured_missing,
         'arch_mismatch': False,
+        'arch': None,
         'candidates': [str(item) for item in candidates],
     }
     if configured_missing:
         return summary
+    # 优先 64 位
     for candidate in candidates:
         if read_pe_machine(candidate) == PE_MACHINE_X64:
-            summary.update(dll_path=str(candidate), found=True)
+            summary.update(dll_path=str(candidate), found=True, arch='x64')
             return summary
-    if any(read_pe_machine(candidate) == PE_MACHINE_X86 for candidate in candidates):
+    # 无 64 位但有 32 位：走桥接，不再报错
+    for candidate in candidates:
+        if read_pe_machine(candidate) == PE_MACHINE_X86:
+            summary.update(dll_path=str(candidate), found=True, arch='x86', arch_mismatch=False)
+            return summary
+    # 有候选但既非 x64 也非 x86
+    if candidates and not summary['found']:
         summary['arch_mismatch'] = True
     return summary
 
@@ -211,7 +226,7 @@ def probe_thorlabs_dll_inprocess(dll_path, loader=None):
                 added_dir = os.add_dll_directory(str(parent))
             except (AttributeError, OSError):
                 added_dir = None
-            lib = ctypes.CDLL(str(dll_path))
+            lib = ctypes.WinDLL(str(dll_path)) if sys.platform == 'win32' else ctypes.CDLL(str(dll_path))
         else:
             lib = loader(str(dll_path))
 
@@ -323,16 +338,51 @@ def probe_thorlabs_dll_inprocess(dll_path, loader=None):
                 pass
 
 
-def run_thorlabs_probe_subprocess(dll_path, runner=subprocess.run, timeout=8):
-    """受限子进程隔离探针：原生 DLL 崩溃不会拖垮 server.py。"""
-    command = [sys.executable, '-B', str(Path(__file__).resolve()), '--probe', str(dll_path)]
-    try:
-        completed = runner(command, capture_output=True, text=True, encoding='utf-8',
-                          timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW)
-    except subprocess.TimeoutExpired:
-        return {'ok': False, 'error': '探测子进程超时（可能 DLL 初始化阻塞）', 'devices': []}
-    except Exception as error:
-        return {'ok': False, 'error': f'探测子进程启动失败：{type(error).__name__}', 'devices': []}
+def run_thorlabs_probe_subprocess(dll_path, runner=subprocess.run, timeout=8, arch='x64', bridge_exe=None):
+    """受限子进程隔离探针：原生 DLL 崩溃不会拖垮 server.py。
+
+    arch='x64'：Python 直连 TLPMX_64.dll；arch='x86'：经 32 位桥接程序枚举。
+    串行化探测防止并发争抢设备；超时强制 kill 防孤儿进程。
+    """
+    if arch == 'x86':
+        exe = Path(bridge_exe) if bridge_exe else _DEFAULT_ENERGYMETER_BRIDGE_EXE
+        if not exe.is_file():
+            return {'ok': False, 'error': '缺少 32 位 Thorlabs 能量计桥接程序 SimLIBS.EnergyMeterBridge.exe', 'devices': []}
+        command = [str(exe), '--probe', str(dll_path)]
+        cwd = str(Path(dll_path).parent) if Path(dll_path).parent.is_dir() else None
+    else:
+        command = [sys.executable, '-B', str(Path(__file__).resolve()), '--probe', str(dll_path)]
+        cwd = None
+    if runner is subprocess.run:
+        with _PROBE_LOCK:
+            proc = subprocess.Popen(command, cwd=cwd, close_fds=True,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+                completed = SimpleNamespace(returncode=proc.returncode, stdout=stdout.decode('utf-8', 'replace'),
+                                           stderr=stderr.decode('utf-8', 'replace'))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+                return {'ok': False, 'error': '探测子进程超时（可能 DLL 初始化阻塞）', 'devices': []}
+            except Exception as error:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+                return {'ok': False, 'error': f'探测子进程启动失败：{type(error).__name__}', 'devices': []}
+    else:
+        try:
+            completed = runner(command, capture_output=True, text=True, encoding='utf-8',
+                              timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW)
+        except subprocess.TimeoutExpired:
+            return {'ok': False, 'error': '探测子进程超时（可能 DLL 初始化阻塞）', 'devices': []}
+        except Exception as error:
+            return {'ok': False, 'error': f'探测子进程启动失败：{type(error).__name__}', 'devices': []}
     if getattr(completed, 'returncode', 1) != 0:
         detail = str(getattr(completed, 'stderr', '') or '').strip()
         return {'ok': False, 'error': f'探测子进程退出码非零：{detail[:200] or "无输出"}', 'devices': []}
@@ -355,46 +405,49 @@ def _no_probe_hint(device):
     return '未识别到探头，请确认 ES220C 已连接'
 
 
-def probe_thorlabs_energymeter(config=None, runner=subprocess.run):
+def probe_thorlabs_energymeter(config=None, runner=subprocess.run, bridge_exe=None):
     """Thorlabs 能量计统一诊断入口（只读，子进程隔离）。"""
     cfg = config if config is not None else ENERGYMETER_CONFIG.get_config()
     resolved = resolve_thorlabs_dll(cfg.get('dll_path'))
     dll_path = resolved.get('dll_path')
+    arch = resolved.get('arch')
     evidence = [
-        f"驱动解析：{'找到 64 位 Thorlabs OPM DLL' if resolved['found'] else '未找到 64 位 Thorlabs OPM DLL'}",
+        f"驱动解析：{'找到 ' + (arch or '未知架构') + ' Thorlabs OPM DLL' if resolved['found'] else '未找到 Thorlabs OPM DLL'}",
+        f"驱动架构：{'x64 64-bit（Python 直连）' if arch == 'x64' else 'x86 32-bit（经 SimLIBS.EnergyMeterBridge.exe 桥接）' if arch == 'x86' else '未知'}",
         f"候选路径：{'；'.join(resolved['candidates']) or '（无）'}",
     ]
 
     if resolved['configured_missing']:
         return {
-            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'error',
+            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'error', 'arch': arch,
             'ready': False, 'configured': True, 'driver': 'none', 'dll_path': cfg.get('dll_path'),
             'dll_found': False, 'devices': [], 'summary': '能量计驱动配置路径不存在',
-            'guidance': '请修正已配置的 TLPMX_64.dll/TLPM_64.dll 路径，或清空配置回到自动检测。',
+            'guidance': '请修正已配置的 TLPMX_64.dll/TLPM_64.dll/TLPMX_32.dll 路径，或清空配置回到自动检测。',
             'evidence': evidence + [f"配置路径不存在：{cfg.get('dll_path')}"],
         }
     if resolved['arch_mismatch']:
         return {
-            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'error',
-            'ready': False, 'configured': True, 'driver': 'none', 'dll_path': cfg.get('dll_path'),
-            'dll_found': False, 'devices': [], 'summary': '检测到 32 位 Thorlabs OPM DLL，与 64 位后端不匹配',
-            'guidance': '当前后端为 64 位 Python，请改选 64 位 TLPMX_64.dll 或 TLPM_64.dll。',
-            'evidence': evidence + ['PE Machine=0x014C（x86），需要 0x8664（x64）'],
+            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'error', 'arch': arch,
+            'ready': False, 'configured': bool(cfg.get('dll_path')), 'driver': 'none',
+            'dll_path': cfg.get('dll_path'), 'dll_found': False, 'devices': [],
+            'summary': '检测到 Thorlabs 驱动，但 PE 架构无法识别（非 x64/x86）',
+            'guidance': '请确认 DLL 文件完整，或改选 Thorlabs 官方驱动目录。',
+            'evidence': evidence + ['PE Machine 非 0x8664/0x014C，架构无法识别'],
         }
     if not resolved['found']:
         return {
-            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'error',
+            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'error', 'arch': arch,
             'ready': False, 'configured': False, 'driver': 'none', 'dll_path': None,
-            'dll_found': False, 'devices': [], 'summary': '未检测到 64 位 Thorlabs OPM DLL',
-            'guidance': '请安装 Thorlabs Optical Power Monitor 驱动/SDK，或在实验页填写 TLPMX_64.dll 的完整路径。',
+            'dll_found': False, 'devices': [], 'summary': '未检测到 Thorlabs OPM DLL',
+            'guidance': '请安装 Thorlabs Optical Power Monitor 驱动/SDK，或在实验页填写 TLPMX_64.dll / TLPMX_32.dll 的完整路径。',
             'evidence': evidence,
         }
 
-    result = run_thorlabs_probe_subprocess(dll_path, runner=runner)
+    result = run_thorlabs_probe_subprocess(dll_path, runner=runner, arch=arch, bridge_exe=bridge_exe)
     result_devices = result.get('devices') or []
     if not result.get('ok') or result.get('error'):
         return {
-            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'error',
+            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'error', 'arch': arch,
             'ready': False, 'configured': bool(cfg.get('dll_path')), 'driver': str(dll_path),
             'dll_path': str(dll_path), 'dll_found': True, 'devices': result_devices,
             'summary': f'Thorlabs 驱动加载/枚举失败：{result.get("error") or "未知原因"}',
@@ -403,7 +456,7 @@ def probe_thorlabs_energymeter(config=None, runner=subprocess.run):
         }
     if not result_devices:
         return {
-            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'error',
+            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'error', 'arch': arch,
             'ready': False, 'configured': bool(cfg.get('dll_path')), 'driver': str(dll_path),
             'dll_path': str(dll_path), 'dll_found': True, 'devices': [],
             'summary': 'Thorlabs 驱动已就绪，但未检测到已连接的能量计',
@@ -422,7 +475,7 @@ def probe_thorlabs_energymeter(config=None, runner=subprocess.run):
         if hint:
             summary += f'；{hint}'
         return {
-            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'ok',
+            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'ok', 'arch': arch,
             'ready': True, 'configured': bool(cfg.get('dll_path')), 'driver': str(dll_path),
             'dll_path': str(dll_path), 'dll_found': True, 'devices': result_devices,
             'summary': summary,
@@ -432,7 +485,7 @@ def probe_thorlabs_energymeter(config=None, runner=subprocess.run):
 
     serials = '、'.join(item.get('serial_number') or '未知序列号' for item in result_devices)
     return {
-        'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'warning',
+        'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'warning', 'arch': arch,
         'ready': False, 'configured': bool(cfg.get('dll_path')), 'driver': str(dll_path),
         'dll_path': str(dll_path), 'dll_found': True, 'devices': result_devices,
         'summary': f'已检测到 {model}（序列号 {serials}），当前被其他程序占用（如 Thorlabs OPM）',

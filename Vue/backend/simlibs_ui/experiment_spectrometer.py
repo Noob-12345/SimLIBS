@@ -19,6 +19,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from simlibs_ui.experiment_stage import default_data_dir
@@ -113,6 +114,11 @@ class SpectrometerConfig:
 
 
 SPECTROMETER_CONFIG = SpectrometerConfig()
+
+
+# 进程内探测互斥锁：并发 /api/diagnostics 时串行化子进程探测，
+# 避免多个 SimLIBS.AvantesBridge.exe 同时争抢同一份 avaspec.dll / USB 设备。
+_PROBE_LOCK = threading.Lock()
 
 
 def read_pe_machine(path):
@@ -281,6 +287,8 @@ def run_avantes_probe_subprocess(dll_path, runner=subprocess.run, timeout=8, arc
     """受限子进程隔离探针：原生 DLL 崩溃不会拖垮 server.py。
 
     arch='x64'：Python 直连 avaspecx64.dll；arch='x86'：经 32 位桥接程序枚举 avaspec.dll。
+    默认 runner==subprocess.run 时改用 Popen + 超时强杀，杜绝孤儿进程；
+    传入自定义 runner（测试 mock）则保持原有调用签名与行为。
     """
     if arch == 'x86':
         exe = Path(bridge_exe) if bridge_exe else _DEFAULT_AVANTES_BRIDGE_EXE
@@ -289,6 +297,10 @@ def run_avantes_probe_subprocess(dll_path, runner=subprocess.run, timeout=8, arc
         command = [str(exe), '--probe', str(dll_path)]
     else:
         command = [sys.executable, '-B', str(Path(__file__).resolve()), '--probe', str(dll_path)]
+
+    if runner is subprocess.run:
+        return _run_probe_popen(command, dll_path, timeout)
+
     try:
         completed = runner(command, capture_output=True, text=True, encoding='utf-8',
                            timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW)
@@ -296,6 +308,10 @@ def run_avantes_probe_subprocess(dll_path, runner=subprocess.run, timeout=8, arc
         return {'ok': False, 'error': '探测子进程超时（可能 DLL 初始化阻塞）', 'devices': []}
     except Exception as error:
         return {'ok': False, 'error': f'探测子进程启动失败：{type(error).__name__}', 'devices': []}
+    return _parse_probe_result(completed)
+
+
+def _parse_probe_result(completed):
     if getattr(completed, 'returncode', 1) != 0:
         detail = str(getattr(completed, 'stderr', '') or '').strip()
         return {'ok': False, 'error': f'探测子进程退出码非零：{detail[:200] or "无输出"}', 'devices': []}
@@ -306,6 +322,55 @@ def run_avantes_probe_subprocess(dll_path, runner=subprocess.run, timeout=8, arc
     if not isinstance(payload, dict):
         return {'ok': False, 'error': '探测子进程输出格式错误', 'devices': []}
     return {'ok': True, 'error': payload.get('error'), 'devices': payload.get('devices') or []}
+
+
+def _run_probe_popen(command, dll_path, timeout):
+    """默认探针路径：Popen 启动子进程，超时/异常一律强杀，绝不遗留存活进程。"""
+    proc = None
+    try:
+        startkwargs = dict(
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+            close_fds=True, creationflags=subprocess.CREATE_NO_WINDOW,
+            text=True, encoding='utf-8',
+        )
+        cwd = Path(dll_path).parent
+        if cwd.is_dir():
+            startkwargs['cwd'] = str(cwd)
+        with _PROBE_LOCK:
+            proc = subprocess.Popen(command, **startkwargs)
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+                return {'ok': False, 'error': '探测子进程超时（可能 DLL 初始化阻塞），已强制终止', 'devices': []}
+        if proc.returncode != 0:
+            detail = str(stderr or '').strip()
+            return {'ok': False, 'error': f'探测子进程退出码非零：{detail[:200] or "无输出"}', 'devices': []}
+        try:
+            payload = json.loads(str(stdout or ''))
+        except (ValueError, TypeError):
+            return {'ok': False, 'error': '探测子进程输出无法解析', 'devices': []}
+        if not isinstance(payload, dict):
+            return {'ok': False, 'error': '探测子进程输出格式错误', 'devices': []}
+        return {'ok': True, 'error': payload.get('error'), 'devices': payload.get('devices') or []}
+    except Exception as error:
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+        return {'ok': False, 'error': f'探测子进程启动失败：{type(error).__name__}', 'devices': []}
 
 
 def _device_lines(devices):

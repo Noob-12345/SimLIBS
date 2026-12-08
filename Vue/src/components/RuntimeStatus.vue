@@ -30,6 +30,18 @@ const experimentState = computed<RuntimeState>(() => {
 interface RuntimeLight { id: string; label: string; state: RuntimeState; text: string; title?: string }
 function deviceFriendlyName(item: any): string { return String(item?.user_friendly_name || '未命名') }
 function deviceStatusName(item: any): string { return String(item?.status_label || item?.status_name || '') }
+const energymeterDevices = computed(() => (runtime.report?.experiment?.energymeter?.devices ?? []).map((device, index) => {
+  const model = 'model_name' in device ? device.model_name || '' : ''
+  const sensor = 'sensor_name' in device ? device.sensor_name || '' : ''
+  return {
+    key: `${device.serial_number || model || '未知设备'}-${index}`,
+    model: model || '型号未知',
+    serial: device.serial_number || '未知序列号',
+    sensor: sensor || '未识别',
+    status: device.status_label || '状态未知',
+    occupied: device.in_use_by_other,
+  }
+}))
 const experimentLight = computed<RuntimeLight>(() => {
   const stage = runtime.report?.experiment?.stage
   const spec = runtime.report?.experiment?.spectrometer
@@ -110,7 +122,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); window.removeEventList
       <dialog ref="dialog" class="runtime-dialog" aria-labelledby="runtime-title" aria-describedby="runtime-scope" @close="closed" @keydown="trapTab">
         <header class="runtime-dialog-heading"><h2 id="runtime-title">运行诊断</h2><button class="icon-btn" type="button" aria-label="关闭运行诊断" autofocus @click="close"><AppIcon name="close" :size="18" /></button></header>
         <div class="runtime-details">
-          <p id="runtime-scope" class="hint">只读检查服务、依赖导入、本地资源与实验硬件就绪情况（位移平台与光谱仪）。导入通过不代表模拟正确性；在线条件单独列为未检测。本次检查不触发控制卡初始化或电机运动。</p>
+          <p id="runtime-scope" class="hint">只读检查服务、依赖导入、本地资源与实验硬件就绪情况（位移平台、光谱仪与能量计）。导入通过不代表模拟正确性；在线条件单独列为未检测。本次检查不触发控制卡初始化或电机运动。</p>
           <p class="runtime-time" role="status" aria-live="polite">连接检查：{{ checkedTime(runtime.pingAt) }}<br />依赖检查：{{ checkedTime(runtime.checkedAt) }}{{ busy ? ' · 检查中' : '' }}</p>
           <section class="runtime-detail"><h3 :data-state="connection"><i aria-hidden="true" />后端连接 · {{ stateText[connection] }}</h3><p>{{ service.connected ? '当前服务已响应鉴权存活检查。' : safeRuntimeText(service.error) || '尚未取得服务连接证据。' }}</p><p v-if="!service.connected" class="hint">{{ connectionGuidance }}</p><p class="hint">所选 / 实际服务 Python：<span class="runtime-path">{{ selectedPython }}</span></p></section>
           <section class="runtime-detail"><h3 :data-state="dependencies"><i aria-hidden="true" />Python 依赖 · {{ stateText[dependencies] }}</h3>
@@ -144,6 +156,20 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); window.removeEventList
                 </p>
                 <ul v-if="runtime.report.experiment.spectrometer.evidence.length" class="runtime-evidence"><li v-for="item in runtime.report.experiment.spectrometer.evidence" :key="item">{{ item }}</li></ul>
                 <p class="hint">{{ runtime.report.experiment.spectrometer.guidance }}</p>
+              </section>
+              <section v-if="runtime.report.experiment.energymeter" class="runtime-detail runtime-subdetail">
+                <h4 :data-state="runtime.report.experiment.energymeter.state"><i aria-hidden="true" />{{ runtime.report.experiment.energymeter.name || '能量计（Thorlabs PM100USB）' }} · {{ stateText[runtime.report.experiment.energymeter.state] }}</h4>
+                <p>{{ runtime.report.experiment.energymeter.summary }}</p>
+                <p v-if="runtime.report.experiment.energymeter.dll_path" class="runtime-path hint">驱动 DLL：{{ runtime.report.experiment.energymeter.dll_path }}</p>
+                <ul v-if="energymeterDevices.length" class="runtime-devices">
+                  <li v-for="item in energymeterDevices" :key="item.key">
+                    <b>{{ item.model }} · 序列号 {{ item.serial }}</b>
+                    <span>探头：{{ item.sensor }}</span>
+                    <span>状态：{{ item.status }}{{ item.occupied ? '（被其他程序占用）' : '' }}</span>
+                  </li>
+                </ul>
+                <ul v-if="runtime.report.experiment.energymeter.evidence?.length" class="runtime-evidence"><li v-for="item in runtime.report.experiment.energymeter.evidence" :key="item">{{ item }}</li></ul>
+                <p class="hint">{{ runtime.report.experiment.energymeter.guidance }}</p>
               </section>
             </template>
             <p v-else>{{ runtime.note || (busy ? '正在读取实验硬件就绪证据…' : '未取得实验硬件证据；连接恢复后重新检查。') }}</p>
@@ -197,6 +223,9 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); window.removeEventList
 .runtime-subdetail .btn{margin-top:9px}
 .runtime-evidence{list-style:none;padding:0;margin:8px 0}
 .runtime-evidence li{padding:3px 0;font-size:11px;color:var(--muted)}
+.runtime-devices{list-style:none;padding:0;margin:8px 0;display:flex;flex-direction:column;gap:6px}
+.runtime-devices li{display:flex;flex-direction:column;gap:2px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:var(--panel);font-size:11px;color:var(--muted)}
+.runtime-devices li b{color:var(--text);font-size:11px;font-weight:600}
 .runtime-actions{padding:12px 18px;border-top:1px solid var(--border);background:var(--panel);flex:none}
 .runtime-actions>div{display:flex;gap:8px;justify-content:flex-end;margin-top:9px;flex-wrap:wrap}
 @media(max-width:900px){.runtime-trigger{padding:10px 7px}.runtime-full{display:none}.runtime-compact{display:flex}}

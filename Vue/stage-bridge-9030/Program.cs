@@ -99,6 +99,15 @@ namespace SimLIBS.StageBridge
                         _controller.MoveAxis((ushort)(axis == "x" ? 0 : 1), (float)pos);
                         return Ok(id, new Dictionary<string, object> { { "axis", axis }, { "pos", pos } });
                     }
+                case "move_xy":
+                    {
+                        double x = ArgDouble(args, "x", double.NaN);
+                        double y = ArgDouble(args, "y", double.NaN);
+                        if (double.IsNaN(x) || double.IsNaN(y) || double.IsInfinity(x) || double.IsInfinity(y))
+                            return Err(id, "x 与 y 均须为有效数字");
+                        _controller.MoveXY((float)x, (float)y);
+                        return Ok(id, new Dictionary<string, object> { { "x", x }, { "y", y } });
+                    }
                 case "stop":
                     {
                         _controller.Stop();
@@ -163,6 +172,12 @@ namespace SimLIBS.StageBridge
                         string error = _controller.ExecScript(lines.ToArray());
                         if (error != null) return Err(id, error);
                         return Ok(id, new Dictionary<string, object> { { "started", true }, { "lines", lines.Count } });
+                    }
+                case "resume":
+                    {
+                        string error = _controller.ResumeScript();
+                        if (error != null) return Err(id, error);
+                        return Ok(id, new Dictionary<string, object> { { "resumed", true } });
                     }
                 case "status":
                     return Ok(id, _controller.ReadStatus());

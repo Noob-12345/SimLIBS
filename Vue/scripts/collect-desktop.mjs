@@ -55,7 +55,8 @@ for (const [directory, accept] of [
   ['Linedatabase', name => /\.(csv|json|md)$/i.test(name)],
   ['', name => name === 'README.md' || name === 'requirements.txt'],
   ['stage_bridge', name => name === 'SimLIBS.StageBridge9030.exe'],
-  ['spectrometer_bridge', name => name === 'SimLIBS.AvantesBridge.exe']
+  ['spectrometer_bridge', name => name === 'SimLIBS.AvantesBridge.exe'],
+  ['energymeter_bridge', name => name === 'SimLIBS.EnergyMeterBridge.exe']
 ]) {
   for (const name of await fs.readdir(path.join(root, 'backend', directory))) {
     if (!accept(name)) continue

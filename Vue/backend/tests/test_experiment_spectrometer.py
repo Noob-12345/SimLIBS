@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -307,6 +308,88 @@ class SubprocessRunnerTests(unittest.TestCase):
                                              arch='x86', bridge_exe=r'C:\\nope\\SimLIBS.AvantesBridge.exe')
         self.assertFalse(result['ok'])
         self.assertIn('缺少 32 位 Avantes 桥接程序', result['error'])
+
+
+class SubprocessLifecycleTests(unittest.TestCase):
+    """加固回归：超时强杀防孤儿、并发探测串行互斥、cwd 对齐。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dll = Path(self._tmp.name) / 'avaspecx64.dll'
+        self.dll.write_bytes(b'MZ')
+
+    def test_timeout_forces_kill_no_orphan(self):
+        class FakeProc:
+            def __init__(self):
+                self.killed = False
+                self.waited = False
+                self.returncode = -1
+            def communicate(self, timeout=None):
+                raise subprocess.TimeoutExpired(['x'], timeout)
+            def kill(self):
+                self.killed = True
+            def wait(self, timeout=None):
+                self.waited = True
+                return 0
+        fake = FakeProc()
+        with patch.object(es.subprocess, 'Popen', return_value=fake):
+            result = run_avantes_probe_subprocess(str(self.dll))
+        self.assertFalse(result['ok'])
+        self.assertIn('超时', result['error'])
+        self.assertTrue(fake.killed, '超时必须强制 kill 子进程，避免孤儿驻留')
+        self.assertTrue(fake.waited, 'kill 后必须 wait 回收')
+
+    def test_default_runner_passes_cwd_and_close_fds(self):
+        captured = {}
+        class FakeProc:
+            returncode = 0
+            def communicate(self, timeout=None):
+                return '{\"devices\":[],\"error\":null}', ''
+            def wait(self, timeout=None):
+                return 0
+            def kill(self):
+                pass
+        def fake_popen(command, **kwargs):
+            captured.update(kwargs)
+            return FakeProc()
+        with patch.object(es.subprocess, 'Popen', side_effect=fake_popen):
+            result = run_avantes_probe_subprocess(str(self.dll))
+        self.assertTrue(result['ok'])
+        self.assertEqual(captured.get('cwd'), str(self.dll.parent))
+        self.assertTrue(captured.get('close_fds'))
+        self.assertEqual(captured.get('creationflags'), subprocess.CREATE_NO_WINDOW)
+
+    def test_concurrent_probes_are_serialized(self):
+        import threading as th
+        guard = th.Lock()
+        current = [0]
+        max_active = [0]
+        class FakeProc:
+            def communicate(self, timeout=None):
+                with guard:
+                    current[0] += 1
+                    max_active[0] = max(max_active[0], current[0])
+                time.sleep(0.05)
+                with guard:
+                    current[0] -= 1
+                return '{\"devices\":[],\"error\":null}', ''
+            def wait(self, timeout=None):
+                return 0
+            def kill(self):
+                pass
+        def fake_popen(command, **kwargs):
+            return FakeProc()
+        with patch.object(es.subprocess, 'Popen', side_effect=fake_popen):
+            threads = [th.Thread(target=lambda: run_avantes_probe_subprocess(str(self.dll))) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(max_active[0], 1, '并发探测必须串行，不得同时拉起多个桥接进程')
+
+    def test_probe_lock_is_module_level_mutex(self):
+        self.assertIsInstance(es._PROBE_LOCK, type(threading.Lock()))
 
 
 class BridgeExeBinaryTests(unittest.TestCase):

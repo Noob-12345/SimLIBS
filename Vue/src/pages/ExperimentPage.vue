@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
+import ExperimentCoverArt from '../components/ExperimentCoverArt.vue'
 import ExperimentStagePanel from '../components/ExperimentStagePanel.vue'
 import ExperimentEnergyPanel from '../components/ExperimentEnergyPanel.vue'
 import ExperimentSpectrometerPanel from '../components/ExperimentSpectrometerPanel.vue'
@@ -38,22 +39,43 @@ const stageBannerTitle = computed(() => {
   if (!stage) return '位移平台（DFJZH9030）检测未通过'
   return stage.state === 'error' ? '位移平台（DFJZH9030）异常' : stage.state === 'warning' ? '位移平台（DFJZH9030）驱动就绪但未初始化' : '位移平台（DFJZH9030）'
 })
-const stageBannerText = computed(() => {
-  const stage = stageDiagnostic.value
-  if (!stage) return '尚未取得位移平台检测结果，请点击「重新检测」获取只读证据。'
-  return stage.summary + ' ' + stage.guidance
-})
 
-const spectrometerBannerClass = computed(() => {
-  const spectrometer = spectrometerDiagnostic.value
-  if (!spectrometer) return 'is-warning'
-  return spectrometer.state === 'error' ? 'is-error' : 'is-warning'
-})
-const spectrometerBannerText = computed(() => {
-  const spectrometer = spectrometerDiagnostic.value
-  if (!spectrometer) return '尚未取得光谱仪检测结果，请点击「重新检测」获取只读证据。'
-  return spectrometer.summary + ' ' + spectrometer.guidance
-})
+// ---- 诊断详情展示辅助 ----
+interface EvidenceLine { label: string; values: string[]; isPath: boolean }
+
+// 架构标签：优先取后端 arch 字段，缺失时从 DLL 路径与证据行推断。
+function archLabel(diagnostic: ExperimentDeviceDiagnostic | null): string {
+  if (!diagnostic) return ''
+  const arch = String((diagnostic as { arch?: unknown }).arch ?? '').toLowerCase()
+  if (arch === 'x64') return '64-bit 直连'
+  if (arch === 'x86') return '32-bit 桥接'
+  const hint = ((diagnostic.dll_path ?? '') + ' ' + (diagnostic.evidence ?? []).join(' ')).toLowerCase()
+  if (hint.includes('_32') || hint.includes('x86') || hint.includes('32 位') || hint.includes('32-bit')) return '32-bit 桥接'
+  if (hint.includes('_64') || hint.includes('x64') || hint.includes('64 位') || hint.includes('64-bit')) return '64-bit 直连'
+  return ''
+}
+
+// 把「标签：内容」形式的证据行拆成标签与内容；路径类内容按「；」拆成多条。
+function parseEvidence(lines: string[] | undefined): EvidenceLine[] {
+  const parsed: EvidenceLine[] = []
+  for (const raw of lines ?? []) {
+    const line = String(raw ?? '').trim()
+    if (!line) continue
+    const index = line.search(/[：:]/)
+    const label = index > 0 ? line.slice(0, index).trim() : ''
+    const driveLetter = index > 0 && line[index] === ':' && /^[A-Za-z]$/.test(label)
+    if (!label || label.length < 2 || driveLetter) {
+      parsed.push({ label: '', values: [line], isPath: /^[A-Za-z]:[\\/]/.test(line) || line.includes('\\') })
+      continue
+    }
+    const rest = line.slice(index + 1).trim()
+    const isPath = /路径|DLL|EXE|程序/.test(label)
+    const values = isPath ? rest.split('；').map(item => item.trim()).filter(Boolean) : [rest || '（无）']
+    parsed.push({ label, values: values.length ? values : ['（无）'], isPath })
+  }
+  return parsed
+}
+
 const spectrometerBadgeText = computed(() => {
   const spectrometer = spectrometerDiagnostic.value
   if (!spectrometer) return ''
@@ -65,16 +87,6 @@ const spectrometerBadgeText = computed(() => {
   return '光谱仪未检出'
 })
 
-const energymeterBannerClass = computed(() => {
-  const em = energymeterDiagnostic.value
-  if (!em) return 'is-warning'
-  return em.state === 'error' ? 'is-error' : 'is-warning'
-})
-const energymeterBannerText = computed(() => {
-  const em = energymeterDiagnostic.value
-  if (!em) return '尚未取得能量计检测结果，请点击「重新检测」获取只读证据。'
-  return em.summary + ' ' + em.guidance
-})
 const energymeterBadgeText = computed(() => {
   const em = energymeterDiagnostic.value
   if (!em) return ''
@@ -189,6 +201,40 @@ const deviceCapsules = computed<DeviceCapsule[]>(() => [
   { view: 'energymeter', label: '能量计', cls: capsuleClass(energymeterDiagnostic.value), title: capsuleTitle(energymeterDiagnostic.value, '能量计') },
 ])
 
+// ---- 单设备详情视图的分层文案 ----
+function detailState(diagnostic: ExperimentDeviceDiagnostic | null, fallback: 'is-warning' | 'is-error') {
+  if (!diagnostic) return fallback
+  if (diagnostic.state === 'ok') return 'is-ok'
+  if (diagnostic.state === 'warning') return 'is-warning'
+  return 'is-error'
+}
+
+function detailSummary(diagnostic: ExperimentDeviceDiagnostic | null, fallback: string): string {
+  return diagnostic?.summary || fallback
+}
+
+function detailGuidance(diagnostic: ExperimentDeviceDiagnostic | null): string {
+  return diagnostic?.guidance || ''
+}
+
+const stageDetailClass = computed(() => detailState(stageDiagnostic.value, 'is-warning'))
+const stageDetailSummary = computed(() => detailSummary(stageDiagnostic.value, '尚未取得位移平台检测结果，请点击「重新检测」获取只读证据。'))
+const stageDetailGuidance = computed(() => detailGuidance(stageDiagnostic.value))
+const stageEvidence = computed(() => parseEvidence(stageDiagnostic.value?.evidence))
+const stageArch = computed(() => archLabel(stageDiagnostic.value))
+
+const spectrometerDetailClass = computed(() => detailState(spectrometerDiagnostic.value, 'is-warning'))
+const spectrometerDetailSummary = computed(() => detailSummary(spectrometerDiagnostic.value, '尚未取得光谱仪检测结果，请点击「重新检测」获取只读证据。'))
+const spectrometerDetailGuidance = computed(() => detailGuidance(spectrometerDiagnostic.value))
+const spectrometerEvidence = computed(() => parseEvidence(spectrometerDiagnostic.value?.evidence))
+const spectrometerArch = computed(() => archLabel(spectrometerDiagnostic.value))
+
+const energymeterDetailClass = computed(() => detailState(energymeterDiagnostic.value, 'is-warning'))
+const energymeterDetailSummary = computed(() => detailSummary(energymeterDiagnostic.value, '尚未取得能量计检测结果，请点击「重新检测」获取只读证据。'))
+const energymeterDetailGuidance = computed(() => detailGuidance(energymeterDiagnostic.value))
+const energymeterEvidence = computed(() => parseEvidence(energymeterDiagnostic.value?.evidence))
+const energymeterArch = computed(() => archLabel(energymeterDiagnostic.value))
+
 async function runAction(notice: string | undefined, fn: () => Promise<unknown>) {
   if (state.busy) return
   state.busy = true
@@ -229,6 +275,7 @@ onMounted(() => {
     <!-- 封面总览页 -->
     <section v-if="activeView === 'hub'" class="panel experiment-cover" aria-label="实验硬件总览">
       <div class="cover-hero">
+        <ExperimentCoverArt />
         <h2>实验硬件控制台</h2>
         <p class="cover-subtitle">{{ coverSubtitle }}</p>
         <div class="cover-actions">
@@ -328,131 +375,242 @@ onMounted(() => {
 
     <!-- 位移平台详情与控制 -->
     <template v-else-if="activeView === 'stage'">
-      <div class="detail-topbar">
-        <button type="button" class="btn sm" @click="backToHub"><AppIcon name="arrow" :size="14" />返回实验总览</button>
-        <h2>位移平台（DFJZH9030）</h2>
-        <span class="experiment-tag" :class="state.initialized ? 'is-good' : 'is-bad'">{{ initTag }}</span>
-        <div class="detail-topbar-actions">
-          <button type="button" class="btn sm primary" @click="openModule('workbench')"><AppIcon name="experiment" :size="14" />进入联合工作台</button>
-          <button type="button" class="btn sm" :disabled="runtime.checking" @click="recheckRuntime"><AppIcon name="refresh" :size="14" />重新检测</button>
-          <button type="button" class="btn sm" @click="openRuntimeDiagnostics"><AppIcon name="settings" :size="14" />查看运行诊断</button>
+      <div class="detail-shell is-stage">
+        <div class="detail-topbar">
+          <button type="button" class="btn sm" @click="backToHub"><AppIcon name="arrow" :size="14" />返回实验总览</button>
+          <h2>位移平台（DFJZH9030）</h2>
+          <span class="experiment-tag" :class="state.initialized ? 'is-good' : 'is-bad'">{{ initTag }}</span>
+          <div class="detail-topbar-actions">
+            <button type="button" class="btn sm primary" @click="openModule('workbench')"><AppIcon name="experiment" :size="14" />进入联合工作台</button>
+            <button type="button" class="btn sm" :disabled="runtime.checking" @click="recheckRuntime"><AppIcon name="refresh" :size="14" />重新检测</button>
+            <button type="button" class="btn sm" @click="openRuntimeDiagnostics"><AppIcon name="settings" :size="14" />查看运行诊断</button>
+          </div>
         </div>
-      </div>
 
-      <div v-if="stageNeedsAttention" class="panel repair-panel" :class="stageBannerClass" role="alert">
-        <div class="device-banner-head">
-          <strong>{{ stageBannerTitle }}</strong>
-          <span v-if="runtime.checking" class="hint">检测中…</span>
-        </div>
-        <p>{{ stageBannerText }}</p>
-        <p v-if="stageDiagnostic?.dll_path" class="hint">驱动 DLL：{{ stageDiagnostic.dll_path }}</p>
-        <p v-if="stageDiagnostic?.bridge_exe" class="hint">桥接程序：{{ stageDiagnostic.bridge_exe }}</p>
-        <p v-if="stageDiagnostic?.last_error" class="hint">最近错误：{{ stageDiagnostic.last_error }}</p>
-        <ul v-if="stageDiagnostic?.evidence?.length" class="evidence-list">
-          <li v-for="(line, i) in stageDiagnostic.evidence" :key="i">{{ line }}</li>
-        </ul>
-        <div class="repair-actions">
-          <input v-model="state.dllPath" type="text" placeholder="留空自动检测 dfjzh9030dll.dll" aria-label="DLL 路径" />
-          <button type="button" class="btn primary" :disabled="state.busy" @click="onSaveParams">保存并连接</button>
-          <button type="button" class="btn" :disabled="state.busy" @click="clearStageDll">清空恢复自动检测</button>
-          <button v-if="!state.initialized" type="button" class="btn" :disabled="state.busy" @click="onReconnect">重新连接</button>
-        </div>
-      </div>
-      <details v-else class="panel repair-panel is-ok">
-        <summary>位移平台已就绪（仍可修改 DLL 路径）</summary>
-        <div class="repair-actions">
-          <input v-model="state.dllPath" type="text" placeholder="留空自动检测 dfjzh9030dll.dll" aria-label="DLL 路径" />
-          <button type="button" class="btn" :disabled="state.busy" @click="onSaveParams">保存并连接</button>
-          <button type="button" class="btn" :disabled="state.busy" @click="clearStageDll">清空恢复自动检测</button>
-        </div>
-      </details>
+        <section v-if="stageNeedsAttention" class="panel repair-panel" :class="stageDetailClass" role="alert">
+          <header class="repair-head">
+            <div class="repair-head-main">
+              <span class="repair-dot" aria-hidden="true"></span>
+              <h3>{{ stageBannerTitle }}</h3>
+              <span v-if="stageArch" class="repair-arch">{{ stageArch }}</span>
+            </div>
+            <span v-if="runtime.checking" class="hint">检测中…</span>
+          </header>
 
-      <ExperimentStagePanel hide-messages />
+          <p class="repair-summary">{{ stageDetailSummary }}</p>
+
+          <div v-if="stageDetailGuidance" class="repair-guidance">
+            <span class="repair-guidance-label">排查建议</span>
+            <p>{{ stageDetailGuidance }}</p>
+          </div>
+
+          <div v-if="stageDiagnostic?.dll_path || stageDiagnostic?.bridge_exe || stageDiagnostic?.last_error" class="repair-meta">
+            <template v-if="stageDiagnostic?.dll_path">
+              <span class="meta-key">驱动 DLL</span>
+              <span class="meta-value"><code>{{ stageDiagnostic.dll_path }}</code></span>
+            </template>
+            <template v-if="stageDiagnostic?.bridge_exe">
+              <span class="meta-key">桥接程序</span>
+              <span class="meta-value"><code>{{ stageDiagnostic.bridge_exe }}</code></span>
+            </template>
+            <template v-if="stageDiagnostic?.last_error">
+              <span class="meta-key">最近错误</span>
+              <span class="meta-value is-error">{{ stageDiagnostic.last_error }}</span>
+            </template>
+          </div>
+
+          <div v-if="stageDiagnostic?.devices?.length" class="device-list">
+            <article v-for="(device, i) in stageDiagnostic.devices" :key="i" class="device-item">
+              <strong>{{ device.serial_number || '未知序列号' }}</strong>
+              <span>{{ device.status_label }}</span>
+            </article>
+          </div>
+
+          <div v-if="stageEvidence.length" class="evidence-box">
+            <h4>诊断依据</h4>
+            <ul>
+              <li v-for="(line, i) in stageEvidence" :key="i">
+                <span v-if="line.label" class="evidence-key">{{ line.label }}</span>
+                <span class="evidence-values">
+                  <span v-for="(value, j) in line.values" :key="j" :class="{ mono: line.isPath }">{{ value }}</span>
+                </span>
+              </li>
+            </ul>
+          </div>
+
+          <div class="repair-config-inline">
+            <input v-model="state.dllPath" class="repair-path-input" type="text" placeholder="留空自动检测 dfjzh9030dll.dll" aria-label="DLL 路径" />
+            <div class="repair-config-actions">
+              <button type="button" class="btn primary" :disabled="state.busy" @click="onSaveParams">保存并连接</button>
+              <button type="button" class="btn" :disabled="state.busy" @click="clearStageDll">清空恢复自动检测</button>
+              <button v-if="!state.initialized" type="button" class="btn" :disabled="state.busy" @click="onReconnect">重新连接</button>
+            </div>
+          </div>
+        </section>
+
+        <details v-else class="panel repair-panel repair-config-panel is-ok">
+          <summary><span class="repair-dot" aria-hidden="true"></span>位移平台已就绪（仍可修改 DLL 路径）</summary>
+          <p class="hint">当前驱动：<code>{{ stageDiagnostic?.dll_path || '自动检测' }}</code></p>
+          <input v-model="state.dllPath" class="repair-path-input" type="text" placeholder="留空自动检测 dfjzh9030dll.dll" aria-label="DLL 路径" />
+          <div class="repair-config-actions">
+            <button type="button" class="btn" :disabled="state.busy" @click="onSaveParams">保存并连接</button>
+            <button type="button" class="btn" :disabled="state.busy" @click="clearStageDll">清空恢复自动检测</button>
+          </div>
+        </details>
+
+        <ExperimentStagePanel hide-messages />
+      </div>
     </template>
 
     <!-- 光谱仪详情与修复 -->
     <template v-else-if="activeView === 'spectrometer'">
-      <div class="detail-topbar">
-        <button type="button" class="btn sm" @click="backToHub"><AppIcon name="arrow" :size="14" />返回实验总览</button>
-        <h2>光谱仪（Avantes AvaSpec-ULS2048CL-EVO-RS）</h2>
-        <span v-if="spectrometerDiagnostic" class="experiment-tag spectrometer-tag" :class="spectrometerDiagnostic.state">{{ spectrometerBadgeText }}</span>
-        <div class="detail-topbar-actions">
-          <button type="button" class="btn sm primary" @click="openModule('workbench')"><AppIcon name="experiment" :size="14" />进入联合工作台</button>
-          <button type="button" class="btn sm" :disabled="runtime.checking" @click="recheckRuntime"><AppIcon name="refresh" :size="14" />重新检测</button>
-          <button type="button" class="btn sm" @click="openRuntimeDiagnostics"><AppIcon name="settings" :size="14" />查看运行诊断</button>
-        </div>
-      </div>
-
-      <div class="panel repair-panel" :class="spectrometerBannerClass" role="alert">
-        <div class="device-banner-head">
-          <strong>连接状态与诊断详情</strong>
-          <span v-if="runtime.checking" class="hint">检测中…</span>
-        </div>
-        <p>{{ spectrometerBannerText }}</p>
-        <p v-if="spectrometerDiagnostic?.dll_path" class="hint">驱动 DLL：{{ spectrometerDiagnostic.dll_path }}</p>
-        <div v-if="spectrometerDiagnostic?.devices?.length" class="device-list">
-          <div v-for="(device, i) in spectrometerDiagnostic.devices" :key="i" class="device-item">
-            <strong>{{ (device as any).serial_number || '未知序列号' }}</strong>
-            <span>{{ (device as any).user_friendly_name || '' }}</span>
-            <span>{{ (device as any).interface === 'eth' ? '网口' : 'USB' }} · {{ device.status_label }}</span>
+      <div class="detail-shell">
+        <div class="detail-topbar">
+          <button type="button" class="btn sm" @click="backToHub"><AppIcon name="arrow" :size="14" />返回实验总览</button>
+          <h2>光谱仪（Avantes AvaSpec-ULS2048CL-EVO-RS）</h2>
+          <span v-if="spectrometerDiagnostic" class="experiment-tag spectrometer-tag" :class="spectrometerDiagnostic.state">{{ spectrometerBadgeText }}</span>
+          <div class="detail-topbar-actions">
+            <button type="button" class="btn sm primary" @click="openModule('workbench')"><AppIcon name="experiment" :size="14" />进入联合工作台</button>
+            <button type="button" class="btn sm" :disabled="runtime.checking" @click="recheckRuntime"><AppIcon name="refresh" :size="14" />重新检测</button>
+            <button type="button" class="btn sm" @click="openRuntimeDiagnostics"><AppIcon name="settings" :size="14" />查看运行诊断</button>
           </div>
         </div>
-        <ul v-if="spectrometerDiagnostic?.evidence?.length" class="evidence-list">
-          <li v-for="(line, i) in spectrometerDiagnostic.evidence" :key="i">{{ line }}</li>
-        </ul>
-      </div>
 
-      <div class="panel">
-        <h3>驱动配置与修复</h3>
-        <div class="repair-actions">
-          <input v-model="state.spectrometerDllPath" type="text" placeholder="留空自动检测 avaspecx64.dll / avaspec.dll（AvaSoft 8 / SDK）" aria-label="光谱仪 DLL 路径" />
-          <button type="button" class="btn primary" :disabled="state.busy" @click="onSaveSpectrometer">保存并重新检测</button>
-          <button type="button" class="btn" :disabled="state.busy" @click="clearSpectrometerDll">清空恢复自动检测</button>
-          <button type="button" class="btn" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
-        </div>
+        <section class="panel repair-panel" :class="spectrometerDetailClass" role="alert">
+          <header class="repair-head">
+            <div class="repair-head-main">
+              <span class="repair-dot" aria-hidden="true"></span>
+              <h3>连接状态与诊断详情</h3>
+              <span v-if="spectrometerArch" class="repair-arch">{{ spectrometerArch }}</span>
+            </div>
+            <span v-if="runtime.checking" class="hint">检测中…</span>
+          </header>
+
+          <p class="repair-summary">{{ spectrometerDetailSummary }}</p>
+
+          <div v-if="spectrometerDetailGuidance" class="repair-guidance">
+            <span class="repair-guidance-label">排查建议</span>
+            <p>{{ spectrometerDetailGuidance }}</p>
+          </div>
+
+          <div v-if="spectrometerDiagnostic?.dll_path || spectrometerDiagnostic?.last_error" class="repair-meta">
+            <template v-if="spectrometerDiagnostic?.dll_path">
+              <span class="meta-key">驱动 DLL</span>
+              <span class="meta-value"><code>{{ spectrometerDiagnostic.dll_path }}</code></span>
+            </template>
+            <template v-if="spectrometerDiagnostic?.last_error">
+              <span class="meta-key">最近错误</span>
+              <span class="meta-value is-error">{{ spectrometerDiagnostic.last_error }}</span>
+            </template>
+          </div>
+
+          <div v-if="spectrometerDiagnostic?.devices?.length" class="device-list">
+            <article v-for="(device, i) in spectrometerDiagnostic.devices" :key="i" class="device-item">
+              <strong>{{ (device as any).serial_number || '未知序列号' }}</strong>
+              <span>{{ (device as any).user_friendly_name || '未命名设备' }}</span>
+              <span class="device-status">{{ (device as any).interface === 'eth' ? '网口' : 'USB' }} · {{ device.status_label }}</span>
+            </article>
+          </div>
+
+          <div v-if="spectrometerEvidence.length" class="evidence-box">
+            <h4>诊断依据</h4>
+            <ul>
+              <li v-for="(line, i) in spectrometerEvidence" :key="i">
+                <span v-if="line.label" class="evidence-key">{{ line.label }}</span>
+                <span class="evidence-values">
+                  <span v-for="(value, j) in line.values" :key="j" :class="{ mono: line.isPath }">{{ value }}</span>
+                </span>
+              </li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="panel repair-config-panel">
+          <h3>驱动配置与修复</h3>
+          <p class="hint">留空自动检测 avaspecx64.dll（64 位直连）与 avaspec.dll（32 位经桥接程序），也可填写 AvaSoft 8 / SDK 安装目录。</p>
+          <input v-model="state.spectrometerDllPath" class="repair-path-input" type="text" placeholder="留空自动检测 avaspecx64.dll / avaspec.dll（AvaSoft 8 / SDK）" aria-label="光谱仪 DLL 路径" />
+          <div class="repair-config-actions">
+            <button type="button" class="btn primary" :disabled="state.busy" @click="onSaveSpectrometer">保存并重新检测</button>
+            <button type="button" class="btn" :disabled="state.busy" @click="clearSpectrometerDll">清空恢复自动检测</button>
+            <button type="button" class="btn" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
+          </div>
+        </section>
       </div>
     </template>
 
     <!-- 能量计详情与修复 -->
     <template v-else-if="activeView === 'energymeter'">
-      <div class="detail-topbar">
-        <button type="button" class="btn sm" @click="backToHub"><AppIcon name="arrow" :size="14" />返回实验总览</button>
-        <h2>能量计（Thorlabs PM100USB）</h2>
-        <span v-if="energymeterDiagnostic" class="experiment-tag energymeter-tag" :class="energymeterDiagnostic.state">{{ energymeterBadgeText }}</span>
-        <div class="detail-topbar-actions">
-          <button type="button" class="btn sm primary" @click="openModule('workbench')"><AppIcon name="experiment" :size="14" />进入联合工作台</button>
-          <button type="button" class="btn sm" :disabled="runtime.checking" @click="recheckRuntime"><AppIcon name="refresh" :size="14" />重新检测</button>
-          <button type="button" class="btn sm" @click="openRuntimeDiagnostics"><AppIcon name="settings" :size="14" />查看运行诊断</button>
-        </div>
-      </div>
-
-      <div class="panel repair-panel" :class="energymeterBannerClass" role="alert">
-        <div class="device-banner-head">
-          <strong>连接状态与诊断详情</strong>
-          <span v-if="runtime.checking" class="hint">检测中…</span>
-        </div>
-        <p>{{ energymeterBannerText }}</p>
-        <p v-if="energymeterDiagnostic?.dll_path" class="hint">驱动 DLL：{{ energymeterDiagnostic.dll_path }}</p>
-        <div v-if="energymeterDiagnostic?.devices?.length" class="device-list">
-          <div v-for="(device, i) in energymeterDiagnostic.devices" :key="i" class="device-item">
-            <strong>{{ (device as any).sensor_name || device.serial_number || '未知仪表' }}</strong>
-            <span>{{ (device as any).user_friendly_name || (device as any).probe_name || '' }}</span>
-            <span>{{ (device as any).probe_type || device.status_label }}</span>
+      <div class="detail-shell">
+        <div class="detail-topbar">
+          <button type="button" class="btn sm" @click="backToHub"><AppIcon name="arrow" :size="14" />返回实验总览</button>
+          <h2>能量计（Thorlabs PM100USB）</h2>
+          <span v-if="energymeterDiagnostic" class="experiment-tag energymeter-tag" :class="energymeterDiagnostic.state">{{ energymeterBadgeText }}</span>
+          <div class="detail-topbar-actions">
+            <button type="button" class="btn sm primary" @click="openModule('workbench')"><AppIcon name="experiment" :size="14" />进入联合工作台</button>
+            <button type="button" class="btn sm" :disabled="runtime.checking" @click="recheckRuntime"><AppIcon name="refresh" :size="14" />重新检测</button>
+            <button type="button" class="btn sm" @click="openRuntimeDiagnostics"><AppIcon name="settings" :size="14" />查看运行诊断</button>
           </div>
         </div>
-        <ul v-if="energymeterDiagnostic?.evidence?.length" class="evidence-list">
-          <li v-for="(line, i) in energymeterDiagnostic.evidence" :key="i">{{ line }}</li>
-        </ul>
-      </div>
 
-      <div class="panel">
-        <h3>驱动配置与修复</h3>
-        <div class="repair-actions">
-          <input v-model="state.energymeterDllPath" type="text" placeholder="留空自动检测 TLPMX_64.dll / TLPM_64.dll（Thorlabs OPM）" aria-label="能量计 DLL 路径" />
-          <button type="button" class="btn primary" :disabled="state.busy" @click="onSaveEnergymeter">保存并重新检测</button>
-          <button type="button" class="btn" :disabled="state.busy" @click="clearEnergymeterDll">清空恢复自动检测</button>
-          <button type="button" class="btn" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
-        </div>
+        <section class="panel repair-panel" :class="energymeterDetailClass" role="alert">
+          <header class="repair-head">
+            <div class="repair-head-main">
+              <span class="repair-dot" aria-hidden="true"></span>
+              <h3>连接状态与诊断详情</h3>
+              <span v-if="energymeterArch" class="repair-arch">{{ energymeterArch }}</span>
+            </div>
+            <span v-if="runtime.checking" class="hint">检测中…</span>
+          </header>
+
+          <p class="repair-summary">{{ energymeterDetailSummary }}</p>
+
+          <div v-if="energymeterDetailGuidance" class="repair-guidance">
+            <span class="repair-guidance-label">排查建议</span>
+            <p>{{ energymeterDetailGuidance }}</p>
+          </div>
+
+          <div v-if="energymeterDiagnostic?.dll_path || energymeterDiagnostic?.last_error" class="repair-meta">
+            <template v-if="energymeterDiagnostic?.dll_path">
+              <span class="meta-key">驱动 DLL</span>
+              <span class="meta-value"><code>{{ energymeterDiagnostic.dll_path }}</code></span>
+            </template>
+            <template v-if="energymeterDiagnostic?.last_error">
+              <span class="meta-key">最近错误</span>
+              <span class="meta-value is-error">{{ energymeterDiagnostic.last_error }}</span>
+            </template>
+          </div>
+
+          <div v-if="energymeterDiagnostic?.devices?.length" class="device-list">
+            <article v-for="(device, i) in energymeterDiagnostic.devices" :key="i" class="device-item">
+              <strong>{{ (device as any).model_name || 'Thorlabs PM100USB' }} · {{ device.serial_number || '未知序列号' }}</strong>
+              <span>探头 {{ (device as any).sensor_name || '未识别' }} · {{ (device as any).sensor_type_label || '未知类型' }}</span>
+              <span class="device-status">{{ (device as any).manufacturer || 'Thorlabs' }} · {{ device.status_label }}</span>
+            </article>
+          </div>
+
+          <div v-if="energymeterEvidence.length" class="evidence-box">
+            <h4>诊断依据</h4>
+            <ul>
+              <li v-for="(line, i) in energymeterEvidence" :key="i">
+                <span v-if="line.label" class="evidence-key">{{ line.label }}</span>
+                <span class="evidence-values">
+                  <span v-for="(value, j) in line.values" :key="j" :class="{ mono: line.isPath }">{{ value }}</span>
+                </span>
+              </li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="panel repair-config-panel">
+          <h3>驱动配置与修复</h3>
+          <p class="hint">留空自动检测 64 位直连（TLPMX_64.dll / TLPM_64.dll）与 32 位桥接（TLPMX_32.dll / TLPM_32.dll）的 Thorlabs OPM 驱动。</p>
+          <input v-model="state.energymeterDllPath" class="repair-path-input" type="text" placeholder="留空自动检测 TLPMX_64.dll / TLPM_64.dll / TLPMX_32.dll / TLPM_32.dll（Thorlabs OPM）" aria-label="能量计 DLL 路径" />
+          <div class="repair-config-actions">
+            <button type="button" class="btn primary" :disabled="state.busy" @click="onSaveEnergymeter">保存并重新检测</button>
+            <button type="button" class="btn" :disabled="state.busy" @click="clearEnergymeterDll">清空恢复自动检测</button>
+            <button type="button" class="btn" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
+          </div>
+        </section>
       </div>
     </template>
   </div>
@@ -461,7 +619,6 @@ onMounted(() => {
 <style scoped>
 .experiment-page { --runtime-warning: #94600d; display: flex; flex-direction: column; gap: 16px }
 :global(:root[data-theme=dark] .experiment-page) { --runtime-warning: #efbe66 }
-.device-banner-head { display: flex; align-items: center; justify-content: space-between; gap: 10px }
 .experiment-tag { flex: none; padding: 2px 10px; border-radius: 999px; font-size: var(--text-meta); border: 1px solid var(--border); color: var(--muted) }
 .experiment-tag.is-good { color: var(--good); border-color: color-mix(in srgb, var(--good) 40%, var(--border)); background: color-mix(in srgb, var(--good) 10%, var(--panel)) }
 .spectrometer-tag { margin-left: 2px }
@@ -474,12 +631,12 @@ onMounted(() => {
 .spectrometer-tag.error { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, var(--border)); background: color-mix(in srgb, var(--bad) 10%, var(--panel)) }
 
 /* 封面总览页 */
-.experiment-cover { min-height: calc(100dvh - 128px); display: flex; flex-direction: column; justify-content: center; align-items: center; width: min(1040px, 100%); margin: 0 auto; padding: 32px 20px; box-sizing: border-box; gap: 28px }
+.experiment-cover { min-height: calc(100dvh - 128px); display: flex; flex-direction: column; justify-content: center; align-items: center; width: min(960px, 100%); margin: 0 auto; padding: 32px 20px; box-sizing: border-box; gap: 28px }
 .cover-hero { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center }
 .cover-hero h2 { margin: 0 }
 .cover-subtitle { margin: 0; color: var(--muted) }
 .cover-actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; margin-top: 6px }
-.module-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; width: 100% }
+.module-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; width: 100% }
 .module-card { display: flex; flex-direction: column; gap: 8px; text-align: left; padding: 18px; border-radius: 12px; border: 1px solid var(--border); background: var(--panel); cursor: pointer; font: inherit; color: inherit; transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease }
 .module-card:hover { transform: translateY(-2px); box-shadow: 0 8px 22px color-mix(in srgb, var(--text) 10%, transparent) }
 .module-card.is-ok { border-color: color-mix(in srgb, var(--good) 45%, var(--border)) }
@@ -499,19 +656,78 @@ onMounted(() => {
 .module-action.is-error { color: var(--bad) }
 
 /* 详情子视图 */
-.detail-topbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap }
-.detail-topbar h2 { margin: 0 }
+.detail-shell { display: flex; flex-direction: column; gap: 20px; width: min(1040px, 100%); margin: 0 auto }
+.detail-shell.is-stage { width: min(1180px, 100%) }
+.detail-topbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 2px 2px 0 }
+.detail-topbar h2 { margin: 0; line-height: 1.4 }
+.detail-topbar .experiment-tag { margin-left: 2px }
 .detail-topbar-actions { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap }
-.repair-panel { display: flex; flex-direction: column; gap: 8px }
-.repair-panel.is-error { border-color: color-mix(in srgb, var(--bad) 45%, var(--border)); background: color-mix(in srgb, var(--bad) 8%, var(--panel)) }
-.repair-panel.is-warning { border-color: color-mix(in srgb, var(--runtime-warning) 45%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 8%, var(--panel)) }
-.repair-panel.is-ok { border-color: color-mix(in srgb, var(--good) 40%, var(--border)); background: color-mix(in srgb, var(--good) 6%, var(--panel)) }
-.repair-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center }
-.repair-actions input { flex: 1; min-width: 200px }
-.evidence-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: var(--text-meta); color: var(--muted) }
-.device-list { display: flex; flex-direction: column; gap: 6px }
-.device-item { display: flex; gap: 8px; flex-wrap: wrap; font-size: var(--text-meta) }
-.device-item span { color: var(--muted) }
+
+/* 连接状态与诊断详情 */
+.repair-panel { display: flex; flex-direction: column; gap: 16px; padding: 22px 26px; border-radius: 14px; border-left-width: 4px; border-left-style: solid; border-left-color: var(--border) }
+.repair-panel.is-error { border-color: color-mix(in srgb, var(--bad) 42%, var(--border)); border-left-color: var(--bad); background: color-mix(in srgb, var(--bad) 5%, var(--panel)) }
+.repair-panel.is-warning { border-color: color-mix(in srgb, var(--runtime-warning) 42%, var(--border)); border-left-color: var(--runtime-warning); background: color-mix(in srgb, var(--runtime-warning) 5%, var(--panel)) }
+.repair-panel.is-ok { border-color: color-mix(in srgb, var(--good) 35%, var(--border)); border-left-color: var(--good); background: color-mix(in srgb, var(--good) 4%, var(--panel)) }
+
+.repair-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap }
+.repair-head-main { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap }
+.repair-head h3 { margin: 0; font-size: var(--text-body); font-weight: 600; line-height: 1.5 }
+.repair-dot { width: 9px; height: 9px; flex: none; border-radius: 50%; background: var(--muted) }
+.repair-panel.is-error .repair-dot { background: var(--bad) }
+.repair-panel.is-warning .repair-dot { background: var(--runtime-warning) }
+.repair-panel.is-ok .repair-dot { background: var(--good) }
+.repair-arch { flex: none; padding: 2px 9px; border-radius: 6px; font-size: var(--text-meta); border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--border)); color: var(--accent-text); background: color-mix(in srgb, var(--accent) 8%, var(--panel)) }
+
+.repair-summary { margin: 0; font-size: 15px; font-weight: 600; line-height: 1.6; color: var(--text); overflow-wrap: anywhere }
+.repair-panel.is-error .repair-summary { color: color-mix(in srgb, var(--bad) 78%, var(--text)) }
+.repair-panel.is-warning .repair-summary { color: color-mix(in srgb, var(--runtime-warning) 82%, var(--text)) }
+
+.repair-guidance { display: flex; flex-direction: column; gap: 6px; padding: 12px 16px; border-radius: 10px; background: var(--panel-soft); border: 1px solid var(--border) }
+.repair-guidance-label { font-size: var(--text-meta); font-weight: 600; letter-spacing: .04em; color: var(--muted) }
+.repair-guidance p { margin: 0; font-size: 13.5px; line-height: 1.65; color: var(--text); overflow-wrap: anywhere }
+
+.repair-meta { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 8px 14px; align-items: start }
+.meta-key { font-size: var(--text-aux); color: var(--muted); line-height: 1.7; padding-top: 1px }
+.meta-value { min-width: 0; line-height: 1.7; overflow-wrap: anywhere }
+.meta-value code { display: inline-block; max-width: 100%; padding: 3px 8px; border-radius: 6px; background: var(--panel-soft); border: 1px solid var(--border); font-family: var(--font-code); font-size: var(--text-meta); color: var(--text); overflow-wrap: anywhere; word-break: break-all }
+.meta-value.is-error { color: var(--bad) }
+
+/* 设备列表 */
+.device-list { display: flex; flex-direction: column; gap: 10px }
+.device-item { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); min-width: 0 }
+.device-item strong { font-size: var(--text-body); line-height: 1.5 }
+.device-item span { font-size: var(--text-aux); color: var(--muted); line-height: 1.55; overflow-wrap: anywhere }
+.device-item .device-status { color: var(--text) }
+
+/* 诊断依据 */
+.evidence-box { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border-radius: 10px; background: var(--panel-soft); border: 1px solid var(--border) }
+.evidence-box h4 { margin: 0; font-size: var(--text-aux); font-weight: 600; color: var(--muted) }
+.evidence-box ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px }
+.evidence-box li { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 10px; align-items: start; font-size: 13px; line-height: 1.6 }
+.evidence-key { color: var(--muted); overflow-wrap: anywhere }
+.evidence-values { display: flex; flex-direction: column; gap: 4px; min-width: 0; overflow-wrap: anywhere }
+.evidence-values > span { overflow-wrap: anywhere; word-break: break-all; line-height: 1.6 }
+.evidence-values > span.mono { font-family: var(--font-code); font-size: var(--text-meta); padding: 2px 7px; border-radius: 5px; background: var(--panel); border: 1px solid var(--border); word-break: break-all }
+.evidence-box li:not(:has(.evidence-key)) { grid-template-columns: minmax(0, 1fr) }
+
+/* 驱动配置与修复 */
+.repair-config-panel { display: flex; flex-direction: column; gap: 14px; padding: 22px 26px; border-radius: 14px }
+.repair-config-panel h3 { margin: 0; font-size: var(--text-body); font-weight: 600 }
+.repair-config-panel > .hint { margin: 0; line-height: 1.6 }
+.repair-path-input { width: 100%; min-height: 40px; height: 40px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--input); color: var(--text); font-family: var(--font-code); font-size: var(--text-aux) }
+.repair-config-actions { display: flex; gap: 10px; flex-wrap: wrap }
+.repair-config-inline { display: flex; flex-direction: column; gap: 10px; padding-top: 4px }
+
+.repair-config-panel > summary { display: flex; align-items: center; gap: 9px; cursor: pointer; font-size: var(--text-body); font-weight: 600; line-height: 1.5; list-style: none }
+.repair-config-panel > summary::-webkit-details-marker { display: none }
+.repair-config-panel[open] > summary { margin-bottom: 2px }
+
+@media (max-width: 640px) {
+  .repair-panel, .repair-config-panel { padding: 18px 16px }
+  .repair-meta { grid-template-columns: minmax(0, 1fr); gap: 4px 0 }
+  .meta-key { padding-top: 6px }
+  .evidence-box li { grid-template-columns: minmax(0, 1fr); gap: 4px }
+}
 
 /* 联合实验工作台 */
 .capsule-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
@@ -533,6 +749,6 @@ onMounted(() => {
 .workbench-alert.is-error { border-color: color-mix(in srgb, var(--bad) 55%, var(--border)); background: color-mix(in srgb, var(--bad) 8%, var(--panel)); color: var(--bad) }
 .workbench-alert.is-warning { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 8%, var(--panel)); color: var(--runtime-warning) }
 
-@media (max-width: 960px) { .module-grid { grid-template-columns: 1fr } }
+@media (max-width: 720px) { .module-grid { grid-template-columns: 1fr } }
 @media (max-width: 1120px) { .workbench-grid { grid-template-columns: minmax(0, 1fr) } .workbench-spec { height: auto } }
 </style>

@@ -26,6 +26,37 @@ namespace SimLIBS.StageBridge
         private Thread _scriptThread;
         private CancellationTokenSource _scriptCts;
         private volatile bool _scriptRunning;
+        private volatile bool _scriptPaused;
+
+        /// <summary>当前脚本展开后的绝对坐标步骤（续跑断点即 _resumeIndex）。</summary>
+        private readonly List<ScriptStep> _scriptSteps = new List<ScriptStep>();
+        private int _resumeIndex;
+
+        /// <summary>单个脚本步骤：Home 或单轴绝对定位；相对指令在首次执行时解析为绝对目标。</summary>
+        private class ScriptStep
+        {
+            public bool IsHome;
+            public ushort Axis;
+            public float Target;
+            public bool IsRelative;
+            public float Delta;
+            public bool Resolved;
+
+            public static ScriptStep Absolute(ushort axis, float target)
+            {
+                return new ScriptStep { Axis = axis, Target = target };
+            }
+
+            public static ScriptStep Relative(ushort axis, float delta)
+            {
+                return new ScriptStep { Axis = axis, IsRelative = true, Delta = delta };
+            }
+
+            public static ScriptStep Home(ushort axis)
+            {
+                return new ScriptStep { IsHome = true, Axis = axis };
+            }
+        }
 
         // ---- 回零执行状态 ----
         private Thread _homeThread;
@@ -139,6 +170,12 @@ namespace SimLIBS.StageBridge
         {
             Stop();
             Native9030.ExitCard_9030(_board_NO);
+            lock (_lock)
+            {
+                _scriptSteps.Clear();
+                _resumeIndex = 0;
+                _scriptPaused = false;
+            }
             _initialized = false;
         }
 
@@ -409,8 +446,13 @@ namespace SimLIBS.StageBridge
                 {
                     return "程序正在执行，请终止程序后再执行";
                 }
+                // 新脚本重置旧的暂停断点
+                _scriptSteps.Clear();
+                _resumeIndex = 0;
+                _scriptPaused = false;
+                ParseSteps(codes);
                 _scriptCts = new CancellationTokenSource();
-                _scriptThread = new Thread(() => codeWorker(codes, _scriptCts.Token));
+                _scriptThread = new Thread(() => codeWorker(_scriptCts.Token));
                 _scriptThread.IsBackground = true;
                 _scriptRunning = true;
                 _scriptThread.Start();
@@ -418,113 +460,181 @@ namespace SimLIBS.StageBridge
             }
         }
 
-        private void codeWorker(string[] strs, CancellationToken ct)
+        /// <summary>
+        /// 把脚本展开为按顺序执行的绝对坐标步骤。
+        /// G,xTarget,yStep,count 在启动时捕获初始 xstart/ystart 并展开为 count*4 步，
+        /// 这样弓形扫描中途停止再继续也不会偏移网格起点。
+        /// XI/YI 在执行到该步时才计算绝对目标（见 codeWorker），中途取消可保留已算目标。
+        /// </summary>
+        private void ParseSteps(string[] codes)
         {
+            if (codes == null) return;
+            foreach (string raw in codes)
+            {
+                if (raw == null) continue;
+                string[] ps = raw.Split(',');
+                string name = ps[0].Trim().ToUpperInvariant();
+                switch (name)
+                {
+                    case "G":
+                        {
+                            float xTarget, yStep;
+                            int count;
+                            if (!TryParseFloat(ps, 1, out xTarget) ||
+                                !TryParseFloat(ps, 2, out yStep) ||
+                                !TryParseInt(ps, 3, out count)) break;
+                            float xstart = ReadAxisPos(0);
+                            float curY = ReadAxisPos(1);
+                            for (int j = 0; j < count; j++)
+                            {
+                                _scriptSteps.Add(ScriptStep.Absolute(0, xstart + xTarget));
+                                curY += yStep;
+                                _scriptSteps.Add(ScriptStep.Absolute(1, curY));
+                                _scriptSteps.Add(ScriptStep.Absolute(0, xstart));
+                                curY += yStep;
+                                _scriptSteps.Add(ScriptStep.Absolute(1, curY));
+                            }
+                            break;
+                        }
+                    case "HOMEX":
+                        _scriptSteps.Add(ScriptStep.Home(0));
+                        break;
+                    case "HOMEY":
+                        _scriptSteps.Add(ScriptStep.Home(1));
+                        break;
+                    case "X":
+                        {
+                            float target;
+                            if (TryParseFloat(ps, 1, out target))
+                                _scriptSteps.Add(ScriptStep.Absolute(0, target));
+                            break;
+                        }
+                    case "XI":
+                        {
+                            float delta;
+                            if (TryParseFloat(ps, 1, out delta))
+                                _scriptSteps.Add(ScriptStep.Relative(0, delta));
+                            break;
+                        }
+                    case "Y":
+                        {
+                            float target;
+                            if (TryParseFloat(ps, 1, out target))
+                                _scriptSteps.Add(ScriptStep.Absolute(1, target));
+                            break;
+                        }
+                    case "YI":
+                        {
+                            float delta;
+                            if (TryParseFloat(ps, 1, out delta))
+                                _scriptSteps.Add(ScriptStep.Relative(1, delta));
+                            break;
+                        }
+                }
+            }
+        }
+
+        private static bool TryParseFloat(string[] ps, int index, out float value)
+        {
+            value = 0;
+            if (ps == null || index >= ps.Length) return false;
+            return float.TryParse(ps[index].Trim(), out value);
+        }
+
+        private static bool TryParseInt(string[] ps, int index, out int value)
+        {
+            value = 0;
+            if (ps == null || index >= ps.Length) return false;
+            return int.TryParse(ps[index].Trim(), out value);
+        }
+
+        /// <summary>
+        /// 继续执行上次被停止的脚本：从 _resumeIndex 起执行剩余步骤。
+        /// 正在执行、无断点或已无剩余步骤时返回中文错误信息。
+        /// </summary>
+        public string ResumeScript()
+        {
+            lock (_lock)
+            {
+                if (_scriptRunning)
+                {
+                    return "程序正在执行，请勿重复启动";
+                }
+                if (!_scriptPaused || _scriptSteps.Count == 0 || _resumeIndex >= _scriptSteps.Count)
+                {
+                    return "当前没有可继续运行的已中断程序";
+                }
+                _scriptPaused = false;
+                _scriptRunning = true;
+                _scriptCts = new CancellationTokenSource();
+                _scriptThread = new Thread(() => codeWorker(_scriptCts.Token));
+                _scriptThread.IsBackground = true;
+                _scriptThread.Start();
+                return null;
+            }
+        }
+
+        private void codeWorker(CancellationToken ct)
+        {
+            bool interrupted = false;
             try
             {
-                int num = strs.Length;
-                for (int j = 0; j < num; j++)
+                while (_resumeIndex < _scriptSteps.Count)
                 {
                     ct.ThrowIfCancellationRequested();
-                    string one = strs[j];
-                    char[] sp = { ',' };
-                    string[] codeStr = one.Split(sp);
-                    string fName = codeStr[0].Trim().ToUpper();   // 指令名转大写
-                    switch (fName)
+                    ScriptStep step = _scriptSteps[_resumeIndex];
+                    if (step.IsHome)
                     {
-                        case "G":
-                            FunG(codeStr, ct);
-                            break;
-                        case "HOMEX":
-                            GoHomeX(ct);
-                            break;
-                        case "HOMEY":
-                            GoHomeY(ct);
-                            break;
-                        case "X":
-                            FunX(codeStr, ct);
-                            break;
-                        case "XI":
-                            FunXI(codeStr, ct);
-                            break;
-                        case "Y":
-                            FunY(codeStr, ct);
-                            break;
-                        case "YI":
-                            FunYI(codeStr, ct);
-                            break;
+                        if (step.Axis == 0) GoHomeX(ct); else GoHomeY(ct);
                     }
+                    else
+                    {
+                        if (step.IsRelative && !step.Resolved)
+                        {
+                            // 相对指令：执行该步时计算并记录绝对目标，续跑时沿同一目标走
+                            step.Target = ReadAxisPos(step.Axis) + step.Delta;
+                            step.Resolved = true;
+                        }
+                        axisMoveSyn(step.Axis, step.Target, ct);
+                    }
+                    _resumeIndex++;
                 }
             }
             catch (OperationCanceledException)
             {
-                // 脚本被 Stop() 取消：正常结束
+                // 脚本被 Stop() 取消：保留剩余步骤，等待 ResumeScript()
+                interrupted = true;
+            }
+            catch (Exception)
+            {
+                // 硬件异常同样保留断点，避免已完成的步骤被重跑
+                interrupted = true;
             }
             finally
             {
-                _scriptRunning = false;
+                lock (_lock)
+                {
+                    // 断点与运行标志一起更新，避免新脚本在清理过程中启动
+                    if (interrupted && _resumeIndex < _scriptSteps.Count)
+                    {
+                        _scriptPaused = true;
+                    }
+                    else
+                    {
+                        _scriptSteps.Clear();
+                        _resumeIndex = 0;
+                        _scriptPaused = false;
+                    }
+                    _scriptRunning = false;
+                }
             }
         }
 
-        /// <summary>弓形轨迹指令 G：走完X，走Y，走-X，增量走Y，走X，重复 count 次</summary>
-        private void FunG(string[] ps, CancellationToken ct)
+        /// <summary>双轴同时定位：两次 MoveAxis 均为非阻塞硬件启动。</summary>
+        public void MoveXY(float x, float y)
         {
-            float xTarget = 0;
-            float.TryParse(ps[1], out xTarget);
-            float yStep = 0;
-            float.TryParse(ps[2], out yStep);
-            int count = 0;
-            int.TryParse(ps[3], out count);
-
-            float xstart = ReadAxisPos(0);
-            float ystart = ReadAxisPos(1);
-            float curY = ystart;
-            for (int j = 0; j < count; j++)
-            {
-                axisMoveSyn(0, xstart + xTarget, ct);
-                axisMoveSyn(1, curY + yStep, ct);
-                curY = curY + yStep;
-                axisMoveSyn(0, xstart, ct);
-                axisMoveSyn(1, curY + yStep, ct);
-                curY = curY + yStep;
-            }
-        }
-
-        /// <summary>X轴移动到绝对坐标（同步）</summary>
-        private void FunX(string[] ps, CancellationToken ct)
-        {
-            float target = 0;
-            float.TryParse(ps[1], out target);
-            axisMoveSyn(0, target, ct);
-        }
-
-        /// <summary>X轴相对当前位置增量移动（同步）</summary>
-        private void FunXI(string[] ps, CancellationToken ct)
-        {
-            float target = 0;
-            float.TryParse(ps[1], out target);
-            float start = ReadAxisPos(0);
-            axisMoveSyn(0, start + target, ct);
-        }
-
-        /// <summary>Y轴移动到绝对坐标（同步）</summary>
-        private void FunY(string[] ps, CancellationToken ct)
-        {
-            float target = 0;
-            float.TryParse(ps[1], out target);
-            axisMoveSyn(1, target, ct);
-        }
-
-        /// <summary>
-        /// Y轴相对当前位置增量移动（同步）。
-        /// 注意：读取 ReadAxisPos(1)（Y 轴），修正原代码读 X 轴的笔误，避免 Y 轴增量指令撞机。
-        /// </summary>
-        private void FunYI(string[] ps, CancellationToken ct)
-        {
-            float target = 0;
-            float.TryParse(ps[1], out target);
-            float start = ReadAxisPos(1);
-            axisMoveSyn(1, start + target, ct);
+            MoveAxis(0, x);
+            MoveAxis(1, y);
         }
 
         // ================= 停止 / 状态 / 参数 =================
@@ -560,6 +670,16 @@ namespace SimLIBS.StageBridge
             {
                 ioBits.Add(ReadIOBit(i));
             }
+            bool scriptRunning, scriptPaused;
+            int scriptStep, scriptTotal;
+            lock (_lock)
+            {
+                // 脚本步骤列表会被执行线程改写，计数需在锁内读取
+                scriptRunning = _scriptRunning;
+                scriptPaused = _scriptPaused;
+                scriptStep = _resumeIndex;
+                scriptTotal = _scriptSteps.Count;
+            }
             return new Dictionary<string, object>
             {
                 { "initialized", _initialized },
@@ -568,7 +688,10 @@ namespace SimLIBS.StageBridge
                 { "x_state", ReadAxisState(0) },
                 { "y_state", ReadAxisState(1) },
                 { "io_bits", ioBits },
-                { "script_running", _scriptRunning },
+                { "script_running", scriptRunning },
+                { "script_paused", scriptPaused },
+                { "script_step", scriptStep },
+                { "script_total", scriptTotal },
                 { "limits_enabled", _limitsEnabled },
             };
         }

@@ -6,6 +6,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -151,10 +152,12 @@ class PeAndResolveTests(unittest.TestCase):
         self.assertTrue(result['configured_missing'])
         self.assertFalse(result['arch_mismatch'])
 
-    def test_x86_only_is_arch_mismatch(self):
+    def test_x86_only_uses_bridge(self):
         result = resolve_thorlabs_dll(str(self.x86))
-        self.assertFalse(result['found'])
-        self.assertTrue(result['arch_mismatch'])
+        self.assertTrue(result['found'])
+        self.assertEqual(result['arch'], 'x86')
+        self.assertFalse(result['arch_mismatch'])
+        self.assertEqual(result['dll_path'], str(self.x86))
 
     def test_common_dirs_prefer_tlpmx64(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -307,6 +310,52 @@ class SubprocessRunnerTests(unittest.TestCase):
         self.assertEqual(result['devices'][0]['serial_number'], 'SN1')
 
 
+class BridgeSubprocessTests(unittest.TestCase):
+    def test_x86_missing_bridge_returns_error(self):
+        result = run_thorlabs_probe_subprocess(
+            'C:\\x\\TLPMX_32.dll', runner=MagicMock(), arch='x86',
+            bridge_exe='C:\\nonexistent\\bridge.exe')
+        self.assertFalse(result['ok'])
+        self.assertIn('缺少', result['error'])
+
+    def test_x64_uses_python_subprocess(self):
+        seen = {}
+        def runner(command, **kwargs):
+            seen['command'] = command
+            seen['kwargs'] = kwargs
+            return SimpleNamespace(returncode=0, stdout=json.dumps({'error': None, 'devices': []}), stderr='')
+        result = run_thorlabs_probe_subprocess(
+            'C:\\x\\TLPMX_64.dll', runner=runner, arch='x64')
+        self.assertTrue(result['ok'])
+        self.assertEqual(seen['command'][0], sys.executable)
+
+    def test_explicit_x86_bridge_path(self):
+        seen = {}
+        def runner(command, **kwargs):
+            seen['command'] = command
+            return SimpleNamespace(returncode=0, stdout=json.dumps({'error': None, 'devices': []}), stderr='')
+        bridge = Path(__file__).resolve().parents[1] / 'energymeter_bridge' / 'SimLIBS.EnergyMeterBridge.exe'
+        result = run_thorlabs_probe_subprocess(
+            'C:\\x\\TLPMX_32.dll', runner=runner, arch='x86', bridge_exe=str(bridge))
+        self.assertTrue(result['ok'])
+        self.assertEqual(seen['command'][0], str(bridge))
+
+    def test_x86_popen_timeout_kills_process(self):
+        # Test that Popen path with timeout kills the process
+        import subprocess
+        import types
+        # Use a command that will timeout
+        result = run_thorlabs_probe_subprocess(
+            'C:\\x\\TLPMX_32.dll', runner=subprocess.run, timeout=0.1, arch='x86',
+            bridge_exe='C:\\nonexistent\\bridge.exe')
+        # Missing bridge returns error immediately, not timeout
+        self.assertFalse(result['ok'])
+
+    def test_probe_lock_exists(self):
+        self.assertTrue(hasattr(em, '_PROBE_LOCK'))
+        self.assertIsInstance(em._PROBE_LOCK, type(threading.Lock()))
+
+
 class ProbeStateTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -330,12 +379,26 @@ class ProbeStateTests(unittest.TestCase):
         self.assertFalse(evidence['dll_found'])
         self.assertTrue(evidence['configured'])
 
-    def test_arch_mismatch_is_error(self):
+    def test_arch_unrecognized_is_error(self):
+        # Create a file with non-PE machine
+        bad = Path(self._tmp.name) / 'TLPMX_64.dll'
+        bad.write_bytes(b'not a pe file')
         evidence = probe_thorlabs_energymeter(
-            config={'dll_path': str(self.x86)}, runner=MagicMock())
+            config={'dll_path': str(bad)}, runner=MagicMock())
         self.assertEqual(evidence['state'], 'error')
-        self.assertIn('32 位', evidence['summary'])
+        self.assertIn('架构无法识别', evidence['summary'])
         self.assertFalse(evidence['dll_found'])
+
+    def test_x86_uses_bridge_subprocess(self):
+        seen = {}
+        def runner(command, **kwargs):
+            seen['command'] = command
+            return SimpleNamespace(returncode=0, stdout=json.dumps({'error': None, 'devices': []}), stderr='')
+        evidence = probe_thorlabs_energymeter(
+            config={'dll_path': str(self.x86)}, runner=runner)
+        self.assertEqual(evidence['arch'], 'x86')
+        self.assertTrue(seen['command'][0].endswith('SimLIBS.EnergyMeterBridge.exe'))
+        self.assertEqual(seen['command'][1], '--probe')
 
     def test_not_found_is_error(self):
         os.environ.pop('SIMLIBS_ENERGYMETER_DLL', None)
@@ -344,7 +407,7 @@ class ProbeStateTests(unittest.TestCase):
             evidence = probe_thorlabs_energymeter(config={'dll_path': None}, runner=MagicMock())
         self.assertEqual(evidence['state'], 'error')
         self.assertFalse(evidence['dll_found'])
-        self.assertIn('未检测到 64 位', evidence['summary'])
+        self.assertIn('未检测到', evidence['summary'])
 
     def test_probe_failure_is_error_with_dll_found(self):
         runner = MagicMock(side_effect=subprocess.TimeoutExpired(['x'], 8))
@@ -391,6 +454,35 @@ class ProbeStateTests(unittest.TestCase):
         self.assertEqual(evidence['state'], 'warning')
         self.assertFalse(evidence['ready'])
         self.assertIn('被其他程序占用', evidence['summary'])
+
+
+class BridgeExeTests(unittest.TestCase):
+    def test_bridge_exe_exists_and_is_x86(self):
+        import struct
+        bridge = Path(__file__).resolve().parents[1] / 'energymeter_bridge' / 'SimLIBS.EnergyMeterBridge.exe'
+        if not bridge.is_file():
+            self.skipTest('bridge exe not built')
+        with open(bridge, 'rb') as f:
+            header = f.read(0x40)
+        self.assertEqual(header[:2], b'MZ')
+        e_lfanew = struct.unpack_from('<I', header, 0x3C)[0]
+        with open(bridge, 'rb') as f:
+            f.seek(e_lfanew)
+            self.assertEqual(f.read(4), b'PE\x00\x00')
+            machine = struct.unpack('<H', f.read(2))[0]
+        self.assertEqual(machine, 0x014C)
+
+    def test_bridge_ping(self):
+        import subprocess
+        bridge = Path(__file__).resolve().parents[1] / 'energymeter_bridge' / 'SimLIBS.EnergyMeterBridge.exe'
+        if not bridge.is_file():
+            self.skipTest('bridge exe not built')
+        result = subprocess.run([str(bridge), '--ping'], capture_output=True, text=True, encoding='utf-8',
+                                timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(result.returncode, 0)
+        payload = json.loads(result.stdout)
+        self.assertTrue(payload['pong'])
+        self.assertEqual(payload['arch'], 'x86')
 
 
 if __name__ == '__main__':

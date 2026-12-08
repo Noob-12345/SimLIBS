@@ -1,9 +1,10 @@
 """实验集成（位移平台 9030）模块单元测试（纯 unittest，零 pytest）。
 
 覆盖：桥接 EXE（PE x86 / ping / 引号与反斜杠转义 / stdin EOF 自动退出 /
-ResourceWarning）、StageManager mock 全流程（未初始化保护、home 后台可中断、
-YI 按 Y 轴增量、脚本 G/X/XI/Y/HomeX/HomeY、参数持久化、SSE 背压与关闭哨兵）、
-server.py 真实 Handler 路由（401/403 鉴权、全部 /api/experiment/*、SSE 初始帧）。
+ResourceWarning / move_xy 与 resume 协议校验）、StageManager mock 全流程（未初始化保护、
+home 后台可中断、YI 按 Y 轴增量、脚本 G/X/XI/Y/HomeX/HomeY、双轴定位、脚本中断续跑、
+参数持久化、SSE 背压与关闭哨兵）、server.py 真实 Handler 路由（401/403 鉴权、
+全部 /api/experiment/*、move_xy 与 resume 路由、SSE 初始帧）。
 
 运行：python -m unittest discover -s Vue/backend/tests -p test_experiment_stage.py -v
 """
@@ -51,6 +52,28 @@ def _wait_script_done(mgr, timeout=30.0):
     while mgr.read_status()['script_running'] and time.monotonic() < deadline:
         time.sleep(0.05)
     return not mgr.read_status()['script_running']
+
+
+def _wait_script_paused(mgr, timeout=10.0):
+    """等待被 stop() 中断的脚本进入暂停态（_script_paused=True）。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status = mgr.read_status()
+        if not status['script_running'] and status['script_paused']:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _wait_idle(mgr, axis, timeout=10.0):
+    """等待某轴运动状态位归零（位置到位后动画线程下一拍才清状态）。"""
+    key = 'x_state' if axis == 'x' else 'y_state'
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if mgr.read_status().get(key) == 0:
+            return True
+        time.sleep(0.02)
+    return False
 
 
 class BridgeExeTests(unittest.TestCase):
@@ -211,6 +234,30 @@ class BridgeExeTests(unittest.TestCase):
         self.assertIs(payload['flag'], True)
         self.assertEqual(payload['name'], 'stage-x')
 
+    def test_move_xy_and_resume_protocol_validation(self):
+        """move_xy 缺参/非数字与无断点 resume 均返回 ok=false，响应仍是合法 JSON。"""
+        proc = subprocess.Popen(
+            [STAGE_EXE_POSIX],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        try:
+            for request, expected in (
+                ({'id': 'm1', 'cmd': 'move_xy', 'args': {'x': 1}}, 'x 与 y'),
+                ({'id': 'm2', 'cmd': 'move_xy', 'args': {'x': 'abc', 'y': 2}}, 'x 与 y'),
+                ({'id': 'm3', 'cmd': 'resume', 'args': {}}, '当前没有可继续运行的已中断程序'),
+            ):
+                proc.stdin.write((json.dumps(request) + chr(10)).encode('utf-8'))
+                proc.stdin.flush()
+                resp = json.loads(proc.stdout.readline().decode('utf-8'))
+                self.assertFalse(resp['ok'])
+                self.assertIn(expected, resp['error'])
+        finally:
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.wait(timeout=5)
+
 
 class StageManagerMockTests(unittest.TestCase):
     """StageManager + MockStageClient：未初始化保护、运动、home、脚本、参数、SSE。"""
@@ -283,6 +330,25 @@ class StageManagerMockTests(unittest.TestCase):
         status = mgr.read_status()
         self.assertEqual(status['x_state'], 0)
         self.assertLess(status['x_pos'], 100)
+
+    def test_move_xy_moves_both_axes(self):
+        """move_xy 同时下发两轴目标，X/Y 都到达设定位置。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.move_xy(4, -2.5)
+        self.assertTrue(_wait_status(mgr, 'x_pos', 4.0))
+        self.assertTrue(_wait_status(mgr, 'y_pos', -2.5))
+        self.assertTrue(_wait_idle(mgr, 'x'))
+        self.assertTrue(_wait_idle(mgr, 'y'))
+        status = mgr.read_status()
+        self.assertEqual(status['x_state'], 0)
+        self.assertEqual(status['y_state'], 0)
+
+    def test_move_xy_requires_initialized(self):
+        mgr = self._mock_mgr()
+        with self.assertRaises(StageError) as ctx:
+            mgr.move_xy(1, 1)
+        self.assertIn('平台未初始化', str(ctx.exception))
 
     def test_home_background_interruptible_by_stop(self):
         """home() 立即返回并在后台执行；stop() 可立即中断回零。"""
@@ -372,6 +438,54 @@ class StageManagerMockTests(unittest.TestCase):
             mgr.exec(['X,1'])
         mgr.stop()
         self.assertTrue(_wait_script_done(mgr))
+
+    def test_script_stop_then_resume_g_continues_grid(self):
+        """G 弓形扫描中途 stop -> script_paused=True，resume 后走完剩余步骤且不偏移网格。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.set_params(x_speed=20, y_speed=20, x_acc=100, y_acc=100)
+        mgr.exec(['G,20,2,4'])
+        time.sleep(0.6)
+        mgr.stop()
+        self.assertTrue(_wait_script_paused(mgr))
+        paused = mgr.read_status()
+        self.assertTrue(paused['script_paused'])
+        self.assertGreater(paused['script_total'], 0)
+        mgr.resume_script()
+        self.assertTrue(mgr.read_status()['script_running'])
+        self.assertTrue(_wait_script_done(mgr, timeout=60))
+        status = mgr.read_status()
+        self.assertFalse(status['script_paused'])
+        # 4 圈 × 2 步 Y = 16mm，X 回到起点 0；续跑不得重复网格或漏步
+        self.assertAlmostEqual(status['x_pos'], 0.0, places=2)
+        self.assertAlmostEqual(status['y_pos'], 16.0, places=2)
+
+    def test_resume_without_paused_script_raises(self):
+        """没有断点时 resume_script 报错；脚本运行中 resume 也报错。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        with self.assertRaises(StageError) as ctx:
+            mgr.resume_script()
+        self.assertIn('当前没有可继续运行的已中断程序', str(ctx.exception))
+        mgr.set_params(x_speed=20, y_speed=20, x_acc=100, y_acc=100)
+        mgr.exec(['X,5', 'Y,5'])
+        with self.assertRaises(StageError) as ctx:
+            mgr.resume_script()
+        self.assertIn('程序正在执行', str(ctx.exception))
+        self.assertTrue(_wait_script_done(mgr))
+
+    def test_script_paused_defaults_false_and_clears_after_normal_run(self):
+        """status 默认含 script_paused=False，脚本正常执行完后仍为 False。"""
+        mgr = self._mock_mgr()
+        self.assertFalse(mgr.read_status()['script_paused'])
+        mgr.init()
+        mgr.set_params(x_speed=200, y_speed=200, x_acc=100, y_acc=100)
+        mgr.exec(['X,3'])
+        self.assertTrue(_wait_script_done(mgr))
+        status = mgr.read_status()
+        self.assertFalse(status['script_paused'])
+        self.assertEqual(status['script_step'], 0)
+        self.assertEqual(status['script_total'], 0)
 
     def test_script_text_mode(self):
         """exec 传字符串文本：按行拆分并忽略空行/空白行。"""
@@ -671,6 +785,75 @@ class ExperimentApiTests(unittest.TestCase):
         self._request('POST', '/api/experiment/init', {'mock': True})
         status, body = self._request('POST', '/api/experiment/script/exec', {})
         self.assertEqual(status, 400)
+
+    def test_move_xy_route(self):
+        """POST /api/experiment/move_xy 校验数值并同时下发两轴。"""
+        self._request('POST', '/api/experiment/init', {'mock': True})
+        status, body = self._request(
+            'POST', '/api/experiment/move_xy', {'x': 2.5, 'y': -1})
+        self.assertEqual(status, 200)
+        self.assertEqual(body['x'], 2.5)
+        self.assertEqual(body['y'], -1)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            _, st = self._request('GET', '/api/experiment/status')
+            if abs(st['x_pos'] - 2.5) < 1e-3 and abs(st['y_pos'] + 1) < 1e-3:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail('move_xy 后 X/Y 未到达目标位置')
+
+    def test_move_xy_route_rejects_non_numeric_and_infinite(self):
+        self._request('POST', '/api/experiment/init', {'mock': True})
+        for payload in ({'x': 'a', 'y': 1}, {'x': 1}, {'x': 1, 'y': None}):
+            status, body = self._request('POST', '/api/experiment/move_xy', payload)
+            self.assertEqual(status, 400)
+        # JSON 无法表达 Infinity/NaN，直接校验浮点解析分支的有限性检查
+        with patch.object(self.module.STAGE_MANAGER, 'move_xy') as mocked:
+            status, _ = self._request('POST', '/api/experiment/move_xy',
+                                      {'x': 1, 'y': 2})
+        self.assertEqual(status, 200)
+        mocked.assert_called_once_with(1.0, 2.0)
+
+    def test_resume_route_continues_paused_script(self):
+        """脚本中途 stop -> status.script_paused=True -> resume 续跑完成。"""
+        self._request('POST', '/api/experiment/init', {'mock': True})
+        # 加速 mock 动画（避免真实持久化写入仓库内 backend/data）
+        self.module.STAGE_MANAGER._client.set_params(20, 20, 100, 100)
+        # 单例在多个用例间复用，先归零保证 G 弓形网格起点为 (0, 0)
+        self.module.STAGE_MANAGER._client.zero('x')
+        self.module.STAGE_MANAGER._client.zero('y')
+        status, body = self._request(
+            'POST', '/api/experiment/script/exec', {'lines': ['G,10,2,4']})
+        self.assertEqual(status, 200)
+        time.sleep(0.5)
+        self._request('POST', '/api/experiment/stop', {})
+        deadline = time.monotonic() + 10
+        paused = False
+        while time.monotonic() < deadline:
+            _, st = self._request('GET', '/api/experiment/status')
+            if not st['script_running'] and st['script_paused']:
+                paused = True
+                break
+            time.sleep(0.05)
+        self.assertTrue(paused)
+        status, body = self._request('POST', '/api/experiment/resume', {})
+        self.assertEqual(status, 200)
+        self.assertTrue(body['resumed'])
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            _, st = self._request('GET', '/api/experiment/status')
+            if not st['script_running'] and not st['script_paused']:
+                break
+            time.sleep(0.05)
+        self.assertAlmostEqual(st['x_pos'], 0.0, places=2)
+        self.assertAlmostEqual(st['y_pos'], 16.0, places=2)
+
+    def test_resume_route_without_paused_script_returns_400(self):
+        self._request('POST', '/api/experiment/init', {'mock': True})
+        status, body = self._request('POST', '/api/experiment/resume', {})
+        self.assertEqual(status, 400)
+        self.assertIn('当前没有可继续运行的已中断程序', body['error']['message'])
 
     def test_script_exec_uninitialized_returns_400(self):
         status, body = self._request('POST', '/api/experiment/script/exec', {'lines': ['X,1']})

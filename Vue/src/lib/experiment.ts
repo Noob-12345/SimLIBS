@@ -18,6 +18,7 @@ export interface StageStatus {
   y_state: number
   io_bits: number[]
   script_running: boolean
+  script_paused?: boolean
   limits_enabled: boolean
   params: StageParams
   dll_path: string | null
@@ -34,6 +35,7 @@ export const state = reactive({
   yState: 0,
   ioBits: [0, 0, 0, 0, 0, 0] as number[],
   scriptRunning: false,
+  scriptPaused: false,
   limitsEnabled: true,
   streamConnected: false,
   busy: false,
@@ -61,6 +63,7 @@ function applyStatus(status: StageStatus) {
   state.yState = status.y_state
   state.ioBits = Array.isArray(status.io_bits) ? status.io_bits.slice(0, 6) : [0, 0, 0, 0, 0, 0]
   state.scriptRunning = status.script_running
+  state.scriptPaused = Boolean(status.script_paused)
   state.limitsEnabled = status.limits_enabled
   if (status.last_error) state.error = String(status.last_error)
 }
@@ -96,6 +99,13 @@ export async function initStage() {
 export async function moveStage(axis: 'x' | 'y', raw: string) {
   const pos = numeric(raw, '目标位置', Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY)
   await request('/experiment/move', { axis, pos })
+}
+
+// 双轴定位：同时校验 X/Y 后一次请求下发，避免两次单轴调用产生中间态。
+export async function moveStageXY(rawX: string, rawY: string) {
+  const x = numeric(rawX, 'X 目标位置', Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY)
+  const y = numeric(rawY, 'Y 目标位置', Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY)
+  await request('/experiment/move_xy', { x, y })
 }
 
 export async function stopStage() {
@@ -173,6 +183,10 @@ export async function saveEnergymeterConfig() {
 
 export async function execStageScript() {
   await request('/experiment/script/exec', { text: state.scriptText })
+}
+
+export async function resumeStageScript() {
+  await request('/experiment/resume', {})
 }
 
 // ---- SSE 实时流消费（fetch + ReadableStream，禁用 EventSource） ----

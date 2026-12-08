@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import threading
@@ -392,6 +393,17 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, 'pos 必须为数字', 'validation')
             STAGE_MANAGER.move(axis, float(pos))
             self._json({'axis': axis, 'pos': float(pos)})
+        elif parts == ['api', 'experiment', 'move_xy']:
+            x = body.get('x')
+            y = body.get('y')
+            if not isinstance(x, (int, float)) or isinstance(x, bool):
+                raise ApiError(400, 'x 必须为数字', 'validation')
+            if not isinstance(y, (int, float)) or isinstance(y, bool):
+                raise ApiError(400, 'y 必须为数字', 'validation')
+            if not math.isfinite(float(x)) or not math.isfinite(float(y)):
+                raise ApiError(400, 'x/y 必须为有限数字', 'validation')
+            STAGE_MANAGER.move_xy(float(x), float(y))
+            self._json({'x': float(x), 'y': float(y)})
         elif parts == ['api', 'experiment', 'stop']:
             STAGE_MANAGER.stop()
             self._json({'stopped': True})
@@ -438,6 +450,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, '需要 lines 数组或 text 字符串', 'validation')
             STAGE_MANAGER.exec(payload)
             self._json({'started': True})
+        elif parts == ['api', 'experiment', 'resume']:
+            STAGE_MANAGER.resume_script()
+            self._json({'resumed': True})
         else:
             raise ApiError(404, f'未知接口：{urlparse(self.path).path}', 'not_found')
 

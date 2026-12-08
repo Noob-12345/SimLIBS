@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace SimLIBS.AvantesBridge
 {
@@ -23,7 +24,6 @@ namespace SimLIBS.AvantesBridge
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool FreeLibrary(IntPtr hModule);
-
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int AvsInitDelegate(short a_Port);
 
@@ -108,6 +108,27 @@ namespace SimLIBS.AvantesBridge
 
         private static int Probe(string dllPath)
         {
+            // 看门狗：AVS_Init / AVS_Done 若因底层驱动阻塞超过 6 秒，打印 JSON 错误并强制退出，
+            // 彻底杜绝桥接进程变成孤儿驻留、独占占用 USB 设备。
+            using (var watchdog = new Timer(
+                _ =>
+                {
+                    try
+                    {
+                        Console.WriteLine("{\"devices\":[],\"error\":\"探测超时（AVS_Init/AVS_Done 阻塞），已强制退出\"}");
+                        Console.Out.Flush();
+                    }
+                    catch { }
+                    Environment.Exit(3);
+                },
+                null, 6000, Timeout.Infinite))
+            {
+                return ProbeInner(dllPath);
+            }
+        }
+
+        private static int ProbeInner(string dllPath)
+        {
             IntPtr hModule = IntPtr.Zero;
             bool initCalled = false;
             AvsInitDelegate avsInit = null;
@@ -118,6 +139,11 @@ namespace SimLIBS.AvantesBridge
             {
                 string dir = Path.GetDirectoryName(dllPath);
                 if (!string.IsNullOrEmpty(dir)) SetDllDirectoryW(dir);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    try { Directory.SetCurrentDirectory(dir); }
+                    catch { /* 工作目录对齐失败不阻断探测 */ }
+                }
                 hModule = LoadLibraryExW(dllPath, IntPtr.Zero, 0x00000008);
                 if (hModule == IntPtr.Zero)
                 {
@@ -202,7 +228,10 @@ namespace SimLIBS.AvantesBridge
             finally
             {
                 if (initCalled && avsDone != null) { try { avsDone(); } catch { } }
-                if (hModule != IntPtr.Zero) { try { FreeLibrary(hModule); } catch { } }
+                // 安全卸载：AVS_Done 后短暂等待驱动内部收尾，刷新标准输出后直接退出进程，
+                // 不再调用易引发驱动后台线程死锁/僵尸退出的 FreeLibrary（OS 在进程退出时原子回收）。
+                if (initCalled) { try { Thread.Sleep(50); } catch { } }
+                try { Console.Out.Flush(); } catch { }
             }
         }
     }

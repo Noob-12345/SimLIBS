@@ -15,6 +15,18 @@ const badgeText = computed(() => state.value === 'ok' ? '已就绪' : state.valu
 const alertClass = computed(() => state.value === 'error' ? 'is-error' : 'is-warning')
 const sensor = computed(() => (props.diagnostic?.devices?.[0] as EnergyMeterDeviceInfo | undefined)?.sensor_name ?? null)
 const readoutLabel = computed(() => sensor.value ? '探头 ' + sensor.value + ' · 热释电能量' : '探头未检出')
+// 架构标签：优先读后端 arch 字段，缺失时按 DLL 路径与证据行推断 64 位直连 / 32 位桥接。
+const archTag = computed(() => {
+  const diagnostic = props.diagnostic
+  if (!diagnostic) return ''
+  const arch = String((diagnostic as { arch?: unknown }).arch ?? '').toLowerCase()
+  if (arch === 'x64') return '64-bit 直连'
+  if (arch === 'x86') return '32-bit 桥接'
+  const hint = ((diagnostic.dll_path ?? '') + ' ' + (diagnostic.evidence ?? []).join(' ')).toLowerCase()
+  if (hint.includes('_32') || hint.includes('x86') || hint.includes('32 位') || hint.includes('32-bit')) return '32-bit 桥接'
+  if (hint.includes('_64') || hint.includes('x64') || hint.includes('64 位') || hint.includes('64-bit')) return '64-bit 直连'
+  return ''
+})
 
 // 采集接口待下一轮接入：按钮禁用，绝不生成虚假读数。
 const mainReadout = '--.- mJ'
@@ -31,6 +43,7 @@ const threshold = ref('5%')
       <div class="energy-title">
         <h3>能量计 · PM100USB</h3>
         <span class="state-badge" :class="badgeClass">{{ badgeText }}</span>
+        <span v-if="archTag" class="arch-tag">{{ archTag }}</span>
       </div>
       <div class="energy-actions">
         <button v-if="needsAttention" type="button" class="btn sm" :class="state === 'error' ? 'danger' : 'warn'" @click="emit('repair')">去修复</button>
@@ -91,6 +104,7 @@ const threshold = ref('5%')
 .state-badge.is-warning { color: var(--runtime-warning); border-color: color-mix(in srgb, var(--runtime-warning) 45%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 10%, var(--panel)) }
 .state-badge.is-error { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--border)); background: color-mix(in srgb, var(--bad) 10%, var(--panel)) }
 .state-badge.is-muted { color: var(--muted) }
+.arch-tag { flex: none; padding: 2px 8px; border-radius: 6px; font-size: var(--text-aux); border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--border)); color: var(--accent-text); background: color-mix(in srgb, var(--accent) 8%, var(--panel)); white-space: nowrap }
 .energy-actions { display: flex; gap: 6px }
 .btn.warn { color: var(--runtime-warning); border-color: color-mix(in srgb, var(--runtime-warning) 45%, var(--border)) }
 .btn.ghost { border-color: var(--border); color: var(--muted) }

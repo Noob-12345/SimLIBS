@@ -1,0 +1,67 @@
+<template>
+  <svg
+    class="cover-art"
+    width="176"
+    height="100"
+    viewBox="0 0 176 100"
+    fill="none"
+    role="img"
+    aria-label="LIBS 实验硬件控制台：激光脉冲聚焦激发等离子体羽辉，二维位移平台承载样品，分光探测与光纤探头联动光谱采集"
+  >
+    <title>LIBS 实验硬件控制台</title>
+
+    <!-- 外框卡片与柔和投影 -->
+    <rect x="16" y="8" width="144" height="78" rx="13" fill="var(--panel-soft)" stroke="var(--border)" stroke-width="1.8" />
+    <rect x="64" y="91" width="48" height="3" rx="1.5" fill="currentColor" opacity=".16" />
+
+    <!-- 右上角十字准星徽章 -->
+    <circle cx="148" cy="16" r="10" fill="var(--panel)" stroke="var(--border)" stroke-width="1.8" />
+    <path d="M148 11.6v8.8M143.6 16h8.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity=".85" />
+
+    <!-- 顶部聚焦镜组 -->
+    <path d="M70 14h28" stroke="var(--border)" stroke-width="1.6" stroke-linecap="round" />
+    <path d="M74 17.6h20" stroke="var(--border)" stroke-width="1.2" stroke-linecap="round" opacity=".7" />
+
+    <!-- 激光脉冲：竖直聚焦至样品表面 -->
+    <path d="M84 18v22" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity=".9" />
+
+    <!-- 等离子体羽辉：细线勾勒，中心亮点 -->
+    <path d="M84 39.6c2.4 2.4 3.6 4.8 3.6 7.4 0 2.3-1.6 4.2-3.6 4.2s-3.6-1.9-3.6-4.2c0-2.6 1.2-5 3.6-7.4z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" opacity=".65" />
+    <circle cx="84" cy="45.6" r="1.5" fill="currentColor" opacity=".9" />
+    <path d="M84 41.2v-1.8M79.6 45.4h-1.8M88.4 45.4h1.8M81 42.4l-1.2-1.2M87 42.4l1.2-1.2" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".55" />
+
+    <!-- 左侧：分光片与脉冲能量探测头 -->
+    <path d="M81 28.4l6 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity=".8" />
+    <path d="M79 31h-23" stroke="var(--border)" stroke-width="1.5" stroke-linecap="round" />
+    <circle cx="52" cy="31" r="4.8" fill="var(--panel)" stroke="currentColor" stroke-width="1.6" />
+    <circle cx="52" cy="31" r="1.5" fill="currentColor" opacity=".85" />
+    <path d="M52 24.2v-2.4M52 37.8v2.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" opacity=".55" />
+
+    <!-- 右侧：光纤探头 -->
+    <path d="M94 60c8 0 12.4-2.8 13.8-7.4" stroke="var(--border)" stroke-width="1.6" stroke-linecap="round" />
+    <circle cx="108.2" cy="52.6" r="3.2" fill="var(--panel)" stroke="currentColor" stroke-width="1.5" />
+    <path d="M110.8 54.4c2.2 1.6 3.4 3.8 3.6 6.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity=".6" />
+
+    <!-- 右侧：微型光谱峰值曲线 -->
+    <path d="M112 66h22" stroke="var(--border)" stroke-width="1.2" stroke-linecap="round" opacity=".8" />
+    <path d="M113 66l3.2-1.6 2.4-7.2 2.2-3.6 2.4 10.2 2.6-1.4 2.2 3.6" stroke="var(--good)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+
+    <!-- 二维位移平台底座 -->
+    <path d="M38 67h66" stroke="var(--border)" stroke-width="1.8" stroke-linecap="round" />
+    <path d="M30 72h74" stroke="var(--border)" stroke-width="1.8" stroke-linecap="round" />
+    <path d="M48 63.6v6.4M62 63.6v6.4M90 63.6v6.4" stroke="var(--border)" stroke-width="1" stroke-linecap="round" opacity=".9" />
+    <path d="M30 52v20" stroke="var(--border)" stroke-width="1.5" stroke-linecap="round" opacity=".8" />
+    <path d="M30 56.5h3M30 62h3M30 67.5h3" stroke="var(--border)" stroke-width="1" stroke-linecap="round" opacity=".8" />
+
+    <!-- 台面上的样品与载物滑块 -->
+    <rect x="74" y="55" width="20" height="11" rx="2.4" fill="var(--panel)" stroke="currentColor" stroke-width="1.6" />
+    <path d="M81 55v-2.4h6V55" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" opacity=".75" />
+    <path d="M78 74.6h12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" opacity=".35" />
+  </svg>
+</template>
+
+<style scoped>
+.cover-art { display: block; max-width: 100%; margin: 0 auto 6px; color: var(--accent-text) }
+@media (max-width: 720px) { .cover-art { width: 148px; height: 84px } }
+@media (max-height: 800px) { .cover-art { width: 132px; height: 75px } }
+</style>
