@@ -27,6 +27,9 @@ from simlibs_ui.experiment_stage import default_data_dir
 PE_MACHINE_X64 = 0x8664
 PE_MACHINE_X86 = 0x014C
 
+# 32 位 Avantes 桥接程序（avaspec.dll 无法在 64 位 Python 加载）
+_DEFAULT_AVANTES_BRIDGE_EXE = Path(__file__).resolve().parents[1] / 'spectrometer_bridge' / 'SimLIBS.AvantesBridge.exe'
+
 AVS_SERIAL_LEN = 10
 USER_ID_LEN = 64
 
@@ -172,23 +175,26 @@ def _candidate_files(dll_path=None):
 
 
 def resolve_avantes_dll(dll_path=None):
-    """解析 64 位 avaspecx64.dll；识别 32 位误配与显式配置缺失。"""
+    """解析 Avantes 驱动：优先 x64 avaspecx64.dll（Python 直连），
+    其次 x86 avaspec.dll（经 32 位桥接程序）。"""
     candidates, configured_missing = _candidate_files(dll_path)
     summary = {
         'dll_path': str(candidates[0]) if candidates else None,
         'found': False,
         'configured_missing': configured_missing,
         'arch_mismatch': False,
+        'arch': None,
         'candidates': [str(item) for item in candidates],
     }
     if configured_missing:
         return summary
-    for candidate in candidates:
-        if read_pe_machine(candidate) == PE_MACHINE_X64:
-            summary.update(dll_path=str(candidate), found=True)
-            return summary
-    if any(read_pe_machine(candidate) == PE_MACHINE_X86 for candidate in candidates):
-        summary['arch_mismatch'] = True
+    x64 = next((c for c in candidates if read_pe_machine(c) == PE_MACHINE_X64), None)
+    if x64 is not None:
+        summary.update(dll_path=str(x64), found=True, arch='x64')
+        return summary
+    x86 = next((c for c in candidates if read_pe_machine(c) == PE_MACHINE_X86), None)
+    if x86 is not None:
+        summary.update(dll_path=str(x86), found=True, arch='x86')
         return summary
     return summary
 
@@ -271,9 +277,18 @@ def probe_avaspec_dll_inprocess(dll_path, loader=None):
                 pass
 
 
-def run_avantes_probe_subprocess(dll_path, runner=subprocess.run, timeout=8):
-    """受限子进程隔离探针：原生 DLL 崩溃不会拖垮 server.py。"""
-    command = [sys.executable, '-B', str(Path(__file__).resolve()), '--probe', str(dll_path)]
+def run_avantes_probe_subprocess(dll_path, runner=subprocess.run, timeout=8, arch='x64', bridge_exe=None):
+    """受限子进程隔离探针：原生 DLL 崩溃不会拖垮 server.py。
+
+    arch='x64'：Python 直连 avaspecx64.dll；arch='x86'：经 32 位桥接程序枚举 avaspec.dll。
+    """
+    if arch == 'x86':
+        exe = Path(bridge_exe) if bridge_exe else _DEFAULT_AVANTES_BRIDGE_EXE
+        if not exe.is_file():
+            return {'ok': False, 'error': '缺少 32 位 Avantes 桥接程序 SimLIBS.AvantesBridge.exe', 'devices': []}
+        command = [str(exe), '--probe', str(dll_path)]
+    else:
+        command = [sys.executable, '-B', str(Path(__file__).resolve()), '--probe', str(dll_path)]
     try:
         completed = runner(command, capture_output=True, text=True, encoding='utf-8',
                            timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW)
@@ -303,13 +318,15 @@ def _device_lines(devices):
     return [f'检测到设备 {len(devices)} 台，但均不可用']
 
 
-def probe_avantes_spectrometer(config=None, runner=subprocess.run):
+def probe_avantes_spectrometer(config=None, runner=subprocess.run, bridge_exe=None):
     """Avantes 光谱仪统一诊断入口（只读，子进程隔离）。"""
     cfg = config if config is not None else SPECTROMETER_CONFIG.get_config()
     resolved = resolve_avantes_dll(cfg.get('dll_path'))
     dll_path = resolved.get('dll_path')
+    arch = resolved.get('arch')
     evidence = [
-        f"驱动解析：{'找到 avaspecx64.dll' if resolved['found'] else '未找到 avaspecx64.dll'}",
+        f"驱动解析：{'找到 ' + (arch or '未知架构') + ' 驱动' if resolved['found'] else '未找到 Avantes 驱动'}",
+        f"驱动架构：{'x64 64-bit（Python 直连）' if arch == 'x64' else 'x86 32-bit（经 SimLIBS.AvantesBridge.exe 桥接）' if arch == 'x86' else '未知'}",
         f"候选路径：{'；'.join(resolved['candidates']) or '（无）'}",
     ]
     if resolved['configured_missing']:
@@ -320,13 +337,13 @@ def probe_avantes_spectrometer(config=None, runner=subprocess.run):
             'guidance': '请修正已配置的 avaspecx64.dll 路径（实验页「光谱仪 DLL」或 SIMLIBS_SPECTROMETER_DLL 环境变量），或清空配置回到自动检测。',
             'evidence': evidence + [f"配置路径不存在：{cfg.get('dll_path')}"],
         }
-    if resolved['arch_mismatch']:
+    if resolved['found'] and arch is None:
         return {
             'id': 'spectrometer', 'name': '光谱仪（Avantes AvaSpec）', 'state': 'error',
             'ready': False, 'configured': True, 'driver': 'none', 'dll_path': cfg.get('dll_path'),
-            'dll_found': False, 'devices': [], 'summary': '检测到 32 位 avaspec.dll，与 64 位后端不匹配',
-            'guidance': '当前后端为 64 位 Python，请改选 Avantes 64 位驱动 avaspecx64.dll（AvaSpecX64 或 AvaSoft8 64 位目录）。',
-            'evidence': evidence + ['PE Machine=0x014C（x86），需要 0x8664（x64）'],
+            'dll_found': False, 'devices': [], 'summary': '检测到 Avantes 驱动，但 PE 架构无法识别（非 x64/x86）',
+            'guidance': '请确认 avaspecx64.dll / avaspec.dll 文件完整，或改选 Avantes 官方驱动目录。',
+            'evidence': evidence + ['PE Machine 非 0x8664/0x014C，架构无法识别'],
         }
     if not resolved['found']:
         return {
@@ -337,7 +354,7 @@ def probe_avantes_spectrometer(config=None, runner=subprocess.run):
             'evidence': evidence,
         }
 
-    result = run_avantes_probe_subprocess(dll_path, runner=runner)
+    result = run_avantes_probe_subprocess(dll_path, runner=runner, arch=arch, bridge_exe=bridge_exe)
     result_devices = result.get('devices') or []
     if not result.get('ok') or result.get('error'):
         return {

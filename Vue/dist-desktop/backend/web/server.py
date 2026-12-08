@@ -49,6 +49,8 @@ from simlibs_ui.spectrum_browser import BrowserStore
 SPECTRUM_BROWSER = BrowserStore()
 from simlibs_ui.experiment_stage import CLOSE_SENTINEL, STAGE_MANAGER, StageError
 from simlibs_ui.experiment_spectrometer import SPECTROMETER_CONFIG
+from simlibs_ui.experiment_energymeter import ENERGYMETER_CONFIG
+from simlibs_ui.experiment_device_configs import DEVICE_SETTINGS, scan_device_configs, read_device_config_file
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -155,6 +157,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(STAGE_MANAGER.read_status())
             elif parts == ['api', 'experiment', 'spectrometer', 'config']:
                 self._json(SPECTROMETER_CONFIG.get_config())
+            elif parts == ['api', 'experiment', 'energymeter', 'config']:
+                self._json(ENERGYMETER_CONFIG.get_config())
+            elif parts == ['api', 'experiment', 'device-configs']:
+                self._json(scan_device_configs())
+            elif parts == ['api', 'experiment', 'device-configs', 'preview']:
+                file_id = q.get('id', [''])[0]
+                if not file_id:
+                    raise ApiError(400, 'id is required', 'validation')
+                try:
+                    self._json(read_device_config_file(file_id))
+                except KeyError:
+                    raise ApiError(404, 'file not found', 'not_found')
             elif parts == ['api', 'experiment', 'stream']:
                 self._experiment_stream()
             elif parts == ['api', 'diagnostics']:
@@ -352,6 +366,23 @@ class Handler(BaseHTTPRequestHandler):
             if dll_path is not None and not isinstance(dll_path, str):
                 raise ApiError(400, 'dll_path 必须为字符串或 null', 'validation')
             self._json(SPECTROMETER_CONFIG.set_dll_path(dll_path))
+        elif parts == ['api', 'experiment', 'energymeter', 'config']:
+            dll_path = body.get('dll_path')
+            if dll_path is not None and not isinstance(dll_path, str):
+                raise ApiError(400, 'dll_path 必须为字符串或 null', 'validation')
+            self._json(ENERGYMETER_CONFIG.set_dll_path(dll_path))
+        elif parts == ['api', 'experiment', 'device-configs']:
+            avantes_ini_dir = body.get('avantes_ini_dir')
+            thorlabs_config_dir = body.get('thorlabs_config_dir')
+            if avantes_ini_dir is not None and not isinstance(avantes_ini_dir, str):
+                raise ApiError(400, 'avantes_ini_dir 必须为字符串或 null', 'validation')
+            if thorlabs_config_dir is not None and not isinstance(thorlabs_config_dir, str):
+                raise ApiError(400, 'thorlabs_config_dir 必须为字符串或 null', 'validation')
+            if avantes_ini_dir is not None:
+                DEVICE_SETTINGS.set_avantes_ini_dir(avantes_ini_dir or None)
+            if thorlabs_config_dir is not None:
+                DEVICE_SETTINGS.set_thorlabs_config_dir(thorlabs_config_dir or None)
+            self._json(scan_device_configs())
         elif parts == ['api', 'experiment', 'move']:
             axis = body.get('axis')
             if axis not in ('x', 'y'):
