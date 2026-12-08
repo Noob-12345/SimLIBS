@@ -311,10 +311,24 @@ def run_avantes_probe_subprocess(dll_path, runner=subprocess.run, timeout=8, arc
     return _parse_probe_result(completed)
 
 
+def _error_result_from_output(stdout, stderr):
+    """非零退出码：优先解析 stdout 的 JSON 错误详情（如桥接的 LoadLibrary 失败），
+    否则回退 stderr / stdout / 无输出，避免真实错误码被丢弃。"""
+    payload = None
+    try:
+        payload = json.loads(str(stdout or '').strip())
+    except (ValueError, TypeError):
+        payload = None
+    if isinstance(payload, dict) and payload.get('error'):
+        return {'ok': False, 'error': str(payload['error']), 'devices': payload.get('devices') or []}
+    detail = str(stderr or '').strip() or str(stdout or '').strip()
+    return {'ok': False, 'error': f'探测子进程退出码非零：{detail[:200] or "无输出"}', 'devices': []}
+
+
 def _parse_probe_result(completed):
     if getattr(completed, 'returncode', 1) != 0:
-        detail = str(getattr(completed, 'stderr', '') or '').strip()
-        return {'ok': False, 'error': f'探测子进程退出码非零：{detail[:200] or "无输出"}', 'devices': []}
+        return _error_result_from_output(
+            getattr(completed, 'stdout', '') or '', getattr(completed, 'stderr', '') or '')
     try:
         payload = json.loads(str(getattr(completed, 'stdout', '') or ''))
     except (ValueError, TypeError):
@@ -351,8 +365,7 @@ def _run_probe_popen(command, dll_path, timeout):
                     pass
                 return {'ok': False, 'error': '探测子进程超时（可能 DLL 初始化阻塞），已强制终止', 'devices': []}
         if proc.returncode != 0:
-            detail = str(stderr or '').strip()
-            return {'ok': False, 'error': f'探测子进程退出码非零：{detail[:200] or "无输出"}', 'devices': []}
+            return _error_result_from_output(stdout, stderr)
         try:
             payload = json.loads(str(stdout or ''))
         except (ValueError, TypeError):

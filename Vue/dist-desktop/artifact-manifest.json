@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-08T13:18:49.808Z",
+  "collectedAt": "2026-12-08T14:05:57.050Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -11,15 +11,15 @@
       "kind": "windows-x64-application",
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
-      "bytes": 5257728,
-      "sha256": "ef5f88ef3c29ea2ce3813451c74cc9e72c412a9b9c38624de45a810447fffb9a"
+      "bytes": 5260800,
+      "sha256": "bfc6b5a734bc80f161efe5d036b850dbfcc431c096f1ffeee100392cace21965"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6126995,
-      "sha256": "2230242e0dbc0e6831012e8962070f91e88bd75f05aa42c4c4fb6bf653a6af24"
+      "bytes": 6129054,
+      "sha256": "429b3f4c94ebf1cbae96b41a655333148020245b2fc200b38ee7585c61f2a49e"
     },
     {
       "kind": "python-backend-resource",
@@ -90,14 +90,14 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_energymeter.py",
-      "bytes": 24213,
-      "sha256": "1dcb4bb92aea31e3316b8685f493fb464ad914ca2a2079377d1d26c31fca87f1"
+      "bytes": 25202,
+      "sha256": "b452c0d0e7c6538f35d3659f755fda5161199b0c8634e53d5b8e779d1103b19a"
     },
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_spectrometer.py",
-      "bytes": 21839,
-      "sha256": "9eb795573cd019ffea092f200569f8bf121e7ddab9110892a014cdab0b0341dc"
+      "bytes": 22415,
+      "sha256": "fc89121b1eaf99d4c1923241b81559134369f4a406cd3834ca11ab76409a63d0"
     },
     {
       "kind": "python-backend-resource",
@@ -793,7 +793,7 @@
       "kind": "python-backend-resource",
       "file": "backend/energymeter_bridge/SimLIBS.EnergyMeterBridge.exe",
       "bytes": 12800,
-      "sha256": "e8752ca7af0d989e6eb0520c7ff54ed8c7f306d5678c355224a37a0121fe7b91"
+      "sha256": "fe7c5d6d56f6f4e4ca8914c430cedb44aa04fdf4c2071356bc472c022122a425"
     }
   ]
 }

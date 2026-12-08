@@ -356,25 +356,31 @@ def run_thorlabs_probe_subprocess(dll_path, runner=subprocess.run, timeout=8, ar
     if runner is subprocess.run:
         with _PROBE_LOCK:
             proc = subprocess.Popen(command, cwd=cwd, close_fds=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   stdin=subprocess.DEVNULL,
                                    creationflags=subprocess.CREATE_NO_WINDOW)
             try:
-                stdout, stderr = proc.communicate(timeout=timeout)
-                completed = SimpleNamespace(returncode=proc.returncode, stdout=stdout.decode('utf-8', 'replace'),
-                                           stderr=stderr.decode('utf-8', 'replace'))
+                out_bytes, err_bytes = proc.communicate(timeout=timeout)
+                stdout = (out_bytes or b'').decode('utf-8', 'replace')
+                stderr = (err_bytes or b'').decode('utf-8', 'replace')
+                completed = SimpleNamespace(returncode=proc.returncode, stdout=stdout,
+                                           stderr=stderr)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                try:
-                    proc.wait(timeout=3)
-                except Exception:
-                    pass
+                if proc is not None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
                 return {'ok': False, 'error': '探测子进程超时（可能 DLL 初始化阻塞）', 'devices': []}
             except Exception as error:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=3)
-                except Exception:
-                    pass
-                return {'ok': False, 'error': f'探测子进程启动失败：{type(error).__name__}', 'devices': []}
+                if proc is not None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+                return {'ok': False, 'error': f'探测子进程启动失败：{type(error).__name__}: {error}', 'devices': []}
     else:
         try:
             completed = runner(command, capture_output=True, text=True, encoding='utf-8',
@@ -384,8 +390,18 @@ def run_thorlabs_probe_subprocess(dll_path, runner=subprocess.run, timeout=8, ar
         except Exception as error:
             return {'ok': False, 'error': f'探测子进程启动失败：{type(error).__name__}', 'devices': []}
     if getattr(completed, 'returncode', 1) != 0:
-        detail = str(getattr(completed, 'stderr', '') or '').strip()
-        return {'ok': False, 'error': f'探测子进程退出码非零：{detail[:200] or "无输出"}', 'devices': []}
+        stdout_text = str(getattr(completed, 'stdout', '') or '')
+        stderr_text = str(getattr(completed, 'stderr', '') or '').strip()
+        # Try parsing stdout JSON for bridge error details first
+        try:
+            payload_err = json.loads(stdout_text)
+            if isinstance(payload_err, dict) and payload_err.get('error'):
+                return {'ok': False, 'error': f'探测子进程退出码非零：{payload_err["error"]}', 'devices': []}
+        except (ValueError, TypeError):
+            pass
+        # Merge stderr and stdout for full error detail
+        detail = (stderr_text + (' ' + stdout_text.strip() if stdout_text.strip() else '')).strip()
+        return {'ok': False, 'error': f'探测子进程退出码非零：{detail[:300] or "无输出"}', 'devices': []}
     try:
         payload = json.loads(str(getattr(completed, 'stdout', '') or ''))
     except (ValueError, TypeError):
