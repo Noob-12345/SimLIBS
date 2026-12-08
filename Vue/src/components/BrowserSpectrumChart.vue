@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, useId, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
-import { cancelViewAnimation, computeCurvesIntensityRange, docColor, interpolated, lower, processingTargetKey, selectPeakForAnalysis, setTargetProcessingView, spectrumBrowser, toggleDocCurve, toggleDocumentVisible, toggleReferenceSpecies, type IntensityRange, type LoadedDocument, type ReferenceGroup, type ReferencePosition, type SplitMode } from '../lib/spectrumBrowser'
+import { cancelViewAnimation, computeCurvesIntensityRange, docColor, interpolated, lower, paddedIntensityRange, processingTargetKey, resolveAllUnitCurves, selectPeakForAnalysis, setTargetProcessingView, spectrumBrowser, toggleDocCurve, toggleDocumentVisible, toggleReferenceSpecies, type IntensityRange, type LoadedDocument, type ReferenceGroup, type ReferencePosition, type SplitMode } from '../lib/spectrumBrowser'
 import { referenceGroupColor } from '../lib/spectrumBrowser'
 import { localPeakIndices, selectHoverNode } from '../lib/spectrumInteraction'
 const props=defineProps<{docs:LoadedDocument[];references:ReferenceGroup[];loadedReferences:ReferenceGroup[];pane?:'primary'|'secondary';splitMode?:SplitMode;syncAxis?:boolean;paneVisibleKeys?:string[]|null;paneHiddenCurves?:Record<string,string[]>|null;sharedGlobalY?:IntensityRange|null;sharedAdaptiveY?:IntensityRange|null}>()
@@ -102,7 +102,18 @@ function peaksOf(curve:DrawnCurve){
 function intensityRange(selection:[number,number],curves=drawnCurves.value):IntensityRange{
   return computeCurvesIntensityRange(curves,selection)??[-1,1]
 }
-const globalIntensity=computed<IntensityRange>(()=>intensityRange(full.value))
+// Remembers the last non-null primary unit so hiding every file keeps the
+// global Y range from jumping while no unit is visible.
+let lastPrimaryUnit:'nm'|'pixel'|null=null
+watch(primaryUnit,value=>{if(value)lastPrimaryUnit=value})
+// The global Y range covers every curve of every loaded document with the
+// primary unit, not just the visible ones, so toggling file/curve visibility
+// never rescales the axis; it only changes when files are added/removed, the
+// data selection or processing views change, or the primary unit changes.
+const globalIntensity=computed<IntensityRange>(()=>{
+  const raw=computeCurvesIntensityRange(resolveAllUnitCurves(props.docs,primaryUnit.value??lastPrimaryUnit),null)
+  return raw?paddedIntensityRange(raw[0],raw[1]):[-1,1]
+})
 const adaptiveIntensity=ref<IntensityRange|null>(null)
 // In split mode both panes share one global range and one adaptive lock; a
 // pane without a shared value falls back to its own global/adaptive range.
@@ -290,7 +301,11 @@ function swapPanes(){emit('swapPanes')}
 function closeSplit(){emit('closeSplit')}function toggleVisible(id:string){if(props.pane==='secondary')emit('togglePaneDoc',id);else{toggleDocumentVisible(id)}hover.value=null;hoveredPeak.value=null;clearLine();schedule()}
 // The secondary pane reads its own visibility/curve-hiding state from props; watch
 // those too so legend clicks redraw the pane immediately with accurate strikes.
-watch(()=>[props.docs.map(d=>`${d.key}|${d.visible}|${d.hiddenCurves.join(',')}|${d.spectrum.sha256}`).join(';'),props.paneVisibleKeys?.join(';')??'',Object.entries(props.paneHiddenCurves??{}).map(([k,v])=>k+':'+v.join(',')).join(';')].join('|'),()=>{adaptiveIntensity.value=null;hover.value=null;hoveredPeak.value=null;clearLine();schedule()})
+// Pure visibility/curve toggles only redraw; adaptiveIntensity resets only when the
+// primary unit changes or the document set (key/sha256) is added/removed.
+const paneDocSet=computed(()=>[...props.docs.map(d=>`${d.key}:${d.spectrum.sha256}`),props.paneVisibleKeys?.join(';')??''].join('|'))
+watch(()=>[primaryUnit.value,paneDocSet.value],()=>{adaptiveIntensity.value=null;hover.value=null;hoveredPeak.value=null;clearLine();schedule()})
+watch(()=>[props.docs.map(d=>`${d.key}|${d.visible}|${d.hiddenCurves.join(',')}|${d.spectrum.sha256}`).join(';'),props.paneVisibleKeys?.join(';')??'',Object.entries(props.paneHiddenCurves??{}).map(([k,v])=>k+':'+v.join(',')).join(';')].join('|'),()=>{hover.value=null;hoveredPeak.value=null;clearLine();schedule()})
 // Shared Y-axis props arrive from the page; redraw both canvases as soon as
 // either the shared global or adaptive range changes.
 watch(()=>[props.sharedGlobalY,props.sharedAdaptiveY],()=>schedule())

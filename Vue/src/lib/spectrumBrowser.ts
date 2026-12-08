@@ -38,7 +38,7 @@ export interface PeakAnalysisInfo {
 export interface LoadedDocument {
   key:string;name:string;format:string;sha256:string
   info:ImportInfo;spectrum:Measurement;selection:Selection
-  visible:boolean;hiddenCurves:string[];colorIndex:number;selectionError:string
+  visible:boolean;hiddenCurves:string[];colorIndex:number;selectionError:string;sourceDir?:string
 }
 // File colors come from this hue cycle; curves within one file use lightness
 // shades of the file hue (see docColor). Deleting a file never reassigns others.
@@ -97,6 +97,26 @@ export function resolvePaneCurves(docs:LoadedDocument[],paneVisibleKeys:string[]
     }
   }
   return curves
+}
+// Every curve of every loaded document matching the unit (all units when null),
+// keeping each curve's active processing result/view derivation but ignoring
+// doc.visible, hiddenCurves and the secondary pane filters. Used for a global
+// Y range that stays stable no matter which files or curves are hidden.
+export function resolveAllUnitCurves(docs:LoadedDocument[],unit:'nm'|'pixel'|null):{xs:number[];ys:number[]}[]{
+  const out:{xs:number[];ys:number[]}[]=[]
+  for(const doc of docs.filter(d=>unit===null||d.spectrum.unit===unit)){
+    for(const curve of doc.spectrum.curves){
+      const tk=processingTargetKey(doc.key,curve.id)
+      const res=spectrumBrowser.processingResults[tk],mode=spectrumBrowser.processingViews[tk]
+      if(res&&mode&&mode!=='original'){
+        if(mode==='driftCorrected'&&res.corrected_xs&&res.corrected_xs.length===doc.spectrum.xs.length){out.push({xs:res.corrected_xs,ys:curve.ys});continue}
+        const ys=mode==='background'?res.background:mode==='efficiencyCorrected'?res.efficiency_corrected:res.corrected
+        if(ys){out.push({xs:doc.spectrum.xs,ys});continue}
+      }
+      out.push({xs:doc.spectrum.xs,ys:curve.ys})
+    }
+  }
+  return out
 }
 // Raw [min,max] over the full spectrum, or over the nodes inside the given
 // selection (plus endpoint interpolation) when a selection is present; padded
@@ -190,16 +210,29 @@ const elementColorSlots=new Map<string,number>()
 const viewAnimFrames: Partial<Record<'view' | 'secondaryView', number>> = {}
 const api=<T>(action:string,body:unknown,signal?:AbortSignal)=>request<T>('/spectrum-browser/'+action,body,true,signal)
 const fileName=(path:string)=>path.split(/[\\/]/).pop()||'selected-file'
+// Parent directory of an absolute path; keeps drive roots (D:\) and UNC share roots (\\host\share) intact.
+function parentDirectory(path:string):string|undefined{
+  const normalized=path.replace(/\\/g,'/')
+  if(/^[A-Za-z]:\/?$/.test(normalized))return normalized
+  if(normalized.startsWith('//')){
+    const first=normalized.indexOf('/',2)
+    if(first<0)return normalized
+    const second=normalized.indexOf('/',first+1)
+    return second<0?normalized:normalized.slice(0,second)
+  }
+  const idx=normalized.lastIndexOf('/')
+  return idx>0?normalized.slice(0,idx):undefined
+}
 async function selectedBytes():Promise<{name:string;bytes:Uint8Array}[]|null>{
   if(!isTauri())return null
   const paths=await open({multiple:true,directory:false,title:'选择测量光谱（可多选）',filters:[{name:'光谱文件',extensions:['csv','xlsx','sif','raw','raw8','roh','trm','abs','ref','drk']}]})
   if(!paths)return null
   const list=Array.isArray(paths)?paths:[paths]
-  const out:{name:string;bytes:Uint8Array}[]=[]
+  const out:{name:string;bytes:Uint8Array;path:string}[]=[]
   for(const path of list){
     const info=await stat(path)
     if(!info.isFile||info.size>MAX_FILE_BYTES||info.size===0)throw Error(`${fileName(path)}：请选择不超过32MB的非空文件`)
-    out.push({name:fileName(path),bytes:await readFile(path)})
+    out.push({name:fileName(path),path,bytes:await readFile(path)})
   }
   return out
 }
@@ -243,14 +276,15 @@ export function refitView(){
   const low=Math.min(...docs.map(d=>d.spectrum.xs[0]!)),high=Math.max(...docs.map(d=>d.spectrum.xs[d.spectrum.xs.length-1]!))
   s.view=low<high?[low,high]:null
 }
-function addDocument(info:ImportInfo,measurement:Measurement,selection:Selection){
+function addDocument(info:ImportInfo,measurement:Measurement,selection:Selection,sourceDir?:string){
   const s=spectrumBrowser
   const previous=s.docs.find(d=>d.sha256===info.sha256)
   const doc=reactive<LoadedDocument>({
     key:info.document,name:info.name,format:info.format,sha256:info.sha256,
     info:markRaw(info),spectrum:validate(measurement),selection:markRaw(selection),
     visible:previous?.visible??true,hiddenCurves:previous?previous.hiddenCurves.filter(id=>measurement.curves.some(c=>c.id===id)):[],
-    colorIndex:previous?.colorIndex??colorCounter++%DOC_HUES.length,selectionError:''
+    colorIndex:previous?.colorIndex??colorCounter++%DOC_HUES.length,selectionError:'',
+    sourceDir:sourceDir ?? previous?.sourceDir
   })
   if(previous){release(previous.key);s.docs.splice(s.docs.indexOf(previous),1);clearProcessing({docKey:previous.key})}
   s.docs.push(doc);s.activeKey=doc.key;loadSelectionDraft(doc);refitView()
@@ -268,12 +302,23 @@ export function setActiveDocument(key:string){
 }
 export function toggleDocumentVisible(key:string){
   const doc=spectrumBrowser.docs.find(d=>d.key===key);if(!doc)return
-  spectrumBrowser.splitAdaptiveY=null
-  doc.visible=!doc.visible;refitView()
+  const s=spectrumBrowser
+  const unitBefore=primaryUnit.value
+  doc.visible=!doc.visible
+  const unitAfter=primaryUnit.value
+  // 主单位变化才重拟合；纯显隐切换保留当前缩放，仅在完全无交集时轻度 clamp。
+  if(unitBefore!==unitAfter){s.splitAdaptiveY=null;refitView();return}
+  if(!s.view){refitView();return}
+  const remaining=s.docs.filter(d=>d.visible&&d.spectrum.unit===unitAfter)
+  if(!remaining.length)return
+  const low=Math.min(...remaining.map(d=>d.spectrum.xs[0]!)),high=Math.max(...remaining.map(d=>d.spectrum.xs[d.spectrum.xs.length-1]!))
+  const view=s.view
+  if(view[1]<low||view[0]>high){refitView();return}
+  const next:[number,number]=[Math.max(view[0],low),Math.min(view[1],high)]
+  if(next[0]<next[1])s.view=next
 }
 export function toggleDocCurve(key:string,curveId:string){
   const doc=spectrumBrowser.docs.find(d=>d.key===key);if(!doc)return
-  spectrumBrowser.splitAdaptiveY=null
   doc.hiddenCurves=doc.hiddenCurves.includes(curveId)?doc.hiddenCurves.filter(v=>v!==curveId):[...doc.hiddenCurves,curveId]
 }
 export function removeDocument(key:string){
@@ -312,8 +357,8 @@ export function setSplitMode(mode:SplitMode){
   s.splitMode=mode
 }
 export function toggleSplitSyncAxis(){const s=spectrumBrowser;s.splitSyncAxis=!s.splitSyncAxis;if(s.splitSyncAxis){if(s.view)s.secondaryView=[s.view[0],s.view[1]];else if(s.secondaryView)s.secondaryView=null}}
-export function toggleSecondaryDocument(key:string){const s=spectrumBrowser,i=s.secondaryDocKeys.indexOf(key);if(i>=0)s.secondaryDocKeys.splice(i,1);else s.secondaryDocKeys.push(key);s.splitAdaptiveY=null}
-export function toggleSecondaryCurve(key:string,curveId:string){const s=spectrumBrowser,list=s.secondaryHiddenCurves[key]??[],next=list.includes(curveId)?list.filter(v=>v!==curveId):[...list,curveId];s.secondaryHiddenCurves[key]=next;s.splitAdaptiveY=null}
+export function toggleSecondaryDocument(key:string){const s=spectrumBrowser,i=s.secondaryDocKeys.indexOf(key);if(i>=0)s.secondaryDocKeys.splice(i,1);else s.secondaryDocKeys.push(key)}
+export function toggleSecondaryCurve(key:string,curveId:string){const s=spectrumBrowser,list=s.secondaryHiddenCurves[key]??[],next=list.includes(curveId)?list.filter(v=>v!==curveId):[...list,curveId];s.secondaryHiddenCurves[key]=next}
 export function swapSplitPanes(){
   const s=spectrumBrowser,primaryKeys=s.docs.filter(d=>d.visible).map(d=>d.key)
   s.splitAdaptiveY=null
@@ -344,7 +389,7 @@ export async function importSpectrum(files?:File|File[]){
   const id=++revision;controller?.abort();controller=new AbortController();const signal=controller.signal,s=spectrumBrowser,operation=startOperation('import','正在导入测量光谱…')
   s.pending=true;s.importing=true;s.error='';s.notice=''
   try{
-    let chosen:{name:string;bytes:Uint8Array}[]
+    let chosen:{name:string;bytes:Uint8Array;path?:string}[]
     if(files)chosen=await browserFiles(Array.isArray(files)?files:[files])
     else{const picked=await selectedBytes();if(id!==revision)return;if(!picked){finishOperation(operation,'cancelled',{detail:'未选择文件'});return}chosen=picked}
     if(id!==revision)return
@@ -358,7 +403,7 @@ export async function importSpectrum(files?:File|File[]){
         const selection=defaultSelection(info)
         const measurement=await api<Measurement>('select',{document:info.document,options:optionsFrom(selection,info)},signal)
         if(id!==revision){release(info);return}
-        addDocument(info,measurement,selection);loaded++
+        addDocument(info,measurement,selection,item.path?parentDirectory(item.path):undefined);loaded++
       }catch(error){
         if(id!==revision)return
         if(signal.aborted)return

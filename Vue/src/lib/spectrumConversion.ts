@@ -1,5 +1,6 @@
-import { computed, reactive } from 'vue'
+import { computed, reactive, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
+import { open } from '@tauri-apps/plugin-dialog'
 import { request } from './backend'
 import { spectrumBrowser } from './spectrumBrowser'
 import { cancelTask, registerConversionJob, tasks } from './workbench'
@@ -7,13 +8,26 @@ import { savedPreferences } from './preferences'
 import { finishOperation, startOperation, updateOperation } from './operationStatus'
 export type ConversionTarget='raw8'|'csv'|'sif'|'xlsx'
 export type ConversionPhase='idle'|'converting'|'completed'|'failed'
-export const conversion = reactive({open:false,pending:false,phase:'idle' as ConversionPhase,error:'',outputDir:'',outputDirError:'',openDirError:'',target:'csv' as ConversionTarget,merge:false as boolean,selected:[] as string[],jobId:'',progress:0,currentFile:'',completed:0,failed:0,total:0,files:[] as Array<{input_name:string;output_name?:string;status:string;error?:string;bytes?:number}>})
+export interface ConversionOutputPrefs { useSourceDir: boolean; customOutputDir: string }
+const CONVERSION_OUTPUT_PREFS_KEY='simlibs-vue-conversion-output-v1'
+function loadConversionOutputPrefs():ConversionOutputPrefs{
+  try{
+    const raw=JSON.parse(localStorage.getItem(CONVERSION_OUTPUT_PREFS_KEY)||'{}') as Partial<ConversionOutputPrefs>
+    return{useSourceDir:raw.useSourceDir===true,customOutputDir:typeof raw.customOutputDir==='string'?raw.customOutputDir:''}
+  }catch{return{useSourceDir:false,customOutputDir:''}}
+}
+function saveConversionOutputPrefs(){try{localStorage.setItem(CONVERSION_OUTPUT_PREFS_KEY,JSON.stringify({useSourceDir:conversion.useSourceDir,customOutputDir:conversion.customOutputDir}))}catch{/* localStorage 不可用时静默降级 */}}
+// 勾选状态与自定义目录在关闭弹窗/重启后持续复用，直到用户取消勾选或修改。
+watch(()=>[conversion.useSourceDir,conversion.customOutputDir],saveConversionOutputPrefs)
+export const conversion = reactive({open:false,pending:false,phase:'idle' as ConversionPhase,error:'',outputDir:'',outputDirError:'',openDirError:'',target:'csv' as ConversionTarget,merge:false as boolean,selected:[] as string[],jobId:'',progress:0,currentFile:'',completed:0,failed:0,total:0,useSourceDir:false as boolean,customOutputDir:'' as string,files:[] as Array<{input_name:string;output_name?:string;output_dir?:string;status:string;error?:string;bytes?:number}>})
 export const conversionTargets=[{value:'raw8' as const,label:'RAW8',detail:'Avantes 二进制光谱'},{value:'csv' as const,label:'CSV',detail:'通用逗号分隔数据'},{value:'sif' as const,label:'SIF',detail:'Andor 多通道光谱'},{value:'xlsx' as const,label:'XLSX',detail:'Excel 工作簿'}]
 export const conversionDocs=computed(()=>spectrumBrowser.docs)
-export const conversionOutputDir=computed(()=>conversion.outputDir || savedPreferences.value.outputDirectory)
+export const conversionOutputDirs=computed(()=>{const dirs:string[]=[];for(const doc of conversionDocs.value){if(!conversion.selected.includes(doc.key))continue;const dir=doc.sourceDir;if(dir&&!dirs.includes(dir))dirs.push(dir)}return dirs})
+export const conversionOutputDir=computed(()=>{if(conversion.useSourceDir){if(conversion.merge){return conversionOutputDirs.value[0]??''}return conversionOutputDirs.value.length===1?(conversionOutputDirs.value[0]??''):conversionOutputDirs.value[0]?conversionOutputDirs.value[0]+' 等 '+conversionOutputDirs.value.length+' 个目录':''}return conversion.customOutputDir||savedPreferences.value.outputDirectory})
+export const sourceDirIssue=computed(()=>{if(!conversion.useSourceDir||!conversion.selected.length)return '';const docs=conversionDocs.value.filter(d=>conversion.selected.includes(d.key));return docs.some(d=>!d.sourceDir)?'所选文件中存在缺少源目录的文件（浏览器导入的文件才有源目录），无法写入源路径':''})
+export const outputDirectoryIssue=computed(()=>{if(conversion.useSourceDir)return '';return conversion.customOutputDir.trim()?'':'请填写或选择输出目录'})
 export const conversionCount=computed(()=>conversion.selected.length)
 let opener: HTMLElement | null = null
-let directoryRevision=0
 let operationId=''
 function resetResultState(total=0){conversion.phase='idle';conversion.jobId='';conversion.progress=0;conversion.currentFile='';conversion.completed=0;conversion.failed=0;conversion.total=total;conversion.files=[];conversion.error='';conversion.openDirError=''}
 function syncJob(task:any){
@@ -27,26 +41,36 @@ function syncJob(task:any){
 }
 export function openConversion(source?: HTMLElement){
   if(conversion.phase==='converting'){conversion.open=true;conversion.openDirError='';return}
-  const revision=++directoryRevision
   opener=source ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
-  resetResultState(spectrumBrowser.docs.length);conversion.open=true; conversion.outputDir=savedPreferences.value.outputDirectory; conversion.outputDirError=''; conversion.openDirError=''; conversion.selected=spectrumBrowser.docs.map(d=>d.key)
-  void request<{output_dir?:string}>('/settings').then(data => {
-    if(revision!==directoryRevision)return
-    if (typeof data.output_dir === 'string' && data.output_dir.trim()) conversion.outputDir=data.output_dir
-    else conversion.outputDirError='后端未返回有效目录，当前显示本地偏好目录'
-  }).catch(error => { if(revision===directoryRevision)conversion.outputDirError='后端目录读取失败，当前显示本地偏好目录：' + String(error) })
+  const prefs=loadConversionOutputPrefs()
+  resetResultState(spectrumBrowser.docs.length);conversion.open=true; conversion.useSourceDir=prefs.useSourceDir; conversion.customOutputDir=prefs.customOutputDir||savedPreferences.value.outputDirectory; conversion.outputDirError=''; conversion.openDirError=''; conversion.selected=spectrumBrowser.docs.map(d=>d.key)
 }
 export function closeConversion(){
   conversion.open=false
   const target=opener; opener=null
   queueMicrotask(()=>target?.focus())
 }
-export async function openOutputDirectory(){
+export function resetConversionOutputDirectory(){conversion.customOutputDir=savedPreferences.value.outputDirectory}
+export async function pickConversionOutputDirectory(){
+  conversion.outputDirError=''
+  if(!isTauri()){conversion.outputDirError='当前非桌面端环境，请手动输入输出目录路径';return}
+  try{
+    const picked=await open({directory:true,multiple:false,title:'选择输出目录'})
+    if(typeof picked==='string'&&picked.trim())conversion.customOutputDir=picked.trim()
+  }catch(error){conversion.outputDirError='选择输出目录失败：'+String(error instanceof Error?error.message:error)}
+}
+
+export async function openOutputDirectory(dir?:string){
   conversion.openDirError=''
-  const dir=conversionOutputDir.value.trim()
-  if(!dir){conversion.openDirError='未获取到有效的输出目录路径';return}
+  let target=typeof dir==='string'?dir:null
+  if(target===null){
+    if(conversion.useSourceDir&&!conversion.merge)target=conversionOutputDirs.value[0]??null
+    else target=conversionOutputDir.value
+  }
+  target=String(target??'').trim()
+  if(!target||target.includes(' 等 ')){conversion.openDirError='未获取到有效的输出目录路径';return}
   if(!isTauri()){conversion.openDirError='当前非桌面端环境，无法打开系统文件管理器，请直接访问输出路径';return}
-  try{await invoke('open_output_directory',{path:dir})}
+  try{await invoke('open_output_directory',{path:target})}
   catch(error){conversion.openDirError='打开输出目录失败：'+String(error instanceof Error?error.message:error)}
 }
 export function retryConversion(){conversion.open=true;resetResultState(conversion.selected.length||conversionDocs.value.length)}
@@ -56,11 +80,21 @@ export function selectAllConversion(){conversion.selected=conversionDocs.value.m
 export function clearConversionSelection(){conversion.selected=[]}
 export async function startConversion(){
   if(conversion.pending||conversion.phase==='converting'||!conversion.selected.length)return
+  if(outputDirectoryIssue.value||sourceDirIssue.value){conversion.error=outputDirectoryIssue.value||sourceDirIssue.value;return}
   const documents=conversionDocs.value.filter(d=>conversion.selected.includes(d.key)).map(d=>d.key), target=conversion.target
   if(!documents.length)return
   const merge=conversion.merge
+  const body:Record<string,unknown>={documents,target,merge}
+  if(conversion.useSourceDir){
+    const dirs=conversionOutputDirs.value
+    if(merge){
+      if(!dirs.length){conversion.error='所选文件缺少源目录，无法作为合并输出路径';return}
+      body.output_dir=dirs[0]!
+    }else if(dirs.length===1){body.output_dir=dirs[0]!}
+    else{body.output_dirs=Object.fromEntries(documents.map((key,index)=>[key,dirs[index]!]))}
+  }else{body.output_dir=conversionOutputDir.value}
   conversion.pending=true;conversion.phase='converting';conversion.error='';conversion.openDirError='';conversion.total=documents.length;operationId=startOperation('conversion',merge?'正在提交合并转化 '+documents.length+' 个文件…':'正在提交 '+documents.length+' 个文件转换…',{count:documents.length,target:target.toUpperCase(),merge})
-  try{const result=await request<{job_id:string}>('/convert',{documents,target,merge});conversion.jobId=result.job_id;registerConversionJob(result.job_id,documents.length,target,conversionOutputDir.value,syncJob);updateOperation(operationId,{label:merge?'正在合并转化 0/'+documents.length+' 个文件':'正在转化 0/'+documents.length+' 个文件',detail:'任务已提交'});return result.job_id}
+  try{const result=await request<{job_id:string}>('/convert',body);conversion.jobId=result.job_id;registerConversionJob(result.job_id,documents.length,target,conversionOutputDir.value,syncJob);updateOperation(operationId,{label:merge?'正在合并转化 0/'+documents.length+' 个文件':'正在转化 0/'+documents.length+' 个文件',detail:'任务已提交'});return result.job_id}
   catch(error){conversion.phase='failed';conversion.error=String(error instanceof Error?error.message:error);finishOperation(operationId,'failed',{detail:'文件转换提交失败',error:conversion.error});return undefined}
   finally{conversion.pending=false}
 }

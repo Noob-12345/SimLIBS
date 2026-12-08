@@ -10,6 +10,13 @@ from .settings import Settings
 from .storage import read_history, save_result, write_json
 
 
+def _validate_output_dir(value, name='输出目录'):
+    if not isinstance(value, str) or not value.strip(): raise ValueError(f'{name}须为非空字符串')
+    if any(ord(ch) < 32 for ch in value): raise ValueError(f'{name}不得包含控制字符或 NUL')
+    if not Path(value).is_absolute(): raise ValueError(f'{name}须为绝对路径')
+    return value
+
+
 def execute(request, emit, cancelled):
     kind = request['kind']
     settings = Settings(**request['settings']).validated()
@@ -27,7 +34,18 @@ def execute(request, emit, cancelled):
         merge=bool(request.get('merge'))
         if merge and request['target'] not in ('csv', 'xlsx'):
             raise ValueError('多文件合并转化仅支持 CSV 或 XLSX 格式')
-        return execute_conversion(sources,request['target'],settings.output,emit,cancelled,directory/'result',merge=merge)
+        output_dir=request.get('output_dir');output_dirs=request.get('output_dirs');documents=request.get('documents')
+        if output_dir is not None and output_dirs is not None:raise ValueError('output_dir 与 output_dirs 只能提供其一')
+        if output_dir is not None:_validate_output_dir(output_dir,'output_dir')
+        if output_dirs is not None:
+            if merge:raise ValueError('merge 模式不能使用 output_dirs')
+            if not isinstance(output_dirs,dict):raise ValueError('output_dirs 须为对象')
+            if not isinstance(documents,list) or not documents or set(output_dirs)!=set(documents):raise ValueError('output_dirs 的 key 须与 documents 一致')
+            for value in output_dirs.values():_validate_output_dir(value,'output_dirs')
+        output=output_dir if output_dir is not None else settings.output
+        per_source_outputs=None
+        if not merge and output_dirs:per_source_outputs=[output_dirs[key] for key in documents]
+        return execute_conversion(sources,request['target'],output,emit,cancelled,directory/'result',merge=merge,per_source_outputs=per_source_outputs)
     if kind == 'advanced':
         from .advanced import simulate
         p = Parameters.from_dict(request['parameters'])

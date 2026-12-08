@@ -383,7 +383,7 @@ class RealBackend:
         summary = f'{axis} {req.start:g}→{req.end:g} · {req.frames} 帧 · {req.params.summary()} · {comp_txt}'
         return self._launch('扫描动画', 'scan', payload, summary, settings=settings)
 
-    def start_convert(self, sources, target, merge=False):
+    def start_convert(self, sources, target, merge=False, output_dir=None, output_dirs=None, documents=None):
         from backend_api import MAX_CONVERSION_FILES
         if not isinstance(sources, list) or not 1 <= len(sources) <= MAX_CONVERSION_FILES:
             raise ApiError(400, '转换需选择1 到 100 个已打开文件', 'validation')
@@ -392,7 +392,11 @@ class RealBackend:
         if merge and target not in ('csv', 'xlsx'):
             raise ApiError(400, '多文件合并转化仅支持 CSV 或 XLSX 格式', 'validation')
         summary=f'文件转化 · {len(sources)} 个文件 → {target.upper()}' if not merge else f'文件转化 · 合并 {len(sources)} 个文件 → 1 个 {target.upper()}'
-        return self._launch('文件转化', 'convert', {'sources':sources,'target':target,'merge':bool(merge)}, summary, settings=self._settings)
+        payload={'sources':sources,'target':target,'merge':bool(merge)}
+        if output_dir is not None:payload['output_dir']=output_dir
+        if output_dirs is not None:payload['output_dirs']=output_dirs
+        if documents is not None:payload['documents']=documents
+        return self._launch('文件转化', 'convert', payload, summary, settings=self._settings)
 
     def _launch(self, kind_label: str, worker_kind: str, payload: Dict[str, Any], summary: str, *, settings=None) -> str:
         from simlibs_ui.jobs import JobController

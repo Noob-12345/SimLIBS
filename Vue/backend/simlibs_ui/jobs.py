@@ -12,6 +12,13 @@ from .settings import UI_ROOT
 from .storage import write_json, read_manifest
 
 
+def _validate_output_dir(value, name='输出目录'):
+    if not isinstance(value, str) or not value.strip(): raise ValueError(f'{name}须为非空字符串')
+    if any(ord(ch) < 32 for ch in value): raise ValueError(f'{name}不得包含控制字符或 NUL')
+    if not Path(value).is_absolute(): raise ValueError(f'{name}须为绝对路径')
+    return value
+
+
 class OwnedProcessTree:
     def __init__(self, process):
         self.process = process
@@ -97,6 +104,14 @@ class JobController:
             sources=payload.get('sources')
             if not isinstance(sources,list) or not 1<=len(sources)<=MAX_FILES:raise ValueError('转换需选择1 到 100 个文件')
             for source in sources:validate_measurement(source['measurement'])
+            output_dir=payload.get('output_dir');output_dirs=payload.get('output_dirs');documents=payload.get('documents')
+            if output_dir is not None and output_dirs is not None:raise ValueError('output_dir 与 output_dirs 只能提供其一')
+            if output_dir is not None:_validate_output_dir(output_dir,'output_dir')
+            if output_dirs is not None:
+                if merge:raise ValueError('merge 模式不能使用 output_dirs')
+                if not isinstance(output_dirs,dict):raise ValueError('output_dirs 须为对象')
+                if not isinstance(documents,list) or not documents or set(output_dirs)!=set(documents):raise ValueError('output_dirs 的 key 须与 documents 一致')
+                for value in output_dirs.values():_validate_output_dir(value,'output_dirs')
         if kind in ('single', 'batch', 'scan', 'advanced'):
             p = Parameters.from_dict(payload['parameters'])
             payload['parameters'] = p.to_dict()

@@ -11,7 +11,7 @@ import BrowserSidebar from '../components/BrowserSidebar.vue'
 import SpectrumConversionModal from '../components/SpectrumConversionModal.vue'
 import { openConversion } from '../lib/spectrumConversion'
 import { latestOperation, runningOperations } from '../lib/operationStatus'
-import { computeCurvesIntensityRange, docColor, paddedIntensityRange, resolvePaneCurves, spectrumBrowser as state, activeDocument, browserSelectionInfo as info, sourceAllowed, importSpectrum, cancelSpectrum, clearDocuments, removeDocument, setActiveDocument, toggleDocumentVisible, updateSpectrumSelection as updateSelection, disposeSpectrumSelection, setSplitMode, toggleSplitSyncAxis, swapSplitPanes, toggleSecondaryDocument, toggleSecondaryCurve, type AxisUnit, type IntensityRange, type SplitMode } from '../lib/spectrumBrowser'
+import { computeCurvesIntensityRange, docColor, paddedIntensityRange, primaryUnit, resolveAllUnitCurves, resolvePaneCurves, spectrumBrowser as state, activeDocument, browserSelectionInfo as info, sourceAllowed, importSpectrum, cancelSpectrum, clearDocuments, removeDocument, setActiveDocument, toggleDocumentVisible, updateSpectrumSelection as updateSelection, disposeSpectrumSelection, setSplitMode, toggleSplitSyncAxis, swapSplitPanes, toggleSecondaryDocument, toggleSecondaryCurve, type AxisUnit, type IntensityRange, type SplitMode } from '../lib/spectrumBrowser'
 const input=ref<HTMLInputElement>()
 const dataSelectionExpanded=ref(true),dataSelectionId=useId()
 const units:{value:AxisUnit;label:string}[]=[{value:'nm',label:'nm（纳米）'},{value:'angstrom',label:'Å（埃，×0.1 → nm）'},{value:'um',label:'μm（×1000 → nm）'},{value:'pixel',label:'pixel（像素，禁用nm参考）'}]
@@ -58,7 +58,10 @@ function handleTogglePaneCurve(key:string,curveId:string){toggleSecondaryCurve(k
 const isSplit=computed<boolean>(()=>state.splitMode!=='none')
 const sharedGlobalY=computed<IntensityRange|null>(()=>{
   let min=Infinity,max=-Infinity
-  for(const curve of [...resolvePaneCurves(state.docs,null,null),...resolvePaneCurves(state.docs,state.secondaryDocKeys,state.secondaryHiddenCurves)])for(const value of curve.ys)if(Number.isFinite(value)){min=Math.min(min,value);max=Math.max(max,value)}
+  // Every curve of every loaded document with the primary unit (falling back to
+  // the first document's unit, then all units), ignoring visibility, so hiding
+  // files or curves in either pane never rescales the shared Y axis.
+  for(const curve of resolveAllUnitCurves(state.docs,primaryUnit.value??state.docs[0]?.spectrum.unit??null))for(const value of curve.ys)if(Number.isFinite(value)){min=Math.min(min,value);max=Math.max(max,value)}
   return Number.isFinite(min)&&Number.isFinite(max)?paddedIntensityRange(min,max):null
 })
 function handleAdaptSharedY(){
