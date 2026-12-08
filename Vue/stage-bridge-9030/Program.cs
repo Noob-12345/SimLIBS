@@ -17,7 +17,7 @@ namespace SimLIBS.StageBridge
     /// </summary>
     internal static class Program
     {
-        [DllImport("kernel32.dll", SetLastError = true)]
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool SetDllDirectory(string lpPathName);
 
         private static TurntableController _controller;
@@ -399,9 +399,24 @@ namespace SimLIBS.StageBridge
             if (value == null) { sb.Append("null"); return; }
             if (value is bool) { sb.Append(((bool)value).ToString().ToLowerInvariant()); return; }
             if (value is string) { string s = (string)value; sb.Append((char)34); sb.Append(Escape(s)); sb.Append((char)34); return; }
-            if (value is int || value is long) { sb.Append(Convert.ToInt64(value).ToString(CultureInfo.InvariantCulture)); return; }
-            if (value is short) { sb.Append(((short)value).ToString(CultureInfo.InvariantCulture)); return; }
-            if (value is double || value is float) { sb.Append(((double)value).ToString("R", CultureInfo.InvariantCulture)); return; }
+            if (value is int || value is long || value is short || value is ushort || value is uint || value is byte || value is sbyte)
+            {
+                sb.Append(Convert.ToInt64(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture));
+                return;
+            }
+            if (value is ulong) { sb.Append(((ulong)value).ToString(CultureInfo.InvariantCulture)); return; }
+            if (value is float)
+            {
+                float f = (float)value;
+                sb.Append(float.IsNaN(f) || float.IsInfinity(f) ? "null" : f.ToString("R", CultureInfo.InvariantCulture));
+                return;
+            }
+            if (value is double)
+            {
+                double d = (double)value;
+                sb.Append(double.IsNaN(d) || double.IsInfinity(d) ? "null" : d.ToString("R", CultureInfo.InvariantCulture));
+                return;
+            }
             if (value is Dictionary<string, object>) { WriteObject(sb, (Dictionary<string, object>)value); return; }
             if (value is List<object>) { WriteArray(sb, (List<object>)value); return; }
             sb.Append(Escape(Convert.ToString(value, CultureInfo.InvariantCulture)));

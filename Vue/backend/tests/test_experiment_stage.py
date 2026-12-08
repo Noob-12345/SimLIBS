@@ -167,6 +167,51 @@ class BridgeExeTests(unittest.TestCase):
             client.close()
 
 
+    def test_mini_json_serializes_boxed_floats_without_invalid_cast(self):
+        """反射加载 32 位桥接 EXE，验证 MiniJson.Serialize 对装箱 float/double/int/bool/string 安全序列化。
+
+        回归：旧代码对装箱 float 直接 (double)value 拆箱，抛 InvalidCastException（指定的转换无效）。
+        """
+        ps32 = r'C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
+        if os.name != 'nt' or not Path(ps32).is_file():
+            self.skipTest('32-bit PowerShell not available (Windows only)')
+        ps_script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            "$asm = [Reflection.Assembly]::LoadFrom('{exe}')\n"
+            "$t = $asm.GetType('SimLIBS.StageBridge.MiniJson')\n"
+            "$m = $t.GetMethod('Serialize')\n"
+            "$d = [Collections.Generic.Dictionary[string,object]]::new()\n"
+            "$d['x_pos'] = [single]1.25\n"
+            "$d['y_pos'] = [single]-0.5\n"
+            "$d['nan'] = [single]::NaN\n"
+            "$d['dbl'] = [double]3.141592653589793\n"
+            "$d['i16'] = [int16]-42\n"
+            "$d['i32'] = [int32]1234567\n"
+            "$d['flag'] = $true\n"
+            "$d['name'] = 'stage-x'\n"
+            "$m.Invoke($null, @($d))\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            ps1 = Path(td) / 'mini_json_probe.ps1'
+            ps1.write_text(ps_script.replace('{exe}', STAGE_EXE_POSIX), encoding='utf-8')
+            proc = subprocess.run(
+                [ps32, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ps1)],
+                capture_output=True, text=True, timeout=120,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertNotIn('InvalidCastException', proc.stderr + proc.stdout)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload['x_pos'], 1.25)
+        self.assertEqual(payload['y_pos'], -0.5)
+        self.assertIsNone(payload['nan'])
+        self.assertAlmostEqual(payload['dbl'], 3.141592653589793, places=15)
+        self.assertEqual(payload['i16'], -42)
+        self.assertEqual(payload['i32'], 1234567)
+        self.assertIs(payload['flag'], True)
+        self.assertEqual(payload['name'], 'stage-x')
+
+
 class StageManagerMockTests(unittest.TestCase):
     """StageManager + MockStageClient：未初始化保护、运动、home、脚本、参数、SSE。"""
 

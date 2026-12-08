@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-07T08:43:37.319Z",
+  "collectedAt": "2026-12-08T05:39:20.481Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -11,15 +11,15 @@
       "kind": "windows-x64-application",
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
-      "bytes": 5243904,
-      "sha256": "cc844f23dcbab6f6a37f59d1bcfaa15c3bcaeb2ffaf95ce40f73376aa4046fe2"
+      "bytes": 5244928,
+      "sha256": "ecaa82d053a6790db70efd4d9e9fde8826ac25cc211f1819c102a0bcaddb4666"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6090003,
-      "sha256": "62cee19000cf6e59660c8c146c0d16d9f6791972dc497d166b77f14b6f539f62"
+      "bytes": 6092551,
+      "sha256": "68852420e53d86ecf087fe81e27550b2dbec98dc70a0d015e7c9f681dc1908b2"
     },
     {
       "kind": "python-backend-resource",
@@ -84,8 +84,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_stage.py",
-      "bytes": 30527,
-      "sha256": "c11b2eca4d0e32a6d02f74764a45fdfbfeb30bebd85d4c1b8071e2fe8f281c25"
+      "bytes": 31360,
+      "sha256": "261758da1e8b2a22ddecbe64b4cc84a645b28225554c8dc622b47a73214f2130"
     },
     {
       "kind": "python-backend-resource",
@@ -150,8 +150,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/runtime_diagnostics.py",
-      "bytes": 5985,
-      "sha256": "df1545c813d086a1c92b371d9e3d1a998f994bd81296fd9b6fae0d6a6bd661e9"
+      "bytes": 15763,
+      "sha256": "104353de4d1c15d2da1b8f2e7f1295852f856f725923e3d708feaa7baafd6de3"
     },
     {
       "kind": "python-backend-resource",
@@ -264,8 +264,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/web/server.py",
-      "bytes": 21179,
-      "sha256": "15074e39a4326c940fc12ab6334d976d16242081b73d8b7f84dad99b66e3e764"
+      "bytes": 21252,
+      "sha256": "0968787487ba95a631eee9ec45056c83ce03070b080644322f4409bc483e1a72"
     },
     {
       "kind": "python-backend-resource",
@@ -762,8 +762,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/stage_bridge/SimLIBS.StageBridge9030.exe",
-      "bytes": 20480,
-      "sha256": "0c234dbf1693a481f484b9bc85aa6d90be6a58f5ac3ff2f799d7db179fdef070"
+      "bytes": 20992,
+      "sha256": "c4787a969ff71ef325dce4f5c224689d247d2972110bce85a761f7529c30fe86"
     }
   ]
 }
