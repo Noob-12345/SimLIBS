@@ -9,6 +9,15 @@ export interface StageParams {
   y_acc: number
 }
 
+export interface StageTravelLimits {
+  calibrated: boolean
+  x_min: number
+  x_max: number | null
+  y_min: number
+  y_max: number | null
+  calibrated_at: string | null
+}
+
 export interface StageStatus {
   initialized: boolean
   driver: string
@@ -20,6 +29,10 @@ export interface StageStatus {
   script_running: boolean
   script_paused?: boolean
   limits_enabled: boolean
+  travel_limits: StageTravelLimits
+  calibrating: boolean
+  calibration_stage: string
+  calibration_error: string | null
   params: StageParams
   dll_path: string | null
   last_error: string | null
@@ -37,6 +50,10 @@ export const state = reactive({
   scriptRunning: false,
   scriptPaused: false,
   limitsEnabled: true,
+  travelLimits: { calibrated: false, x_min: 0, x_max: null, y_min: 0, y_max: null, calibrated_at: null } as StageTravelLimits,
+  calibrating: false,
+  calibrationStage: '',
+  calibrationError: null as string | null,
   streamConnected: false,
   busy: false,
   notice: '',
@@ -65,6 +82,10 @@ function applyStatus(status: StageStatus) {
   state.scriptRunning = status.script_running
   state.scriptPaused = Boolean(status.script_paused)
   state.limitsEnabled = status.limits_enabled
+  state.travelLimits = status.travel_limits ?? state.travelLimits
+  state.calibrating = Boolean(status.calibrating)
+  state.calibrationStage = status.calibration_stage ?? ''
+  state.calibrationError = status.calibration_error ?? null
   if (status.last_error) state.error = String(status.last_error)
 }
 
@@ -189,6 +210,17 @@ export async function resumeStageScript() {
   await request('/experiment/resume', {})
 }
 
+export async function calibrateStageLimits() {
+  const status = await request<StageStatus>('/experiment/calibrate_limits', {})
+  applyStatus(status)
+  syncDrafts(status)
+}
+
+export async function resetStageTravelLimits() {
+  const status = await request<StageStatus>('/experiment/travel_limits', { reset: true })
+  applyStatus(status)
+  syncDrafts(status)
+}
 // ---- SSE 实时流消费（fetch + ReadableStream，禁用 EventSource） ----
 
 let streamController: AbortController | undefined

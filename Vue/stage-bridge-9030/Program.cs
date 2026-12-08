@@ -179,6 +179,12 @@ namespace SimLIBS.StageBridge
                         if (error != null) return Err(id, error);
                         return Ok(id, new Dictionary<string, object> { { "resumed", true } });
                     }
+                case "calibrate_limits":
+                    {
+                        string error = _controller.CalibrateLimits();
+                        if (error != null) return Err(id, error);
+                        return Ok(id, new Dictionary<string, object> { { "calibrating", true } });
+                    }
                 case "status":
                     return Ok(id, _controller.ReadStatus());
                 default:

@@ -21,6 +21,8 @@ import { operations, runningOperations } from './lib/operationStatus'
 import { appearancePhase, disposePreferences, nativeThemeError, preferences, resetUiZoom, setPalette, setThemeMode, stepUiZoom, zoomHud } from './lib/preferences'
 import { connectBackend, service } from './lib/backend'
 import { disposeExperimentStream } from './lib/experiment'
+import { onboarding, maybeStartOnboardingOnFirstLaunch } from './lib/onboarding'
+import OnboardingGuide from './components/OnboardingGuide.vue'
 import { savedPreferences } from './lib/preferences'
 import type { Page } from './lib/model'
 import { installIdleScrollbarAutoHide } from './lib/useSynchronizedScroll'
@@ -78,7 +80,7 @@ async function openRepository() {
   catch { repositoryError.value = '无法打开系统浏览器，请重试' }
   finally { repositoryOpening.value = false }
 }
-onMounted(async () => { try { await connectBackend(false, savedPreferences.value.pythonPath); await refreshTasks() } catch { /* concrete connection error is visible below */ } })
+onMounted(async () => { maybeStartOnboardingOnFirstLaunch(); try { await connectBackend(false, savedPreferences.value.pythonPath); await refreshTasks() } catch { /* concrete connection error is visible below */ } })
 onUnmounted(() => { disposeTimers(); disposePreferences() })
 </script>
 <template>
@@ -86,8 +88,8 @@ onUnmounted(() => { disposeTimers(); disposePreferences() })
     <aside class="sidebar">
       <div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><path d="M3 26h6l3-12 4 17 5-26 4 21h8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" /></svg><div><strong>SimLIBS</strong><small>光谱工作台</small></div></div>
       <div class="sidebar-caption">SCNU</div>
-      <nav aria-label="主导航"><template v-for="item in pages" :key="item.id"><div v-if="item.id === 'links'" class="sidebar-caption nav-group-caption">管理与设置</div><button :class="['nav-item', { active: page === item.id }]" :aria-label="item.label" :aria-current="page === item.id ? 'page' : undefined" :title="item.label" @click="page = item.id"><AppIcon :name="item.id" class="nav-symbol" :size="19" /><span class="nav-text">{{ item.label }}</span><AppIcon v-if="page === item.id" name="chevron" class="nav-arrow" :size="14" /></button></template></nav>
-      <RuntimeStatus />
+      <nav aria-label="主导航"><template v-for="item in pages" :key="item.id"><div v-if="item.id === 'links'" class="sidebar-caption nav-group-caption">管理与设置</div><button :class="['nav-item', { active: page === item.id, 'is-onboarding-highlight': onboarding.open && onboarding.activeTarget === item.id }]" :aria-label="item.label" :aria-current="page === item.id ? 'page' : undefined" :title="item.label" @click="page = item.id"><AppIcon :name="item.id" class="nav-symbol" :size="19" /><span class="nav-text">{{ item.label }}</span><AppIcon v-if="page === item.id" name="chevron" class="nav-arrow" :size="14" /></button></template></nav>
+      <div :class="{ 'is-onboarding-highlight': onboarding.open && onboarding.activeTarget === 'runtime' }"><RuntimeStatus /></div>
     </aside>
     <main class="main-shell">
       <header class="topbar"><h1 class="topbar-title"><span class="topbar-context">工作空间 <span aria-hidden="true">/</span></span><span class="topbar-current">{{ current.label }}</span></h1><div><div class="topbar-actions"><button v-if="taskStatus" type="button" :class="['icon-btn', 'task-status-button', 'task-status-' + taskStatus.status]" :title="taskStatus.label" :aria-label="taskStatus.label" @click="goToTask"><AppIcon :name="taskStatus.icon" :size="18" /><span v-if="taskStatus.count > 1" class="task-status-count" aria-hidden="true">{{ taskStatus.count > 99 ? '99+' : taskStatus.count }}</span></button><ThemeMenu :mode="preferences.mode" :palette="preferences.palette" @select="setThemeMode" @palette="setPalette" /><div class="repository-control"><button type="button" class="icon-btn theme-trigger" aria-label="打开 GitHub 项目" title="GitHub 项目" :disabled="repositoryOpening" @click="openRepository"><AppIcon name="github" :size="18" /></button><p v-if="repositoryError" class="repository-feedback" role="status">{{ repositoryError }}</p></div></div></div></header>
@@ -97,5 +99,23 @@ onUnmounted(() => { disposeTimers(); disposePreferences() })
       </div>
     </main>
   </div>
+  <OnboardingGuide />
   <Teleport to="body"><div :class="['theme-veil', { 'is-blurring': appearancePhase === 'blurring' }]" :data-phase="appearancePhase" aria-hidden="true" /><Transition name="zoom-hud"><div v-if="zoomHud.visible" class="zoom-hud" role="status" aria-live="polite"><AppIcon name="monitor" :size="14" /><strong class="mono">{{ zoomHud.percent }}%</strong><span>{{ zoomHud.hint }}</span></div></Transition></Teleport>
 </template>
+
+.nav-item.is-onboarding-highlight {
+  box-shadow: 0 0 0 2px var(--accent), 0 0 12px color-mix(in srgb, var(--accent) 40%, transparent);
+  animation: onboarding-pulse 1.6s ease-in-out infinite;
+}
+@keyframes onboarding-pulse {
+  0%, 100% { box-shadow: 0 0 0 2px var(--accent), 0 0 8px color-mix(in srgb, var(--accent) 30%, transparent) }
+  50% { box-shadow: 0 0 0 2px var(--accent), 0 0 16px color-mix(in srgb, var(--accent) 50%, transparent) }
+}
+:global(:root[data-reduced-motion=true]) .nav-item.is-onboarding-highlight { animation: none }
+:global(:root[data-reduced-motion=true]) .is-onboarding-highlight { animation: none }
+.is-onboarding-highlight {
+  box-shadow: 0 0 0 2px var(--accent), 0 0 12px color-mix(in srgb, var(--accent) 40%, transparent);
+  animation: onboarding-pulse 1.6s ease-in-out infinite;
+  border-radius: 8px;
+}
+

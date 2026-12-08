@@ -555,10 +555,162 @@ class StageManagerMockTests(unittest.TestCase):
         self.assertFalse(status['initialized'])
         self.assertIsNone(mgr._poll_thread)
 
+    def test_empty_status_contains_calibration_fields(self):
+        """未初始化快照也始终包含 travel_limits/calibrating/calibration_stage/calibration_error。"""
+        mgr = self._mock_mgr()
+        status = mgr.read_status()
+        for key in ('travel_limits', 'calibrating', 'calibration_stage', 'calibration_error'):
+            self.assertIn(key, status)
+        self.assertFalse(status['travel_limits']['calibrated'])
+        self.assertIsNone(status['travel_limits']['x_max'])
+
+    def test_calibrate_limits_mock_success_and_persistence(self):
+        """Mock 标定成功：状态含 calibrated_limits 并自动写入持久化 travel_limits。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        status = mgr.calibrate_limits()
+        self.assertTrue(status['travel_limits']['calibrated'])
+        self.assertEqual(status['travel_limits']['x_max'], 50.0)
+        self.assertEqual(status['travel_limits']['y_max'], 50.0)
+        self.assertIsNotNone(status['travel_limits']['calibrated_at'])
+        reloaded = StageManager(mock=True, data_dir=mgr._data_dir)
+        self.assertEqual(reloaded._travel_limits['x_max'], 50.0)
+        self.assertTrue(reloaded._travel_limits['calibrated'])
+
+    def test_calibrate_limits_requires_initialized(self):
+        mgr = self._mock_mgr()
+        with self.assertRaises(StageError) as ctx:
+            mgr.calibrate_limits()
+        self.assertIn('平台未初始化', str(ctx.exception))
+
+    def test_calibrate_limits_interruptible_by_stop(self):
+        """标定中途 stop() 立即中断：calibration_error 记录，travel_limits 不落盘。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr._client.calibrate_limits()
+        self.assertTrue(mgr._client.read_status()['calibrating'])
+        mgr.stop()
+        deadline = time.monotonic() + 5
+        while mgr._client.read_status()['calibrating'] and time.monotonic() < deadline:
+            time.sleep(0.02)
+        client_status = mgr._client.read_status()
+        self.assertFalse(client_status['calibrating'])
+        self.assertIn('停止', str(client_status['calibration_error']))
+        self.assertFalse(mgr.read_status()['travel_limits']['calibrated'])
+
+    def test_set_and_reset_travel_limits_persistence(self):
+        """手动设定行程持久化；reset 恢复默认未标定态。"""
+        mgr = self._mock_mgr()
+        status = mgr.set_travel_limits(x_max=30, y_max=40)
+        self.assertTrue(status['travel_limits']['calibrated'])
+        self.assertEqual(status['travel_limits']['x_max'], 30.0)
+        reloaded = StageManager(mock=True, data_dir=mgr._data_dir)
+        self.assertEqual(reloaded._travel_limits['x_max'], 30.0)
+        status = mgr.reset_travel_limits()
+        self.assertFalse(status['travel_limits']['calibrated'])
+        cleared = StageManager(mock=True, data_dir=mgr._data_dir)
+        self.assertFalse(cleared._travel_limits['calibrated'])
+        self.assertIsNone(cleared._travel_limits['x_max'])
+
+    def test_set_travel_limits_rejects_bad_values(self):
+        mgr = self._mock_mgr()
+        for kwargs in ({'x_max': 'abc'}, {'y_max': 0}, {'x_max': -5}):
+            with self.assertRaises(StageError):
+                mgr.set_travel_limits(**kwargs)
+
+    def test_move_rejected_when_beyond_calibrated_limits(self):
+        """标定后 move/move_xy 超界直接抛 StageError（软限位硬拦截）。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.calibrate_limits()
+        with self.assertRaises(StageError) as ctx:
+            mgr.move('x', 60)
+        self.assertIn('超出标定行程', str(ctx.exception))
+        with self.assertRaises(StageError):
+            mgr.move('y', -1)
+        with self.assertRaises(StageError):
+            mgr.move_xy(10, 51)
+        mgr.move('x', 50)   # 边界值允许
+        mgr.move_xy(0, 50)
+
+    def test_exec_script_rejected_when_beyond_calibrated_limits(self):
+        """标定后 exec_script 启动前静态校验：G/X/XI/Y/YI 任一步越界即拒绝。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.calibrate_limits()
+        for lines in (['X,60'], ['XI,60'], ['Y,51'], ['YI,51'], ['G,60,2,1']):
+            with self.assertRaises(StageError) as ctx:
+                mgr.exec(lines)
+            self.assertIn('超出标定行程', str(ctx.exception))
+        mgr.exec(['G,10,2,1'])   # 起点 (0,0) 且全程在行程内
+        self.assertTrue(_wait_script_done(mgr))
+
+
+class BridgeCalibrationTests(unittest.TestCase):
+    """桥接 EXE 标定协议：calibrate_limits 启动、stop 取消、状态字段完整。"""
+
+    def _spawn(self):
+        return subprocess.Popen(
+            [STAGE_EXE_POSIX],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+
+    def test_calibrate_limits_start_and_stop_cancel(self):
+        proc = self._spawn()
+        try:
+            proc.stdin.write(b'{"id":"c0","cmd":"init","args":{}}\n')
+            proc.stdin.flush()
+            init_resp = json.loads(proc.stdout.readline().decode('utf-8'))
+            if not init_resp['ok']:
+                self.skipTest('dfjzh9030dll.dll 不在本机，跳过真实驱动的标定协议测试')
+            proc.stdin.write(b'{"id":"c1","cmd":"calibrate_limits","args":{}}\n')
+            proc.stdin.flush()
+            resp = json.loads(proc.stdout.readline().decode('utf-8'))
+            self.assertTrue(resp['ok'])
+            self.assertIsNone(resp['data']['calibrated_limits'])
+            self.assertTrue(resp['data']['calibrating'])
+            time.sleep(0.3)
+            proc.stdin.write(b'{"id":"c2","cmd":"status"}\n')
+            proc.stdin.flush()
+            status = json.loads(proc.stdout.readline().decode('utf-8'))['data']
+            self.assertTrue(status['calibrating'])
+            self.assertIn('calibration_stage', status)
+            proc.stdin.write(b'{"id":"c3","cmd":"stop"}\n')
+            proc.stdin.flush()
+            resp = json.loads(proc.stdout.readline().decode('utf-8'))
+            self.assertTrue(resp['ok'])
+            time.sleep(0.3)
+            proc.stdin.write(b'{"id":"c4","cmd":"status"}\n')
+            proc.stdin.flush()
+            status = json.loads(proc.stdout.readline().decode('utf-8'))['data']
+            self.assertFalse(status['calibrating'])
+            self.assertIsNotNone(status['calibration_error'])
+            self.assertEqual(status['x_pos'], 0)
+            self.assertEqual(status['y_pos'], 0)
+        finally:
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.wait(timeout=5)
+
+    def test_calibrate_limits_requires_init(self):
+        proc = self._spawn()
+        try:
+            proc.stdin.write(b'{"id":"c5","cmd":"calibrate_limits","args":{}}\n')
+            proc.stdin.flush()
+            resp = json.loads(proc.stdout.readline().decode('utf-8'))
+            self.assertFalse(resp['ok'])
+            self.assertIn('初始化', resp['error'])
+        finally:
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.wait(timeout=5)
+
 
 class AutoInitTests(unittest.TestCase):
     """auto_init_if_ready：检测到桥接 EXE 与 DLL 均存在时自动初始化，含全部保护分支。"""
-
     def _make_mgr(self):
         import shutil
         td = tempfile.mkdtemp()
@@ -790,14 +942,14 @@ class ExperimentApiTests(unittest.TestCase):
         """POST /api/experiment/move_xy 校验数值并同时下发两轴。"""
         self._request('POST', '/api/experiment/init', {'mock': True})
         status, body = self._request(
-            'POST', '/api/experiment/move_xy', {'x': 2.5, 'y': -1})
+            'POST', '/api/experiment/move_xy', {'x': 2.5, 'y': 1})
         self.assertEqual(status, 200)
         self.assertEqual(body['x'], 2.5)
-        self.assertEqual(body['y'], -1)
+        self.assertEqual(body['y'], 1)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             _, st = self._request('GET', '/api/experiment/status')
-            if abs(st['x_pos'] - 2.5) < 1e-3 and abs(st['y_pos'] + 1) < 1e-3:
+            if abs(st['x_pos'] - 2.5) < 1e-3 and abs(st['y_pos'] - 1) < 1e-3:
                 break
             time.sleep(0.05)
         else:
@@ -879,6 +1031,65 @@ class ExperimentApiTests(unittest.TestCase):
         status, body = self._request('GET', '/api/status')
         self.assertEqual(status, 200)
         self.assertEqual(body['engine_label'], 'mock')
+
+    def test_calibrate_limits_route(self):
+        """POST /api/experiment/calibrate_limits：Mock 标定成功后 travel_limits 落盘。"""
+        self._request('POST', '/api/experiment/init', {'mock': True})
+        status, body = self._request('POST', '/api/experiment/calibrate_limits', {})
+        self.assertEqual(status, 200)
+        self.assertTrue(body['travel_limits']['calibrated'])
+        self.assertEqual(body['travel_limits']['x_max'], 50.0)
+        self.assertEqual(body['travel_limits']['y_max'], 50.0)
+        status, body = self._request('GET', '/api/experiment/status')
+        self.assertTrue(body['travel_limits']['calibrated'])
+
+    def test_travel_limits_reset_and_set_routes(self):
+        """POST /api/experiment/travel_limits：reset 清空标定，x_max/y_max 手动设定并持久化。"""
+        self._request('POST', '/api/experiment/init', {'mock': True})
+        status, body = self._request('POST', '/api/experiment/travel_limits', {'reset': True})
+        self.assertEqual(status, 200)
+        self.assertFalse(body['travel_limits']['calibrated'])
+        status, body = self._request('POST', '/api/experiment/travel_limits', {'x_max': 25, 'y_max': 35})
+        self.assertEqual(status, 200)
+        self.assertEqual(body['travel_limits']['x_max'], 25.0)
+        self.assertEqual(body['travel_limits']['y_max'], 35.0)
+        status, body = self._request('GET', '/api/experiment/status')
+        self.assertEqual(body['travel_limits']['x_max'], 25.0)
+        # 非法值返回 400
+        status, body = self._request('POST', '/api/experiment/travel_limits', {'x_max': 'abc'})
+        self.assertEqual(status, 400)
+
+    def test_move_rejected_returns_400_when_out_of_limits(self):
+        """标定后 move/move_xy 超界经 REST 返回 400（后端软限位硬拦截）。"""
+        self._request('POST', '/api/experiment/init', {'mock': True})
+        self._request('POST', '/api/experiment/calibrate_limits', {})
+        status, body = self._request('POST', '/api/experiment/move', {'axis': 'x', 'pos': 60})
+        self.assertEqual(status, 400)
+        self.assertIn('超出标定行程', body['error']['message'])
+        status, body = self._request('POST', '/api/experiment/move_xy', {'x': 10, 'y': 51})
+        self.assertEqual(status, 400)
+        status, body = self._request('POST', '/api/experiment/move', {'axis': 'x', 'pos': 40})
+        self.assertEqual(status, 200)
+
+    def test_script_exec_rejected_returns_400_when_out_of_limits(self):
+        """标定后脚本静态校验越界：script/exec 返回 400 拒绝启动。"""
+        self._request('POST', '/api/experiment/init', {'mock': True})
+        self._request('POST', '/api/experiment/calibrate_limits', {})
+        # 清场：终止可能仍在运行的脚本并归零，保证 G 网格起点确定
+        self._request('POST', '/api/experiment/stop', {})
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            _, st = self._request('GET', '/api/experiment/status')
+            if not st['script_running']:
+                break
+            time.sleep(0.05)
+        self.module.STAGE_MANAGER._client.zero('x')
+        self.module.STAGE_MANAGER._client.zero('y')
+        status, body = self._request('POST', '/api/experiment/script/exec', {'lines': ['X,60']})
+        self.assertEqual(status, 400)
+        self.assertIn('超出标定行程', body['error']['message'])
+        status, body = self._request('POST', '/api/experiment/script/exec', {'lines': ['G,10,2,1']})
+        self.assertEqual(status, 200)
 
 
 if __name__ == '__main__':

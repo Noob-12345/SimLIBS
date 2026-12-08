@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { EnergyMeterDeviceInfo, ExperimentDeviceDiagnostic } from '../lib/backend'
 
 const props = defineProps<{ diagnostic: ExperimentDeviceDiagnostic | null; checking?: boolean }>()
@@ -13,9 +13,43 @@ const needsAttention = computed(() => state.value === 'error' || state.value ===
 const badgeClass = computed(() => state.value === 'ok' ? 'is-ok' : state.value === 'warning' ? 'is-warning' : state.value === 'error' ? 'is-error' : 'is-muted')
 const badgeText = computed(() => state.value === 'ok' ? '已就绪' : state.value === 'warning' ? '被占用' : state.value === 'error' ? '连接异常' : state.value === 'checking' ? '检测中…' : '未检测')
 const alertClass = computed(() => state.value === 'error' ? 'is-error' : 'is-warning')
-const sensor = computed(() => (props.diagnostic?.devices?.[0] as EnergyMeterDeviceInfo | undefined)?.sensor_name ?? null)
-const readoutLabel = computed(() => sensor.value ? '探头 ' + sensor.value + ' · 热释电能量' : '探头未检出')
-// 架构标签：优先读后端 arch 字段，缺失时按 DLL 路径与证据行推断 64 位直连 / 32 位桥接。
+
+// Dynamic device info
+const device = computed(() => (props.diagnostic?.devices?.[0] as EnergyMeterDeviceInfo | undefined) ?? null)
+const sensor = computed(() => device.value?.sensor_name ?? null)
+const modelName = computed(() => device.value?.model_name ?? 'PM100USB')
+const presets = computed(() => props.diagnostic?.presets ?? null)
+
+// Dynamic title and readout
+const panelTitle = computed(() => {
+  const mode = presets.value?.mode
+  if (mode === 'power') return `功率计 · ${modelName.value}`
+  return `能量计 · ${modelName.value}`
+})
+const readoutLabel = computed(() => {
+  const sensorName = sensor.value
+  const mode = presets.value?.mode
+  if (sensorName && mode) {
+    const typeLabel = device.value?.sensor_type_label ?? ''
+    return `${sensorName} · ${typeLabel || (mode === 'energy' ? '能量' : '功率')}`
+  }
+  return '探头未检出'
+})
+const mainReadout = computed(() => {
+  const unit = presets.value?.display_unit
+  if (unit === 'mW' || unit === 'W' || unit === '\u00b5W') return '--.- ' + (unit === 'W' ? 'W' : unit)
+  return '--.- mJ'
+})
+const meanUnit = computed(() => {
+  const mode = presets.value?.mode
+  return mode === 'power' ? 'mW' : 'mJ'
+})
+const trendAxisY = computed(() => {
+  const mode = presets.value?.mode
+  return mode === 'power' ? '功率 (mW)' : '能量 (mJ)'
+})
+
+// Arch tag
 const archTag = computed(() => {
   const diagnostic = props.diagnostic
   if (!diagnostic) return ''
@@ -28,20 +62,64 @@ const archTag = computed(() => {
   return ''
 })
 
-// 采集接口待下一轮接入：按钮禁用，绝不生成虚假读数。
-const mainReadout = '--.- mJ'
-const collectDisabledTitle = '能量计采集接口待下一轮接入；硬件连接检测已就绪'
+// Auto-fill controls from presets
+const wavelength = ref('')
+const range = ref('auto')
+const threshold = ref('')
+const userModified = ref({ wavelength: false, range: false, threshold: false })
+const lastSensorKey = ref('')
 
-const wavelength = ref('1064')
-const range = ref('自动')
-const threshold = ref('5%')
+watch(() => presets.value, (p) => {
+  if (!p) return
+  const sensorKey = `${device.value?.model_name ?? ''}-${device.value?.sensor_name ?? ''}-${device.value?.serial_number ?? ''}`
+  if (lastSensorKey.value === sensorKey) return
+  lastSensorKey.value = sensorKey
+  userModified.value = { wavelength: false, range: false, threshold: false }
+  if (p.wavelength_nm != null) wavelength.value = String(p.wavelength_nm)
+  if (p.range_default != null) range.value = String(p.range_default)
+  if (p.trigger_threshold != null) threshold.value = `${p.trigger_threshold}%`
+}, { immediate: true })
+
+// Wavelength range hint
+const wavelengthHint = computed(() => {
+  if (!presets.value) return ''
+  const min = presets.value.wavelength_min_nm
+  const max = presets.value.wavelength_max_nm
+  if (min != null && max != null) return `范围 ${min}\u2013${max} nm`
+  return ''
+})
+
+// Range options
+const rangeOptions = computed(() => {
+  if (!presets.value) return [{ label: '待检测设备', value: '' }]
+  return presets.value.range_options
+})
+
+// Trigger threshold
+const triggerSupported = computed(() => presets.value?.trigger_supported ?? false)
+const triggerRangeHint = computed(() => {
+  if (!presets.value || !triggerSupported.value) return ''
+  return `${presets.value.trigger_min ?? 1}\u2013${presets.value.trigger_max ?? 99}%`
+})
+
+// Trend hint
+const trendHint = computed(() => {
+  if (state.value === 'error') return '能量计连接异常，点击「去修复」检查驱动与占用情况'
+  if (state.value === 'warning') return '能量计被其他程序占用，请先释放或前往修复'
+  if (state.value === 'ok') return `${modelName.value} 已检出，接入能量采集后实时绘制逐发脉冲能量趋势`
+  if (state.value === 'checking') return '正在检测能量计连接…'
+  return '等待能量计检测结果'
+})
+
+const collectDisabledTitle = '能量计采集接口待下一轮接入；硬件连接检测已就绪'
+const pauseDisabledTitle = '能量计采集接口待接入；接入后可暂停监控并保留当前已累计统计'
 </script>
 
 <template>
   <section class="energy-panel" aria-label="能量计监控">
     <header class="energy-head">
       <div class="energy-title">
-        <h3>能量计 · PM100USB</h3>
+        <h3>{{ panelTitle }}</h3>
         <span class="state-badge" :class="badgeClass">{{ badgeText }}</span>
         <span v-if="archTag" class="arch-tag">{{ archTag }}</span>
       </div>
@@ -61,7 +139,7 @@ const threshold = ref('5%')
         <span class="energy-label">{{ readoutLabel }}</span>
       </div>
       <div class="energy-stats">
-        <div class="stat"><span class="stat-label">均值</span><span class="stat-value mono">-- mJ</span></div>
+        <div class="stat"><span class="stat-label">均值</span><span class="stat-value mono">-- {{ meanUnit }}</span></div>
         <div class="stat"><span class="stat-label">RSD</span><span class="stat-value mono">-- %</span></div>
         <div class="stat"><span class="stat-label">发数</span><span class="stat-value mono">0</span></div>
       </div>
@@ -69,24 +147,39 @@ const threshold = ref('5%')
 
     <div class="energy-controls">
       <div class="energy-fields">
-        <label class="ctl">波长 (nm)<input v-model="wavelength" type="text" inputmode="decimal" aria-label="波长" /></label>
-        <label class="ctl">量程<select v-model="range" aria-label="量程"><option>自动</option><option>50 mJ</option><option>500 mJ</option></select></label>
-        <label class="ctl">触发阈值<input v-model="threshold" type="text" aria-label="触发阈值" /></label>
+        <label class="ctl">波长 (nm)
+          <input v-model="wavelength" type="text" inputmode="decimal" list="wavelength-options" aria-label="波长" />
+          <datalist id="wavelength-options">
+            <option v-for="w in presets?.wavelength_options ?? []" :key="w" :value="w">{{ w }} nm</option>
+          </datalist>
+        </label>
+        <label class="ctl">量程
+          <select v-model="range" aria-label="量程">
+            <option v-for="opt in rangeOptions" :key="String(opt.value)" :value="String(opt.value)">{{ opt.label }}</option>
+          </select>
+        </label>
+        <label class="ctl" :class="{ disabled: !triggerSupported }">触发阈值
+          <input v-model="threshold" type="text" aria-label="触发阈值" :disabled="!triggerSupported" />
+        </label>
       </div>
+      <div v-if="wavelengthHint" class="wavelength-hint">{{ wavelengthHint }}</div>
+      <div v-if="triggerRangeHint && triggerSupported" class="trigger-hint">阈值范围 {{ triggerRangeHint }}</div>
+      <div v-if="triggerRangeHint && !triggerSupported" class="trigger-hint muted">当前探头不支持触发阈值</div>
       <div class="energy-buttons">
         <button type="button" class="btn primary" disabled :title="collectDisabledTitle">开始监控</button>
+        <button type="button" class="btn" disabled :title="pauseDisabledTitle">暂停监控</button>
         <button type="button" class="btn" disabled :title="collectDisabledTitle">清零统计</button>
       </div>
     </div>
 
     <div class="energy-trend">
       <div class="trend-grid">
-        <span class="axis-y">能量 (mJ)</span>
+        <span class="axis-y">{{ trendAxisY }}</span>
         <span class="axis-x">脉冲序号 #</span>
         <div class="trend-hint">
           <template v-if="state === 'error'">能量计连接异常，点击「去修复」检查驱动与占用情况</template>
           <template v-else-if="state === 'warning'">能量计被其他程序占用，请先释放或前往修复</template>
-          <template v-else-if="state === 'ok'">PM100USB + ES220C 已检出，接入能量采集后实时绘制逐发脉冲能量趋势</template>
+          <template v-else-if="state === 'ok'">{{ trendHint }}</template>
           <template v-else-if="state === 'checking'">正在检测能量计连接…</template>
           <template v-else>等待能量计检测结果</template>
         </div>
@@ -126,6 +219,10 @@ const threshold = ref('5%')
 .energy-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 10px; align-items: end }
 .ctl { display: flex; flex-direction: column; gap: 3px; min-width: 0; font-size: var(--text-aux); color: var(--muted); white-space: nowrap }
 .ctl input, .ctl select { width: 100%; min-width: 0; box-sizing: border-box; min-height: 30px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-meta) }
+.ctl.disabled { opacity: .5 }
+.wavelength-hint { font-size: var(--text-aux); color: var(--muted); padding: 0 2px }
+.trigger-hint { font-size: var(--text-aux); color: var(--muted); padding: 0 2px }
+.trigger-hint.muted { opacity: .6 }
 .energy-buttons { display: flex; gap: 6px; flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 8px }
 .energy-buttons .btn { white-space: nowrap }
 .energy-trend { min-height: 110px }

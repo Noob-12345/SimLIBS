@@ -22,6 +22,28 @@ namespace SimLIBS.StageBridge
         private bool _initialized = false;
         private bool _limitsEnabled = true;
 
+        // ---- 用户最近一次设置的速度/加速度（回零与标定结束后恢复） ----
+        private float _lastXSpeed = 10f;
+        private float _lastYSpeed = 10f;
+        private float _lastXAcc = 30f;
+        private float _lastYAcc = 30f;
+
+        /// <summary>单轴寻限位最多分段数；每段 60mm，累计最大行程 240mm。</summary>
+        private const int MAX_SEEK_SEGMENTS = 4;
+        private const float SEEK_SEGMENT_MM = 60f;
+
+        /// <summary>限位标定使用的安全低速（mm/s、mm/s²）。</summary>
+        private const float CALIBRATION_VEL = 2.5f;
+        private const float CALIBRATION_ACC = 8.0f;
+
+        // ---- 限位标定状态 ----
+        private Thread _calThread;
+        private CancellationTokenSource _calCts;
+        private volatile bool _calibrating;
+        private volatile string _calibrationStage = string.Empty;
+        private volatile string _calibrationError;
+        private Dictionary<string, object> _calibratedLimits;
+
         // ---- 脚本执行状态 ----
         private Thread _scriptThread;
         private CancellationTokenSource _scriptCts;
@@ -161,6 +183,12 @@ namespace SimLIBS.StageBridge
                 SetAxisStopDec(1, 30);
                 SetAxisDec(1, 30);
 
+                // 记住出厂参数，回零/标定结束后据此恢复
+                _lastXSpeed = 10f;
+                _lastYSpeed = 10f;
+                _lastXAcc = 30f;
+                _lastYAcc = 30f;
+
                 return null;
             }
         }
@@ -175,7 +203,11 @@ namespace SimLIBS.StageBridge
                 _scriptSteps.Clear();
                 _resumeIndex = 0;
                 _scriptPaused = false;
+                _calibratedLimits = null;
+                _calibrationStage = string.Empty;
+                _calibrationError = null;
             }
+            _calibrating = false;
             _initialized = false;
         }
 
@@ -325,111 +357,151 @@ namespace SimLIBS.StageBridge
         /// </summary>
         public void GoHomeX(CancellationToken ct)
         {
-            float xacc = 10;
-            float xspeed = 5;
-            SetAxisAcc(0, xacc);
-            SetAxisDec(0, xacc);
-            SetAxisVel(0, xspeed);
-            setAxisLim(0);
-            try
-            {
-                MoveAxis(0, -60);
-                SleepWithCancel(ct, 500);
-                short xstate = 0;
-                short io = 3;
-                while (true)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    xstate = ReadAxisState(0);   // 等于-8表示轴被负限位停止
-                    io = ReadIOBit(1);           // 读取1口，数值为1表示负极限有信号
-                    if (xstate != 1 || io == 1)
-                    {
-                        break;
-                    }
-                    SleepWithCancel(ct, 50);
-                }
-                // 取消限位，往正方向走2毫米
-                CancelAxisLim(0);
-                SleepWithCancel(ct, 500);
-                Native9030.Home_9030(0, 0);
-                MoveAxis(0, 1);
-                SleepWithCancel(ct, 500);
-                while (true)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    xstate = ReadAxisState(0);   // 等于1表示轴在运动中
-                    if (xstate != 1)
-                    {
-                        break;
-                    }
-                    SleepWithCancel(ct, 50);
-                }
-                setAxisLim(0);
-                Native9030.Home_9030(0, 0);   // 设当前位置为0
-            }
-            finally
-            {
-                // 停止时恢复限位，避免遗留已取消的限位状态
-                if (ct.IsCancellationRequested)
-                {
-                    setAxisLim(0);
-                }
-            }
+            HomeAxis(0, ct);
         }
 
         /// <summary>Y轴回零点，回到负极限点；停止时 finally 保证恢复限位</summary>
         public void GoHomeY(CancellationToken ct)
         {
-            float xacc = 10;
-            float xspeed = 5;
-            SetAxisAcc(1, xacc);
-            SetAxisDec(1, xacc);
-            SetAxisVel(1, xspeed);
-            setAxisLim(1);
+            HomeAxis(1, ct);
+        }
+
+        /// <summary>
+        /// 多段寻零：每段 -60mm，最多 4 段（累计 240mm）；只有真正触发物理负限位
+        /// （X: IO1==1 或 state==-8；Y: IO4==1 或 state==-8）才建立 0 点，
+        /// 否则继续追加 -60mm，避免断电重启后停在半路被误设为零点。
+        /// 结束后恢复限位保护与用户最近一次设置的速度/加速度。
+        /// </summary>
+        private void HomeAxis(ushort axis, CancellationToken ct)
+        {
+            float userSpeed = axis == 0 ? _lastXSpeed : _lastYSpeed;
+            float userAcc = axis == 0 ? _lastXAcc : _lastYAcc;
+            float hitPos;
             try
             {
-                MoveAxis(1, -60);
-                SleepWithCancel(ct, 500);
-                short xstate = 0;
-                short io = 3;
-                while (true)
+                SetAxisAcc(axis, 10);
+                SetAxisDec(axis, 10);
+                SetAxisVel(axis, 5);
+                setAxisLim(axis);
+
+                if (!SeekNegativeLimit(axis, SEEK_SEGMENT_MM, ct, out hitPos))
                 {
-                    ct.ThrowIfCancellationRequested();
-                    xstate = ReadAxisState(1);   // 等于-8表示Y轴被负限位停止
-                    io = ReadIOBit(4);           // 读取4口，数值为1表示Y轴负极限有信号
-                    if (xstate != 1 || io == 1)
-                    {
-                        break;
-                    }
-                    SleepWithCancel(ct, 50);
+                    string name = axis == 0 ? "X" : "Y";
+                    throw new InvalidOperationException(
+                        "未检测到 " + name + " 轴负限位开关，请检查开关接线");
                 }
-                // 取消限位，往正方向走2毫米
-                CancelAxisLim(1);
+
+                // 取消限位，往正方向走 1 毫米脱离开关，再重新设零
+                CancelAxisLim(axis);
                 SleepWithCancel(ct, 500);
-                Native9030.Home_9030(0, 1);
-                MoveAxis(1, 1);
-                SleepWithCancel(ct, 500);
-                while (true)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    xstate = ReadAxisState(1);   // 等于1表示轴在运动中
-                    if (xstate != 1)
-                    {
-                        break;
-                    }
-                    SleepWithCancel(ct, 50);
-                }
-                setAxisLim(1);
-                Native9030.Home_9030(0, 1);   // 设当前位置为0
+                Native9030.Home_9030(_board_NO, axis);
+                MoveAxis(axis, 1);
+                WaitAxisStop(axis, ct);
+                setAxisLim(axis);
+                Native9030.Home_9030(_board_NO, axis);   // 设当前位置为0
             }
             finally
             {
-                // 停止时恢复限位，避免遗留已取消的限位状态
-                if (ct.IsCancellationRequested)
+                // 无论正常结束还是被取消，都恢复限位保护与用户参数
+                setAxisLim(axis);
+                if (userAcc > 0)
                 {
-                    setAxisLim(1);
+                    SetAxisAcc(axis, userAcc);
+                    SetAxisDec(axis, userAcc);
+                }
+                if (userSpeed > 0)
+                {
+                    SetAxisVel(axis, userSpeed);
                 }
             }
+        }
+
+        /// <summary>等待轴停稳（state 不再为 1 表示运动中）。</summary>
+        private void WaitAxisStop(ushort axis, CancellationToken ct)
+        {
+            SleepWithCancel(ct, 300);
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (ReadAxisState(axis) != 1)
+                {
+                    return;
+                }
+                SleepWithCancel(ct, 50);
+            }
+        }
+
+        /// <summary>
+        /// 向负方向多段寻找物理负限位。每段走 segment 毫米；本段未触发则从
+        /// 当前实际位置继续追加，最多 MAX_SEEK_SEGMENTS 段。
+        /// 返回是否真正触发（X: IO1==1 或 state==-8；Y: IO4==1 或 state==-8）。
+        /// </summary>
+        private bool SeekNegativeLimit(ushort axis, float segment, CancellationToken ct, out float hitPos)
+        {
+            short ioIndex = axis == 0 ? (short)1 : (short)4;
+            float target = ReadAxisPos(axis);
+            for (int i = 0; i < MAX_SEEK_SEGMENTS; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                target -= segment;
+                MoveAxis(axis, target);
+                SleepWithCancel(ct, 500);
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    short state = ReadAxisState(axis);
+                    short io = ReadIOBit(ioIndex);
+                    if (io == 1 || state == -8)
+                    {
+                        hitPos = ReadAxisPos(axis);
+                        return true;
+                    }
+                    if (state != 1)
+                    {
+                        break;   // 本段走完但未触发物理限位
+                    }
+                    SleepWithCancel(ct, 50);
+                }
+                target = ReadAxisPos(axis);
+            }
+            hitPos = ReadAxisPos(axis);
+            return false;
+        }
+
+        /// <summary>
+        /// 向正方向多段寻找物理正限位。只有 IO 触发才算命中
+        /// （X: IO3==1；Y: IO6==1），走满最大行程仍未触发则返回 false。
+        /// </summary>
+        private bool SeekPositiveLimit(ushort axis, float segment, CancellationToken ct, out float hitPos)
+        {
+            short ioIndex = axis == 0 ? (short)3 : (short)6;
+            float target = ReadAxisPos(axis);
+            for (int i = 0; i < MAX_SEEK_SEGMENTS; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                target += segment;
+                MoveAxis(axis, target);
+                SleepWithCancel(ct, 500);
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    short state = ReadAxisState(axis);
+                    short io = ReadIOBit(ioIndex);
+                    if (io == 1)
+                    {
+                        hitPos = ReadAxisPos(axis);
+                        return true;
+                    }
+                    if (state != 1)
+                    {
+                        break;   // 本段走完但正限位开关未触发
+                    }
+                    SleepWithCancel(ct, 50);
+                }
+                target = ReadAxisPos(axis);
+            }
+            hitPos = ReadAxisPos(axis);
+            return false;
         }
 
         // ================= 脚本执行（Exec / codeWorker） =================
@@ -637,6 +709,166 @@ namespace SimLIBS.StageBridge
             MoveAxis(1, y);
         }
 
+        // ================= 低速行程与限位标定（仅手动触发） =================
+
+        /// <summary>
+        /// 手动触发低速行程与限位标定：只在显式调用时执行，Init() 绝不自动触发。
+        /// 后台线程运行，可用 Stop() 立即取消并 AbortAxis 刹停。
+        /// </summary>
+        public string CalibrateLimits()
+        {
+            lock (_lock)
+            {
+                if (!_initialized)
+                {
+                    return "平台未初始化，请先初始化";
+                }
+                if (_calibrating || (_calThread != null && _calThread.IsAlive))
+                {
+                    return "限位标定正在执行，请稍候再试";
+                }
+                if (_homeThread != null && _homeThread.IsAlive)
+                {
+                    return "回零正在执行，请稍候再标定";
+                }
+                if (_scriptRunning)
+                {
+                    return "任务脚本正在执行，请先终止程序再标定";
+                }
+                _calibrationError = null;
+                _calibrationStage = "正在开启硬件限位并切换低速...";
+                _calibrating = true;
+                _calCts = new CancellationTokenSource();
+                CancellationToken ct = _calCts.Token;
+                _calThread = new Thread(() => CalibrationWorker(ct));
+                _calThread.IsBackground = true;
+                _calThread.Start();
+                return null;
+            }
+        }
+
+        private void CalibrationWorker(CancellationToken ct)
+        {
+            float userXSpeed = _lastXSpeed, userYSpeed = _lastYSpeed;
+            float userXAcc = _lastXAcc, userYAcc = _lastYAcc;
+            try
+            {
+                _calibrationStage = "正在开启硬件限位并切换低速...";
+                SetLimits(true);
+                SetAxisAcc(0, CALIBRATION_ACC);
+                SetAxisDec(0, CALIBRATION_ACC);
+                SetAxisVel(0, CALIBRATION_VEL);
+                SetAxisAcc(1, CALIBRATION_ACC);
+                SetAxisDec(1, CALIBRATION_ACC);
+                SetAxisVel(1, CALIBRATION_VEL);
+                SleepWithCancel(ct, 300);
+
+                // ---- X 轴：低速找负限位建立 0 点，再测正限位行程 ----
+                _calibrationStage = "正在低速寻找 X 轴负限位 (0 mm)...";
+                float hitX;
+                if (!SeekNegativeLimit(0, SEEK_SEGMENT_MM, ct, out hitX))
+                {
+                    _calibrationError = "未检测到 X 轴负限位开关，请检查开关接线";
+                    _calibrationStage = "标定中止";
+                    return;
+                }
+                CancelAxisLim(0);
+                SleepWithCancel(ct, 500);
+                Native9030.Home_9030(_board_NO, 0);
+                MoveAxis(0, 1);
+                WaitAxisStop(0, ct);
+                setAxisLim(0);
+                Native9030.Home_9030(_board_NO, 0);
+
+                _calibrationStage = "正在低速测量 X 轴正限位行程...";
+                float rawXMax;
+                if (!SeekPositiveLimit(0, SEEK_SEGMENT_MM, ct, out rawXMax))
+                {
+                    _calibrationError = "未检测到 X 轴正限位开关，已安全中止";
+                    _calibrationStage = "标定中止";
+                    return;
+                }
+                CancelAxisLim(0);
+                MoveAxis(0, Math.Max(0f, rawXMax - 1f));
+                WaitAxisStop(0, ct);
+                setAxisLim(0);
+                float xMax = Math.Max(0f, (float)Math.Round(rawXMax - 1.0f, 1));
+
+                // ---- Y 轴：完全对称 ----
+                _calibrationStage = "正在低速寻找 Y 轴负限位 (0 mm)...";
+                float hitY;
+                if (!SeekNegativeLimit(1, SEEK_SEGMENT_MM, ct, out hitY))
+                {
+                    _calibrationError = "未检测到 Y 轴负限位开关，请检查开关接线";
+                    _calibrationStage = "标定中止";
+                    return;
+                }
+                CancelAxisLim(1);
+                SleepWithCancel(ct, 500);
+                Native9030.Home_9030(_board_NO, 1);
+                MoveAxis(1, 1);
+                WaitAxisStop(1, ct);
+                setAxisLim(1);
+                Native9030.Home_9030(_board_NO, 1);
+
+                _calibrationStage = "正在低速测量 Y 轴正限位行程...";
+                float rawYMax;
+                if (!SeekPositiveLimit(1, SEEK_SEGMENT_MM, ct, out rawYMax))
+                {
+                    _calibrationError = "未检测到 Y 轴正限位开关，已安全中止";
+                    _calibrationStage = "标定中止";
+                    return;
+                }
+                CancelAxisLim(1);
+                MoveAxis(1, Math.Max(0f, rawYMax - 1f));
+                WaitAxisStop(1, ct);
+                setAxisLim(1);
+                float yMax = Math.Max(0f, (float)Math.Round(rawYMax - 1.0f, 1));
+
+                _calibratedLimits = new Dictionary<string, object>
+                {
+                    { "x_min", 0f },
+                    { "x_max", xMax },
+                    { "y_min", 0f },
+                    { "y_max", yMax },
+                    { "calibrated", true },
+                };
+                _calibrationStage = "标定完成";
+            }
+            catch (OperationCanceledException)
+            {
+                _calibrationError = "标定已被停止";
+                _calibrationStage = "标定已中止";
+            }
+            catch (Exception ex)
+            {
+                _calibrationError = "标定失败：" + ex.Message;
+                _calibrationStage = "标定已中止";
+            }
+            finally
+            {
+                try
+                {
+                    setAxisLim(0);
+                    setAxisLim(1);
+                    if (userXAcc > 0)
+                    {
+                        SetAxisAcc(0, userXAcc);
+                        SetAxisDec(0, userXAcc);
+                    }
+                    if (userYAcc > 0)
+                    {
+                        SetAxisAcc(1, userYAcc);
+                        SetAxisDec(1, userYAcc);
+                    }
+                    if (userXSpeed > 0) SetAxisVel(0, userXSpeed);
+                    if (userYSpeed > 0) SetAxisVel(1, userYSpeed);
+                }
+                catch (Exception) { /* 停机阶段忽略硬件异常 */ }
+                _calibrating = false;
+            }
+        }
+
         // ================= 停止 / 状态 / 参数 =================
 
         /// <summary>
@@ -657,6 +889,11 @@ namespace SimLIBS.StageBridge
                     try { _homeCts.Cancel(); }
                     catch (ObjectDisposedException) { /* 已释放 */ }
                 }
+                if (_calCts != null)
+                {
+                    try { _calCts.Cancel(); }
+                    catch (ObjectDisposedException) { /* 已释放 */ }
+                }
             }
             Native9030.AbortAxis_9030(0, 0);
             Native9030.AbortAxis_9030(0, 1);
@@ -672,6 +909,9 @@ namespace SimLIBS.StageBridge
             }
             bool scriptRunning, scriptPaused;
             int scriptStep, scriptTotal;
+            bool calibrating;
+            string calibrationStage, calibrationError;
+            Dictionary<string, object> calibratedLimits;
             lock (_lock)
             {
                 // 脚本步骤列表会被执行线程改写，计数需在锁内读取
@@ -679,6 +919,10 @@ namespace SimLIBS.StageBridge
                 scriptPaused = _scriptPaused;
                 scriptStep = _resumeIndex;
                 scriptTotal = _scriptSteps.Count;
+                calibrating = _calibrating;
+                calibrationStage = _calibrationStage;
+                calibrationError = _calibrationError;
+                calibratedLimits = _calibratedLimits;
             }
             return new Dictionary<string, object>
             {
@@ -692,6 +936,10 @@ namespace SimLIBS.StageBridge
                 { "script_paused", scriptPaused },
                 { "script_step", scriptStep },
                 { "script_total", scriptTotal },
+                { "calibrating", calibrating },
+                { "calibration_stage", calibrationStage },
+                { "calibration_error", calibrationError },
+                { "calibrated_limits", calibratedLimits },
                 { "limits_enabled", _limitsEnabled },
             };
         }
@@ -701,6 +949,12 @@ namespace SimLIBS.StageBridge
         {
             lock (_lock)
             {
+                // 记录用户参数，回零/标定结束后据此恢复
+                if (xSpeed > 0) _lastXSpeed = xSpeed;
+                if (ySpeed > 0) _lastYSpeed = ySpeed;
+                if (xAcc > 0) _lastXAcc = xAcc;
+                if (yAcc > 0) _lastYAcc = yAcc;
+
                 SetAxisAcc(0, xAcc);
                 SetAxisDec(0, xAcc);
                 SetAxisVel(0, xSpeed);

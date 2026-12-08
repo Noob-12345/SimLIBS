@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import ExperimentCoverArt from '../components/ExperimentCoverArt.vue'
+import ExperimentDeviceArt from '../components/ExperimentDeviceArt.vue'
 import ExperimentStagePanel from '../components/ExperimentStagePanel.vue'
 import ExperimentEnergyPanel from '../components/ExperimentEnergyPanel.vue'
 import ExperimentSpectrometerPanel from '../components/ExperimentSpectrometerPanel.vue'
@@ -295,25 +296,34 @@ onMounted(() => {
       </div>
       <div class="module-grid">
         <button type="button" class="module-card" :class="stageCardClass" :aria-label="'位移平台：' + stageCardLabel" @click="openModule('stage')">
-          <span class="module-card-head"><span class="module-dot" /><strong>位移平台</strong></span>
-          <span class="module-sub">DFJZH9030 二维位移台</span>
-          <span class="module-state" :class="{ 'is-bad': stageCardState === 'error' }">{{ stageCardLabel }}</span>
-          <span class="module-summary">{{ stageCardSummary }}</span>
-          <span class="module-action" :class="{ 'is-error': stageCardState === 'error' }">{{ stageCardAction }}</span>
+          <span class="module-card-main">
+            <span class="module-card-head"><span class="module-dot" /><strong>位移平台</strong></span>
+            <span class="module-sub">DFJZH9030 二维位移台</span>
+            <span class="module-state" :class="{ 'is-bad': stageCardState === 'error' }">{{ stageCardLabel }}</span>
+            <span class="module-summary">{{ stageCardSummary }}</span>
+            <span class="module-action" :class="{ 'is-error': stageCardState === 'error' }">{{ stageCardAction }}</span>
+          </span>
+          <ExperimentDeviceArt class="module-art" kind="stage" />
         </button>
         <button type="button" class="module-card" :class="spectrometerCardClass" :aria-label="'光谱仪：' + spectrometerCardLabel" @click="openModule('spectrometer')">
-          <span class="module-card-head"><span class="module-dot" /><strong>光谱仪</strong></span>
-          <span class="module-sub">Avantes AvaSpec-ULS2048CL-EVO-RS</span>
-          <span class="module-state" :class="{ 'is-bad': spectrometerCardState === 'error' }">{{ spectrometerCardLabel }}</span>
-          <span class="module-summary">{{ spectrometerCardSummary }}</span>
-          <span class="module-action" :class="{ 'is-error': spectrometerCardState === 'error' }">{{ spectrometerCardAction }}</span>
+          <span class="module-card-main">
+            <span class="module-card-head"><span class="module-dot" /><strong>光谱仪</strong></span>
+            <span class="module-sub">Avantes AvaSpec-ULS2048CL-EVO-RS</span>
+            <span class="module-state" :class="{ 'is-bad': spectrometerCardState === 'error' }">{{ spectrometerCardLabel }}</span>
+            <span class="module-summary">{{ spectrometerCardSummary }}</span>
+            <span class="module-action" :class="{ 'is-error': spectrometerCardState === 'error' }">{{ spectrometerCardAction }}</span>
+          </span>
+          <ExperimentDeviceArt class="module-art" kind="spectrometer" />
         </button>
         <button type="button" class="module-card" :class="energymeterCardClass" :aria-label="'能量计：' + energymeterCardLabel" @click="openModule('energymeter')">
-          <span class="module-card-head"><span class="module-dot" /><strong>能量计</strong></span>
-          <span class="module-sub">Thorlabs PM100USB · ES220C</span>
-          <span class="module-state" :class="{ 'is-bad': energymeterCardState === 'error' }">{{ energymeterCardLabel }}</span>
-          <span class="module-summary">{{ energymeterCardSummary }}</span>
-          <span class="module-action" :class="{ 'is-error': energymeterCardState === 'error' }">{{ energymeterCardAction }}</span>
+          <span class="module-card-main">
+            <span class="module-card-head"><span class="module-dot" /><strong>能量计</strong></span>
+            <span class="module-sub">Thorlabs PM100USB · ES220C</span>
+            <span class="module-state" :class="{ 'is-bad': energymeterCardState === 'error' }">{{ energymeterCardLabel }}</span>
+            <span class="module-summary">{{ energymeterCardSummary }}</span>
+            <span class="module-action" :class="{ 'is-error': energymeterCardState === 'error' }">{{ energymeterCardAction }}</span>
+          </span>
+          <ExperimentDeviceArt class="module-art" kind="energymeter" />
         </button>
       </div>
     </section>
@@ -637,7 +647,10 @@ onMounted(() => {
 .cover-subtitle { margin: 0; color: var(--muted) }
 .cover-actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; margin-top: 6px }
 .module-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; width: 100% }
-.module-card { display: flex; flex-direction: column; gap: 8px; text-align: left; padding: 18px; border-radius: 12px; border: 1px solid var(--border); background: var(--panel); cursor: pointer; font: inherit; color: inherit; transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease }
+.module-card { display: flex; flex-direction: row; align-items: stretch; gap: 14px; text-align: left; padding: 18px; border-radius: 12px; border: 1px solid var(--border); background: var(--panel); cursor: pointer; font: inherit; color: inherit; transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease; overflow: hidden }
+.module-card-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 7px }
+.module-art { flex: none; align-self: center; transition: transform .18s ease }
+.module-card:hover .module-art { transform: translateY(-1px) }
 .module-card:hover { transform: translateY(-2px); box-shadow: 0 8px 22px color-mix(in srgb, var(--text) 10%, transparent) }
 .module-card.is-ok { border-color: color-mix(in srgb, var(--good) 45%, var(--border)) }
 .module-card.is-warning { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 7%, var(--panel)) }
@@ -750,5 +763,6 @@ onMounted(() => {
 .workbench-alert.is-warning { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 8%, var(--panel)); color: var(--runtime-warning) }
 
 @media (max-width: 720px) { .module-grid { grid-template-columns: 1fr } }
+@media (max-width: 520px) { .module-card { gap: 10px; padding: 15px } }
 @media (max-width: 1120px) { .workbench-grid { grid-template-columns: minmax(0, 1fr) } .workbench-spec { height: auto } }
 </style>

@@ -16,6 +16,7 @@ RLock + Condition，home()/脚本在后台线程执行，可被 stop() 中断。
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import subprocess
@@ -32,6 +33,16 @@ DEFAULT_STAGE_PARAMS = {
     'y_speed': 1.0,      # Y 轴速度 mm/s
     'x_acc': 10.0,       # X 轴加速度
     'y_acc': 10.0,       # Y 轴加速度
+}
+
+# 已标定安全行程默认值：未标定时不拦截（x_max/y_max 为 None）。
+DEFAULT_TRAVEL_LIMITS = {
+    'calibrated': False,
+    'x_min': 0.0,
+    'x_max': None,
+    'y_min': 0.0,
+    'y_max': None,
+    'calibrated_at': None,
 }
 
 
@@ -234,6 +245,10 @@ class Bridge9030Client:
         """继续执行上次被 stop() 中断的脚本剩余步骤。"""
         return self._request('resume')
 
+    def calibrate_limits(self):
+        """手动触发低速行程与限位标定（后台执行，可被 stop() 取消）。"""
+        return self._request('calibrate_limits')
+
     def read_status(self):
         return self._request('status')
 
@@ -278,6 +293,13 @@ class MockStageClient:
         self._animator = None
         self._animator_stop = threading.Event()
         self._home_thread = None
+        # ---- 限位标定状态（与桥接 TurntableController 对齐） ----
+        self._calibrating = False
+        self._calibration_stage = ''
+        self._calibration_error = None
+        self._calibrated_limits = None
+        self._cal_thread = None
+        self._cal_stop = threading.Event()
 
     # ---- 内部动画（位置逼近目标，模拟真实运动） ----
 
@@ -365,6 +387,7 @@ class MockStageClient:
     def stop(self):
         with self._lock:
             self._script_stop.set()
+            self._cal_stop.set()
             self._x_target, self._y_target = self._x_pos, self._y_pos
             self._x_state = self._y_state = 0
 
@@ -548,6 +571,75 @@ class MockStageClient:
             self._script_thread = threading.Thread(target=self._run_script, daemon=True)
             self._script_thread.start()
 
+    def calibrate_limits(self):
+        """模拟低速行程与限位标定：后台线程执行，可被 stop() 取消。"""
+        with self._lock:
+            if self._calibrating or (self._cal_thread is not None and self._cal_thread.is_alive()):
+                raise StageError('限位标定正在执行，请稍候再试')
+            if self._script_running:
+                raise StageError('任务脚本正在执行，请先终止程序再标定')
+            self._calibrating = True
+            self._calibration_error = None
+            self._calibration_stage = '正在开启硬件限位并切换低速...'
+            self._calibrated_limits = None
+            self._cal_stop = threading.Event()
+            self._cal_thread = threading.Thread(target=self._calibration_worker, daemon=True)
+            self._cal_thread.start()
+
+    def _calibration_worker(self):
+        def stage(text):
+            with self._lock:
+                self._calibration_stage = text
+
+        def wait(ms):
+            # 以 Event 等待实现可中断的短睡眠，stop() 立即唤醒
+            self._cal_stop.wait(ms / 1000.0)
+            if self._cal_stop.is_set():
+                raise StageError('标定已被停止')
+
+        try:
+            stage('正在开启硬件限位并切换低速...')
+            wait(300)
+            for name, hit in (('x', 60), ('y', 60)):
+                stage('正在低速寻找 ' + name.upper() + ' 轴负限位 (0 mm)...')
+                self._set_target(name, -hit)
+                self._cal_stop.wait(0.35)
+                if self._cal_stop.is_set():
+                    raise StageError('标定已被停止')
+                self._set_target(name, 1)
+                self._cal_stop.wait(0.35)
+                if self._cal_stop.is_set():
+                    raise StageError('标定已被停止')
+                with self._lock:
+                    if name == 'x':
+                        self._x_pos, self._x_target, self._x_state = 0.0, 0.0, 0
+                    else:
+                        self._y_pos, self._y_target, self._y_state = 0.0, 0.0, 0
+                stage('正在低速测量 ' + name.upper() + ' 轴正限位行程...')
+                self._set_target(name, 55)
+                self._cal_stop.wait(0.35)
+                if self._cal_stop.is_set():
+                    raise StageError('标定已被停止')
+                self._set_target(name, 49)
+                self._cal_stop.wait(0.35)
+            with self._lock:
+                self._calibrated_limits = {
+                    'x_min': 0.0, 'x_max': 50.0, 'y_min': 0.0, 'y_max': 50.0,
+                    'calibrated': True,
+                }
+                self._calibration_stage = '标定完成'
+        except StageError as exc:
+            with self._lock:
+                self._calibration_error = str(exc)
+                self._calibration_stage = '标定已中止'
+        except Exception as exc:  # pragma: no cover - 防御性兜底
+            with self._lock:
+                self._calibration_error = '标定失败：' + str(exc)
+                self._calibration_stage = '标定已中止'
+        finally:
+            with self._lock:
+                self._calibrating = False
+
     def close(self):
         with self._lock:
             self._animator_stop.set()
@@ -567,6 +659,10 @@ class MockStageClient:
                 'script_step': self._resume_index,
                 'script_total': len(self._script_steps),
                 'limits_enabled': self._limits,
+                'calibrating': self._calibrating,
+                'calibration_stage': self._calibration_stage,
+                'calibration_error': self._calibration_error,
+                'calibrated_limits': self._calibrated_limits,
             }
 class _SnapshotQueue:
     """SSE 订阅队列：有界，满时丢弃最旧帧、保留最新（防止背压泄漏）。"""
@@ -627,6 +723,7 @@ class StageManager:
         self._initialized = False
         self._dll_path = None
         self._last_error = None
+        self._travel_limits = dict(DEFAULT_TRAVEL_LIMITS)
         self._user_exited = False
         self._auto_init_attempted = False
         self._load_params()
@@ -640,6 +737,16 @@ class StageManager:
                 for key in DEFAULT_STAGE_PARAMS:
                     if key in data:
                         self._params[key] = float(data[key])
+                limits = data.get('travel_limits') or {}
+                for key in DEFAULT_TRAVEL_LIMITS:
+                    if key in limits:
+                        value = limits[key]
+                        if key in ('x_min', 'y_min'):
+                            self._travel_limits[key] = float(value)
+                        elif key in ('x_max', 'y_max'):
+                            self._travel_limits[key] = float(value) if value is not None else None
+                        else:
+                            self._travel_limits[key] = value
                 if data.get('dll_path'):
                     self._dll_path = str(data['dll_path'])
         except (OSError, ValueError, TypeError):
@@ -649,6 +756,7 @@ class StageManager:
         try:
             self._data_dir.mkdir(parents=True, exist_ok=True)
             payload = dict(self._params)
+            payload['travel_limits'] = dict(self._travel_limits)
             if self._dll_path:
                 payload['dll_path'] = self._dll_path
             self._params_path.write_text(
@@ -777,11 +885,14 @@ class StageManager:
         if axis not in ('x', 'y'):
             raise StageError('axis 必须为 x 或 y')
         self._require_initialized()
+        self._assert_axis_within_limits(axis, float(pos))
         self._client.move(axis, float(pos))
 
     def move_xy(self, x, y):
         """双轴同时定位：一次请求同时下发 X、Y 目标。"""
         self._require_initialized()
+        self._assert_axis_within_limits('x', float(x))
+        self._assert_axis_within_limits('y', float(y))
         self._client.move_xy(float(x), float(y))
 
     def stop(self):
@@ -844,6 +955,7 @@ class StageManager:
         if not lines:
             raise StageError('脚本不能为空')
         self._require_initialized()
+        self._validate_script_within_limits(lines)
         self._client.exec(list(lines))
 
     # exec_script 别名（server.py 与测试可用任一名字）
@@ -854,16 +966,144 @@ class StageManager:
         self._require_initialized()
         return self._client.resume_script()
 
+    # ---- 行程限位（标定 / 手动设定 / 清除）与软限位硬拦截 ----
+
+    def _assert_axis_within_limits(self, axis, pos):
+        """已标定时软限位硬拦截：超界直接抛 StageError，不下发硬件。"""
+        with self._lock:
+            limits = dict(self._travel_limits)
+        if not limits.get('calibrated'):
+            return
+        name = 'X' if axis == 'x' else 'Y'
+        lo_key, hi_key = ('x_min', 'x_max') if axis == 'x' else ('y_min', 'y_max')
+        lo = float(limits.get(lo_key) or 0.0)
+        hi = limits.get(hi_key)
+        if hi is None:
+            return
+        if pos < lo or pos > float(hi):
+            raise StageError(
+                '%s 轴目标 %.3f mm 超出标定行程 [%.3f, %.3f] mm，已拦截'
+                % (name, pos, lo, float(hi)))
+
+    def _validate_script_within_limits(self, lines):
+        """已标定时对脚本做静态越界校验：以当前位置为起点展开 G/X/XI/Y/YI，Home 不校验。"""
+        with self._lock:
+            limits = dict(self._travel_limits)
+        if not limits.get('calibrated'):
+            return
+        try:
+            data = self._client.read_status()
+        except StageError:
+            return   # 读不到当前位置时不拦截，交由硬件限位保护
+        x = float(data.get('x_pos', 0.0) or 0.0)
+        y = float(data.get('y_pos', 0.0) or 0.0)
+
+        def check(axis, pos):
+            self._assert_axis_within_limits(axis, pos)
+
+        for raw in lines:
+            parts = [p.strip() for p in str(raw).split(',')]
+            if not parts:
+                continue
+            cmd = parts[0].upper()
+            try:
+                if cmd == 'G':
+                    x_target = float(parts[1])
+                    y_step = float(parts[2])
+                    count = int(parts[3])
+                    xstart, cur = x, y
+                    for _ in range(count):
+                        check('x', xstart + x_target)
+                        cur += y_step
+                        check('y', cur)
+                        check('x', xstart)
+                        cur += y_step
+                        check('y', cur)
+                elif cmd in ('X', 'Y'):
+                    check(cmd.lower(), float(parts[1]))
+                elif cmd in ('XI', 'YI'):
+                    check(cmd[0].lower(), (x if cmd[0] == 'X' else y) + float(parts[1]))
+                # HomeX/HomeY：先向负限位寻零再重新设零，行程内安全，不校验
+            except (ValueError, IndexError):
+                continue   # 格式错误交由 exec 自身的解析校验报错
+
+    def calibrate_limits(self):
+        """手动触发低速行程与限位标定；完成后自动写入并持久化 travel_limits。"""
+        self._require_initialized()
+        self._client.calibrate_limits()
+        # 轮询等待标定结束（桥接后台线程 / Mock 后台线程均在此期间可被 stop() 取消）
+        deadline = time.monotonic() + 300.0
+        while time.monotonic() < deadline:
+            data = self._client.read_status()
+            if not data.get('calibrating'):
+                break
+            time.sleep(0.1)
+        data = self._client.read_status()
+        error = data.get('calibration_error')
+        if error:
+            raise StageError(str(error))
+        limits = data.get('calibrated_limits')
+        if not isinstance(limits, dict) or not limits.get('calibrated'):
+            raise StageError('限位标定未返回有效结果')
+        x_max = limits.get('x_max')
+        y_max = limits.get('y_max')
+        if x_max is None or y_max is None:
+            raise StageError('限位标定结果缺少 x_max/y_max')
+        with self._lock:
+            self._travel_limits = {
+                'calibrated': True,
+                'x_min': float(limits.get('x_min') or 0.0),
+                'x_max': float(x_max),
+                'y_min': float(limits.get('y_min') or 0.0),
+                'y_max': float(y_max),
+                'calibrated_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+            }
+        self._save_params()
+        return self.read_status()
+
+    def set_travel_limits(self, x_max=None, y_max=None):
+        """手动设定行程并持久化（标定开关打开，x_max/y_max 必须为正数）。"""
+        for name, value in (('x_max', x_max), ('y_max', y_max)):
+            if value is None:
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                raise StageError('%s 必须为数字' % name)
+            if not math.isfinite(number) or number <= 0:
+                raise StageError('%s 必须为正数（mm）' % name)
+        with self._lock:
+            limits = dict(self._travel_limits)
+            if x_max is not None:
+                limits['x_max'] = float(x_max)
+            if y_max is not None:
+                limits['y_max'] = float(y_max)
+            limits['calibrated'] = True
+            limits['calibrated_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+            self._travel_limits = limits
+        self._save_params()
+        return self.read_status()
+
+    def reset_travel_limits(self):
+        """清除标定：恢复默认未标定状态并持久化。"""
+        with self._lock:
+            self._travel_limits = dict(DEFAULT_TRAVEL_LIMITS)
+        self._save_params()
+        return self.read_status()
+
     def _require_initialized(self):
         if not self._initialized:
             raise StageError('平台未初始化，请先初始化')
 
     def read_status(self):
         """返回完整状态快照。未初始化时绝不调用 client.read_status()
-        （避免拉起桥接进程），始终返回含 driver/params/dll_path/last_error 的结构。"""
+        （避免拉起桥接进程），始终返回含 driver/params/dll_path/last_error/
+        travel_limits/calibrating/calibration_stage/calibration_error 的结构。"""
+        if not self._initialized:
+            return self._empty_status()
         with self._lock:
-            initialized = self._initialized
             driver = 'mock' if self._mock else 'bridge'
+            initialized = self._initialized
             params = dict(self._params)
             dll_path = self._dll_path
             last_error = self._last_error
@@ -892,6 +1132,40 @@ class StageManager:
             'params': params,
             'dll_path': dll_path,
             'last_error': last_error,
+            'travel_limits': dict(self._travel_limits),
+            'calibrating': bool(data.get('calibrating', False)),
+            'calibration_stage': data.get('calibration_stage') or '',
+            'calibration_error': data.get('calibration_error'),
+        }
+
+    def _empty_status(self):
+        """未初始化时的完整空快照：绝不拉起桥接进程，只回本地已知字段。"""
+        with self._lock:
+            driver = 'mock' if self._mock else 'bridge'
+            params = dict(self._params)
+            dll_path = self._dll_path
+            last_error = self._last_error
+            travel_limits = dict(self._travel_limits)
+        return {
+            'initialized': False,
+            'driver': driver,
+            'x_pos': 0.0,
+            'y_pos': 0.0,
+            'x_state': 0,
+            'y_state': 0,
+            'io_bits': [0, 0, 0, 0, 0, 0],
+            'script_running': False,
+            'script_paused': False,
+            'script_step': 0,
+            'script_total': 0,
+            'limits_enabled': True,
+            'params': params,
+            'dll_path': dll_path,
+            'last_error': last_error,
+            'travel_limits': travel_limits,
+            'calibrating': False,
+            'calibration_stage': '',
+            'calibration_error': None,
         }
 
     @property

@@ -32,6 +32,8 @@ export interface ExperimentDeviceDiagnostic {
   summary: string
   guidance: string
   evidence: string[]
+  arch?: string | null
+  presets?: EnergyMeterPresets | null
 }
 export interface SpectrometerDeviceInfo {
   serial_number: string
@@ -56,7 +58,34 @@ export interface EnergyMeterDeviceInfo {
   sensor_type_label: string | null
   is_energy_sensor: boolean
   status_label: string
+  measurement_mode?: string | null
+  range_unit?: string | null
+  wavelength_nm?: number | null
+  wavelength_min_nm?: number | null
+  wavelength_max_nm?: number | null
+  range_current?: number | null
+  range_min?: number | null
+  range_max?: number | null
+  autorange?: boolean | null
+  trigger_threshold?: number | null
+  trigger_threshold_min?: number | null
+  trigger_threshold_max?: number | null
 }
+export interface EnergyMeterPresets {
+  mode: 'energy' | 'power'
+  display_unit: string
+  wavelength_nm: number | null
+  wavelength_min_nm: number | null
+  wavelength_max_nm: number | null
+  wavelength_options: number[]
+  range_options: Array<{ label: string; value: string | number }>
+  range_default: string | number
+  trigger_supported: boolean
+  trigger_threshold: number | null
+  trigger_min: number | null
+  trigger_max: number | null
+}
+
 export interface ExperimentDiagnostics {
   id: string
   name: string

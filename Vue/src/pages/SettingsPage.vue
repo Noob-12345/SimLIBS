@@ -10,6 +10,7 @@ import { isTauri } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { currentTarget, isCurrentTarget, refreshLocalCapabilities, rollbackSettings, settingsRequest, supportsLibrary, targetKey, useLibrarySettings, type ServiceSettings, type SettingsTarget } from '../lib/librarySettings'
 import { settingsFocusTarget } from '../lib/workbench'
+import { onboarding, startOnboarding } from '../lib/onboarding'
 const saveError = ref('')
 const saving = ref(false)
 const librarySettings = useLibrarySettings(), library = librarySettings.state, libraryDirty = librarySettings.dirty
@@ -124,6 +125,16 @@ function outputInputEvent() { if (outputHighlighted.value) clearOutputHighlight(
   <section class="panel settings-section output-settings" aria-labelledby="local-library-heading"><div class="panel-heading"><h2 id="local-library-heading">本地谱线库</h2><span class="badge neutral">{{ library.loading ? '正在读取' : !library.loaded ? '未读取' : !library.supported ? '服务不支持' : service.capabilities?.ready ? `可用 · ${service.capabilities.elements.length} 个元素` : '不可用' }}</span></div><label for="local-library-path" class="field">服务机器上的谱线库目录<div class="input-with-action"><input id="local-library-path" v-model="library.draft" type="text" placeholder="留空：使用内置谱线库" :disabled="!libraryEditable || library.selecting" :aria-invalid="!!library.error" aria-describedby="local-library-description local-library-error" /><button type="button" class="field-action-btn" title="选择本地谱线库目录" aria-label="选择本地谱线库目录" :disabled="!canChooseDirectory || library.selecting" @click="librarySettings.chooseDirectory(() => canChooseDirectory)"><AppIcon name="folder" :size="16" /></button></div></label><div class="backend-action"><button class="btn" :disabled="!libraryEditable || library.selecting" @click="library.draft = ''">使用内置谱线库</button><button class="btn" :disabled="saving || library.loading || service.busy || !service.connected" @click="librarySettings.load()">重新读取</button></div><p id="local-library-description" class="hint">包含可用元素的 I/II CSV 与 simlibs-atomic-metadata.json；可使用部分元素库。仅影响普通 local 模式。{{ preferences.endpoint.trim() ? '路径属于外部服务机器，不能从本机代选。' : '桌面自动本机服务可选择目录。' }}{{ connectionChanged ? '请先保存连接配置，再修改对应服务的谱线库。' : '' }}</p><p v-if="library.effective" class="hint">当前有效：{{ library.effective }}</p><p v-if="library.defaultPath" class="hint">内置默认：{{ library.defaultPath }}</p><p id="local-library-error" :class="library.error || service.capabilities?.error ? 'error-text' : 'hint'" role="status">{{ library.error || service.capabilities?.error || (library.supported ? '路径随保存生效；已开始的任务保留原库。' : '连接后读取服务支持情况。') }}</p></section>
   <section ref="outputSection" class="panel settings-section output-settings" aria-labelledby="output-directory-heading"><div class="panel-heading"><h2 id="output-directory-heading">输出目录</h2></div><label class="field">任务存储与另存为起点<div class="input-with-action"><input ref="outputInput" v-model="preferences.outputDirectory" type="text" aria-label="输出目录" :aria-invalid="!!directoryError" :data-issue="outputHighlighted ? 'active' : undefined" aria-describedby="output-directory-message" @input="outputInputEvent" /><button type="button" class="field-action-btn" title="选择输出目录" aria-label="选择输出目录" :disabled="saving || !desktopLibraryHost || pathSelecting === 'outputDirectory'" @click="choosePath('outputDirectory')"><AppIcon name="folder" :size="16" /></button></div></label><p id="output-directory-message" :class="directoryError || outputDirectoryError ? 'error-text' : 'hint'" role="status">{{ directoryError || outputDirectoryError || '保存后新任务写入此目录，并作为另存为起点；已有任务保留原路径。' }}</p></section>
   <DeviceSettingsPanel />
+  <section class="panel settings-section">
+    <div class="panel-heading">
+      <h2>新手指引</h2>
+      <span class="badge neutral">{{ onboarding.completed ? '已完成' : '未完成' }}</span>
+    </div>
+    <p class="hint">快速了解实验模块、光谱浏览、四类理论模拟、运行诊断与驱动设置等核心功能；首次安装启动时自动展示，也可随时在此重新学习。</p>
+    <div class="backend-action">
+      <button class="btn" :disabled="onboarding.open" @click="startOnboarding">重新学习新手指引</button>
+    </div>
+  </section>
   <div v-if="saveError || storageFeedback" class="settings-feedback"><p v-if="saveError" class="error-text" role="alert">{{ saveError }}</p><p v-if="storageFeedback" class="settings-message" role="status">{{ storageFeedback }}</p></div><div class="settings-scroll-spacer" aria-hidden="true" />
   <div v-if="showSavebar" ref="savebar" class="settings-savebar" role="region" aria-label="设置保存操作" :aria-busy="saving"><span class="hint" role="status">{{ saving ? '正在保存设置…' : '有未保存更改' }}</span><div><button class="btn" :disabled="saving || library.selecting || !settingsDirty" @click="discard">放弃更改</button><button class="btn primary" :disabled="saving || library.selecting || !settingsDirty || !!connectionError || !!directoryError" @click="save"><AppIcon name="save" :size="15" />{{ saving ? '保存中…' : '保存设置' }}</button></div></div>
 </div></template>

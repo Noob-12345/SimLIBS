@@ -25,13 +25,65 @@ const archTag = computed(() => {
   return ''
 })
 
-// 采集接口待下一轮接入：采集动作按钮禁用，绝不生成虚假光谱。
-const collectDisabledTitle = '硬件检测已打通，实时采集驱动待下一轮接入'
+// AvaSoft 8 acquisition mode
+const acquisitionMode = ref('single')
 const integrationTime = ref('1.05')
 const average = ref('1')
 const triggerMode = ref('软件内触发')
+const triggerEdge = ref('上升沿')
 const delayUs = ref('1.0')
+const frameCount = ref('50')
+const intervalMs = ref('100')
 const darkBackground = ref(false)
+
+const collectDisabledTitle = '硬件检测已打通，实时采集驱动待下一轮接入'
+
+const modeLabel = computed(() => {
+  switch (acquisitionMode.value) {
+    case 'continuous': return 'Continuous（连续）'
+    case 'libs': return 'LIBS（脉冲同步）'
+    case 'time-series': return 'Time Series（时序连采）'
+    default: return 'Single（单次）'
+  }
+})
+
+const startButtonLabel = computed(() => {
+  switch (acquisitionMode.value) {
+    case 'continuous': return '开始连续采集'
+    case 'libs': return '启动 LIBS 同步'
+    case 'time-series': return '开始时序采集'
+    default: return '开始单次采集'
+  }
+})
+
+const canvasHintText = computed(() => {
+  if (state.value !== 'ok') return ''
+  const parts: string[] = [`模式 ${modeLabel.value}`]
+  if (acquisitionMode.value === 'libs') {
+    parts.push(`硬件外触发（${triggerEdge.value}）`, `延时 ${delayUs.value} μs`)
+  } else {
+    parts.push(triggerMode.value)
+  }
+  parts.push(`积分 ${integrationTime.value} ms`, `平均 ${average.value} 次`)
+  if (acquisitionMode.value === 'time-series') {
+    parts.push(`采样 ${frameCount.value} 帧`, `间隔 ${intervalMs.value} ms`)
+  }
+  if (darkBackground.value) parts.push('扣暗背景')
+  return parts.join(' · ')
+})
+
+const visibleParams = computed(() => {
+  const mode = acquisitionMode.value
+  const params: string[] = ['integrationTime', 'average']
+  if (mode === 'single' || mode === 'continuous') {
+    params.push('triggerMode')
+  } else if (mode === 'libs') {
+    params.push('triggerEdge', 'delayUs')
+  } else if (mode === 'time-series') {
+    params.push('frameCount', 'intervalMs', 'triggerMode')
+  }
+  return params
+})
 </script>
 
 <template>
@@ -51,18 +103,28 @@ const darkBackground = ref(false)
 
     <div class="spec-params-bar">
       <div class="spec-params-fields">
-        <label class="param">积分时间 (ms)<input v-model="integrationTime" type="text" inputmode="decimal" aria-label="积分时间" /></label>
-        <label class="param">平均次数<input v-model="average" type="text" inputmode="decimal" aria-label="平均次数" /></label>
-        <label class="param">触发模式<select v-model="triggerMode" aria-label="触发模式"><option>软件内触发</option><option>硬件外触发（LIBS 同步）</option></select></label>
-        <label class="param">触发延时 (μs)<input v-model="delayUs" type="text" inputmode="decimal" aria-label="触发延时" /></label>
+        <label class="param">采集模式
+          <select v-model="acquisitionMode" aria-label="采集模式">
+            <option value="single">Single（单次）</option>
+            <option value="continuous">Continuous（连续）</option>
+            <option value="libs">LIBS（脉冲同步）</option>
+            <option value="time-series">Time Series（时序连采）</option>
+          </select>
+        </label>
+        <label v-if="visibleParams.includes('integrationTime')" class="param">积分时间 (ms)<input v-model="integrationTime" type="text" inputmode="decimal" aria-label="积分时间" /></label>
+        <label v-if="visibleParams.includes('average')" class="param">平均次数<input v-model="average" type="text" inputmode="decimal" aria-label="平均次数" /></label>
+        <label v-if="visibleParams.includes('triggerMode')" class="param">触发模式<select v-model="triggerMode" aria-label="触发模式"><option>软件内触发</option><option>硬件外触发（LIBS 同步）</option></select></label>
+        <label v-if="visibleParams.includes('triggerEdge')" class="param">触发边沿<select v-model="triggerEdge" aria-label="触发边沿"><option>上升沿</option><option>下降沿</option></select></label>
+        <label v-if="visibleParams.includes('delayUs')" class="param">触发延时 (μs)<input v-model="delayUs" type="text" inputmode="decimal" aria-label="触发延时" /></label>
+        <label v-if="visibleParams.includes('frameCount')" class="param">采样帧数<input v-model="frameCount" type="text" inputmode="decimal" aria-label="采样帧数" /></label>
+        <label v-if="visibleParams.includes('intervalMs')" class="param">采集间隔 (ms)<input v-model="intervalMs" type="text" inputmode="decimal" aria-label="采集间隔" /></label>
       </div>
       <div class="spec-params-controls">
         <label class="param check"><input v-model="darkBackground" type="checkbox" />扣暗背景</label>
         <div class="spec-actions-bar">
           <button type="button" class="btn" disabled :title="collectDisabledTitle">采暗谱</button>
-          <button type="button" class="btn primary" disabled :title="collectDisabledTitle">单次采集</button>
-          <button type="button" class="btn" disabled :title="collectDisabledTitle">连续采集</button>
-          <button type="button" class="btn danger" disabled title="实时采集驱动待接入">停止</button>
+          <button type="button" class="btn primary" disabled :title="collectDisabledTitle">{{ startButtonLabel }}</button>
+          <button type="button" class="btn" disabled :title="collectDisabledTitle">停止</button>
           <button type="button" class="btn" disabled :title="collectDisabledTitle">保存/送入光谱浏览</button>
         </div>
       </div>
@@ -97,7 +159,7 @@ const darkBackground = ref(false)
         <div v-else-if="state === 'ok' && diagnostic" class="canvas-state is-ok">
           <strong>设备已就绪，等待采集驱动接入</strong>
           <p>序列号 {{ serial || '未知' }}{{ userName ? ' · ' + userName : '' }} 已完成硬件检测。</p>
-          <p class="hint">当前采集参数：积分 {{ integrationTime }} ms · 平均 {{ average }} 次 · {{ triggerMode }} · 延时 {{ delayUs }} μs{{ darkBackground ? ' · 扣暗背景' : '' }}。接入采集驱动后即可实时出谱。</p>
+          <p class="hint">{{ canvasHintText || '当前采集参数：积分 ' + integrationTime + ' ms · 平均 ' + average + ' 次' }}。接入采集驱动后即可实时出谱。</p>
         </div>
         <div v-else class="canvas-state is-idle">
           <template v-if="state === 'checking'">正在检测光谱仪连接…</template>

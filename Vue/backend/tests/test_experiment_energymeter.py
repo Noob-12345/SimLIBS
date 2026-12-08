@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
 
 from simlibs_ui import experiment_energymeter as em
 from simlibs_ui.experiment_energymeter import (
+    build_device_presets,
     EnergyMeterConfig, read_pe_machine, resolve_thorlabs_dll,
     probe_thorlabs_dll_inprocess, probe_thorlabs_energymeter,
     run_thorlabs_probe_subprocess,
@@ -370,6 +371,112 @@ class BridgeSubprocessTests(unittest.TestCase):
         self.assertNotIn('无输出', result['error'])
         # Bridge should report LoadLibrary failure with Win32 error code
         self.assertIn('LoadLibrary', result['error'])
+
+
+class PresetsTests(unittest.TestCase):
+    def test_build_presets_energy_sensor(self):
+        device = {
+            "sensor_name": "ES220C",
+            "sensor_type": 3,
+            "is_energy_sensor": True,
+            "hardware": {
+                "measurement_mode": "energy",
+                "range_unit": "J",
+                "wavelength_nm": 532.0,
+                "wavelength_min_nm": 185,
+                "wavelength_max_nm": 25000,
+                "range_current": 0.002,
+                "range_min": 0.0001,
+                "range_max": 2.0,
+                "autorange": True,
+                "trigger_threshold": 5.0,
+                "trigger_threshold_min": 1.0,
+                "trigger_threshold_max": 99.0,
+            },
+        }
+        p = build_device_presets(device)
+        self.assertEqual(p["mode"], "energy")
+        self.assertEqual(p["display_unit"], "mJ")
+        self.assertEqual(p["wavelength_nm"], 532.0)
+        self.assertTrue(p["trigger_supported"])
+        self.assertEqual(p["trigger_threshold"], 5.0)
+        self.assertTrue(len(p["range_options"]) > 1)
+        self.assertIn("自动", [o["label"] for o in p["range_options"]])
+
+    def test_build_presets_power_sensor(self):
+        device = {
+            "sensor_name": "S120C",
+            "sensor_type": 1,
+            "is_energy_sensor": False,
+            "hardware": {
+                "measurement_mode": "power",
+                "range_unit": "W",
+                "wavelength_nm": 633.0,
+                "wavelength_min_nm": 400,
+                "wavelength_max_nm": 1100,
+                "range_current": 0.001,
+                "range_min": 5e-8,
+                "range_max": 0.05,
+                "autorange": False,
+            },
+        }
+        p = build_device_presets(device)
+        self.assertEqual(p["mode"], "power")
+        self.assertEqual(p["display_unit"], "mW")
+        self.assertFalse(p["trigger_supported"])
+
+    def test_build_presets_no_hardware_fallback(self):
+        device = {
+            "sensor_name": "ES220C",
+            "sensor_type": 3,
+            "is_energy_sensor": True,
+            "hardware": {},
+        }
+        p = build_device_presets(device)
+        self.assertEqual(p["mode"], "energy")
+        self.assertEqual(p["wavelength_min_nm"], 185)
+        self.assertEqual(p["wavelength_max_nm"], 25000)
+        self.assertIsNotNone(p["range_min"])
+        self.assertIsNotNone(p["range_max"])
+
+    def test_build_presets_partial_hardware(self):
+        device = {
+            "sensor_name": "S401C",
+            "sensor_type": 2,
+            "is_energy_sensor": False,
+            "hardware": {
+                "measurement_mode": "power",
+                "range_unit": "W",
+                "wavelength_nm": 1064.0,
+                "wavelength_min_nm": 190,
+                "wavelength_max_nm": 20000,
+            },
+        }
+        p = build_device_presets(device)
+        self.assertEqual(p["mode"], "power")
+        self.assertEqual(p["wavelength_nm"], 1064.0)
+        # S401C nominal provides range fallback
+        self.assertIsNotNone(p["range_min"])
+        self.assertIsNotNone(p["range_max"])
+        self.assertTrue(len(p["range_options"]) >= 1)  # auto + generated from nominal
+
+    def test_wavelength_options_filtered(self):
+        device = {
+            "sensor_name": "S120C",
+            "sensor_type": 1,
+            "is_energy_sensor": False,
+            "hardware": {
+                "measurement_mode": "power",
+                "range_unit": "W",
+                "wavelength_nm": 532.0,
+                "wavelength_min_nm": 400,
+                "wavelength_max_nm": 1100,
+            },
+        }
+        p = build_device_presets(device)
+        self.assertIn(532, p["wavelength_options"])
+        self.assertIn(633, p["wavelength_options"])
+        self.assertIn(1064, p["wavelength_options"])  # 1064 < 1100, within S120C range
 
 
 class ProbeStateTests(unittest.TestCase):
