@@ -104,14 +104,15 @@ function intensityRange(selection:[number,number],curves=drawnCurves.value):Inte
 }
 // Remembers the last non-null primary unit so hiding every file keeps the
 // global Y range from jumping while no unit is visible.
-let lastPrimaryUnit:'nm'|'pixel'|null=null
-watch(primaryUnit,value=>{if(value)lastPrimaryUnit=value})
+const lastPrimaryUnit=ref<'nm'|'pixel'|null>(primaryUnit.value)
+watch(primaryUnit,value=>{if(value)lastPrimaryUnit.value=value},{immediate:true,flush:'sync'})
+const effectiveUnit=computed<'nm'|'pixel'|null>(()=>primaryUnit.value??lastPrimaryUnit.value)
 // The global Y range covers every curve of every loaded document with the
-// primary unit, not just the visible ones, so toggling file/curve visibility
+// effective unit, not just the visible ones, so toggling file/curve visibility
 // never rescales the axis; it only changes when files are added/removed, the
 // data selection or processing views change, or the primary unit changes.
 const globalIntensity=computed<IntensityRange>(()=>{
-  const raw=computeCurvesIntensityRange(resolveAllUnitCurves(props.docs,primaryUnit.value??lastPrimaryUnit),null)
+  const raw=computeCurvesIntensityRange(resolveAllUnitCurves(props.docs,effectiveUnit.value),null)
   return raw?paddedIntensityRange(raw[0],raw[1]):[-1,1]
 })
 const adaptiveIntensity=ref<IntensityRange|null>(null)
@@ -302,9 +303,10 @@ function closeSplit(){emit('closeSplit')}function toggleVisible(id:string){if(pr
 // The secondary pane reads its own visibility/curve-hiding state from props; watch
 // those too so legend clicks redraw the pane immediately with accurate strikes.
 // Pure visibility/curve toggles only redraw; adaptiveIntensity resets only when the
-// primary unit changes or the document set (key/sha256) is added/removed.
-const paneDocSet=computed(()=>[...props.docs.map(d=>`${d.key}:${d.spectrum.sha256}`),props.paneVisibleKeys?.join(';')??''].join('|'))
-watch(()=>[primaryUnit.value,paneDocSet.value],()=>{adaptiveIntensity.value=null;hover.value=null;hoveredPeak.value=null;clearLine();schedule()})
+// effective unit changes or the document set (key/sha256) is added/removed —
+// hiding files or curves (in the primary pane or a split pane) never resets it.
+const docSet=computed(()=>props.docs.map(d=>`${d.key}:${d.spectrum.sha256}`).join(';'))
+watch(()=>[effectiveUnit.value,docSet.value],()=>{adaptiveIntensity.value=null;hover.value=null;hoveredPeak.value=null;clearLine();schedule()})
 watch(()=>[props.docs.map(d=>`${d.key}|${d.visible}|${d.hiddenCurves.join(',')}|${d.spectrum.sha256}`).join(';'),props.paneVisibleKeys?.join(';')??'',Object.entries(props.paneHiddenCurves??{}).map(([k,v])=>k+':'+v.join(',')).join(';')].join('|'),()=>{hover.value=null;hoveredPeak.value=null;clearLine();schedule()})
 // Shared Y-axis props arrive from the page; redraw both canvases as soon as
 // either the shared global or adaptive range changes.

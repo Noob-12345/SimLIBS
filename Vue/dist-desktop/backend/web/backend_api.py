@@ -51,12 +51,14 @@ class ConversionRequest:
     documents: List[str]
     target: str
     merge: bool = False
+    output_dir: Optional[str] = None
+    output_dirs: Optional[Dict[str, str]] = None
 
     @staticmethod
     def from_api(raw: Any) -> 'ConversionRequest':
         import re
-        if not isinstance(raw, dict) or set(raw) not in ({'documents', 'target'}, {'documents', 'target', 'merge'}):
-            raise ApiError(400, '文件转化只接受documents、target和可选merge，不接受路径或文件名', 'validation')
+        if not isinstance(raw, dict) or set(raw) not in ({'documents', 'target'}, {'documents', 'target', 'merge'}, {'documents', 'target', 'output_dir'}, {'documents', 'target', 'output_dirs'}, {'documents', 'target', 'merge', 'output_dir'}, {'documents', 'target', 'merge', 'output_dirs'}):
+            raise ApiError(400, '文件转化只接受documents、target、merge和可选的output_dir/output_dirs，不接受路径或文件名', 'validation')
         keys = raw['documents']
         if not isinstance(keys, list) or not 1 <= len(keys) <= MAX_CONVERSION_FILES or any(not isinstance(key, str) or not re.fullmatch('[0-9a-f]{32}', key) for key in keys) or len(set(keys)) != len(keys):
             raise ApiError(400, 'documents须为1 到 100 个不重复的 document key', 'validation')
@@ -67,7 +69,19 @@ class ConversionRequest:
             raise ApiError(400, 'merge必须为布尔值', 'validation')
         if merge and raw['target'] not in ('csv', 'xlsx'):
             raise ApiError(400, '多文件合并转化仅支持 CSV 或 XLSX 格式', 'validation')
-        return ConversionRequest(keys, raw['target'], merge)
+        output_dir = raw.get('output_dir')
+        output_dirs = raw.get('output_dirs')
+        if output_dir is not None and output_dirs is not None:
+            raise ApiError(400, 'output_dir 与 output_dirs 只能提供其一', 'validation')
+        if output_dir is not None:
+            _require_absolute_dir(output_dir, 'output_dir')
+        if output_dirs is not None:
+            if merge: raise ApiError(400, 'merge 模式不能使用 output_dirs', 'validation')
+            if not isinstance(output_dirs, dict): raise ApiError(400, 'output_dirs 须为对象', 'validation')
+            if set(output_dirs.keys()) != set(keys): raise ApiError(400, 'output_dirs 的 key 须与 documents 一致', 'validation')
+            for doc_key, value in output_dirs.items():
+                _require_absolute_dir(value, f'output_dirs[{doc_key}]')
+        return ConversionRequest(keys, raw['target'], merge, output_dir, output_dirs)
 
 
 # ======================================================================
@@ -113,6 +127,16 @@ def _bool(value: Any, name: str) -> bool:
 def _require_dict(value: Any, name: str) -> Dict[str, Any]:
     if not isinstance(value, dict):
         raise ApiError(400, f"{name} 必须是对象", "validation")
+    return value
+
+
+def _require_absolute_dir(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ApiError(400, f'{name} 须为非空绝对路径字符串', 'validation')
+    if any(ord(ch) < 32 for ch in value):
+        raise ApiError(400, f'{name} 不得包含控制字符或 NUL', 'validation')
+    if not Path(value).is_absolute():
+        raise ApiError(400, f'{name} 须为绝对路径', 'validation')
     return value
 
 
@@ -515,7 +539,7 @@ class SimlibsBackend(Protocol):
     def start_single(self, req: SingleRequest) -> str: ...
     def start_batch(self, req: BatchRequest) -> str: ...
     def start_scan(self, req: ScanRequest) -> str: ...
-    def start_convert(self, sources: List[Dict[str, Any]], target: str, merge: bool = False) -> str: ...
+    def start_convert(self, sources: List[Dict[str, Any]], target: str, merge: bool = False, output_dir: Optional[str] = None, output_dirs: Optional[Dict[str, str]] = None, documents: Optional[List[str]] = None) -> str: ...
     def cancel(self, job_id: str) -> bool: ...
     def list_jobs(self) -> List[Dict[str, Any]]: ...
     def get_job(self, job_id: str) -> Dict[str, Any]: ...

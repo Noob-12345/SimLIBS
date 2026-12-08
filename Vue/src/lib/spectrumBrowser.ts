@@ -199,6 +199,9 @@ export const spectrumBrowser = reactive({
 export const browserSelectionInfo=computed(()=>spectrumBrowser.docs.find(d=>d.key===spectrumBrowser.activeKey)?.info??null)
 export const activeDocument=computed(()=>spectrumBrowser.docs.find(d=>d.key===spectrumBrowser.activeKey)??null)
 export const primaryUnit=computed<'nm'|'pixel'|null>(()=>spectrumBrowser.docs.find(d=>d.visible)?.spectrum.unit??null)
+// Last non-null primary unit, kept across pure visibility toggles so hiding
+// everything (or switching the visible unit) has a stable reference point.
+let lastActiveUnit:'nm'|'pixel'|null=null
 let revision=0, referenceRevision=0, controller:AbortController|undefined, referenceController:AbortController|undefined
 let selectionTimer:ReturnType<typeof setTimeout>|undefined, pendingSelectionOperation: string | undefined
 let processingRevision=0,processingController:AbortController|undefined
@@ -214,11 +217,18 @@ const fileName=(path:string)=>path.split(/[\\/]/).pop()||'selected-file'
 function parentDirectory(path:string):string|undefined{
   const normalized=path.replace(/\\/g,'/')
   if(/^[A-Za-z]:\/?$/.test(normalized))return normalized
+  if(/^[A-Za-z]:\//.test(normalized)){
+    // Drive-root file (D:\a.raw8) keeps the root slash: D:\ ; deeper paths slice at the last slash.
+    const idx=normalized.lastIndexOf('/')
+    return idx>2?normalized.slice(0,idx):normalized.slice(0,3)
+  }
   if(normalized.startsWith('//')){
-    const first=normalized.indexOf('/',2)
-    if(first<0)return normalized
-    const second=normalized.indexOf('/',first+1)
-    return second<0?normalized:normalized.slice(0,second)
+    // UNC: \\host\share\sub\a.raw8 -> \\host\share\sub ; \\host\share\a.raw8 -> \\host\share
+    const body=normalized.slice(2)
+    const idx=body.lastIndexOf('/')
+    if(idx<0)return normalized
+    const head=body.slice(0,idx)
+    return head.includes('/')?'//'+head:normalized
   }
   const idx=normalized.lastIndexOf('/')
   return idx>0?normalized.slice(0,idx):undefined
@@ -288,6 +298,7 @@ function addDocument(info:ImportInfo,measurement:Measurement,selection:Selection
   })
   if(previous){release(previous.key);s.docs.splice(s.docs.indexOf(previous),1);clearProcessing({docKey:previous.key})}
   s.docs.push(doc);s.activeKey=doc.key;loadSelectionDraft(doc);refitView()
+  if(primaryUnit.value)lastActiveUnit=primaryUnit.value
   // First import initializes the processing target; later imports switch the
   // panel to the newly activated file. setProcessingTarget() snapshots the
   // outgoing target first, so already-processed files keep their own state.
@@ -303,11 +314,13 @@ export function setActiveDocument(key:string){
 export function toggleDocumentVisible(key:string){
   const doc=spectrumBrowser.docs.find(d=>d.key===key);if(!doc)return
   const s=spectrumBrowser
-  const unitBefore=primaryUnit.value
   doc.visible=!doc.visible
   const unitAfter=primaryUnit.value
+  if(unitAfter)lastActiveUnit=unitAfter
+  // 隐藏最后一个可见文件后无任何单位：保留当前缩放与自适应锁定，不重置。
+  if(!unitAfter)return
   // 主单位变化才重拟合；纯显隐切换保留当前缩放，仅在完全无交集时轻度 clamp。
-  if(unitBefore!==unitAfter){s.splitAdaptiveY=null;refitView();return}
+  if(lastActiveUnit&&unitAfter&&lastActiveUnit!==unitAfter){s.splitAdaptiveY=null;refitView();return}
   if(!s.view){refitView();return}
   const remaining=s.docs.filter(d=>d.visible&&d.spectrum.unit===unitAfter)
   if(!remaining.length)return
@@ -333,6 +346,7 @@ export function removeDocument(key:string){
   if(s.activeKey===key){s.activeKey=s.docs[Math.min(index,s.docs.length-1)]?.key??"";const next=activeDocument.value;if(next)loadSelectionDraft(next)}
   clearProcessing({docKey:key})
   refitView();s.notice='已移除文件；其余文件保留'
+  if(s.docs.length&&primaryUnit.value)lastActiveUnit=primaryUnit.value;else lastActiveUnit=null
 }
 export function clearDocuments(){
   const s=spectrumBrowser
@@ -341,6 +355,7 @@ export function clearDocuments(){
   s.splitAdaptiveY=null
   s.docs=[];s.activeKey='';s.view=null;s.splitMode='none';s.splitSyncAxis=false;s.secondaryView=null;s.secondaryDocKeys=[];s.secondaryHiddenCurves={};s.enabledStages.bg=false;s.enabledStages.ec=false;s.enabledStages.pf=false;s.enabledStages.dc=false;s.focusedStage=null;clearProcessing();s.failedFiles=[];s.notice='已清空全部文件'
   s.docs=[];s.activeKey='';s.view=null;s.splitMode='none';s.splitSyncAxis=false;s.secondaryView=null;s.secondaryDocKeys=[];s.secondaryHiddenCurves={};s.enabledStages.bg=false;s.enabledStages.ec=false;s.enabledStages.pf=false;s.enabledStages.dc=false;s.focusedStage=null;clearProcessing('all');s.failedFiles=[];s.notice='已清空全部文件'
+  lastActiveUnit=null
 }
 // Only user events call this function: defaults, commit and rollback never enqueue work.
 // Split panes keep independent file sets, curve visibility and zoom ranges so two
