@@ -32,7 +32,14 @@ const canQuery=computed(()=>ready.value&&peaks.value.length>0&&unit.value!=='pix
 const stageOptions=[{value:'2',label:'I–II（推荐）'},{value:'3',label:'I–III'},{value:'',label:'全部'}]
 const fmt=(v:number|null|undefined)=>v==null||!Number.isFinite(v)?'—':Number(v).toPrecision(6)
 function goEnablePf(){state.processingExpanded=true;state.pfGuidePulse++}
-function onPeakPick(value:string){if(value!=='')selectPeakForAnalysis(state.target!.docKey,state.target!.curve,Number(value))}
+function onPeakPick(value:string){
+  if(value==='')return
+  // 「全部光谱」批量模式下 processingResult 才是真实曲线（target 是 __all__）：
+  // 从峰位下拉选峰时必须传真实曲线，而不是批量占位目标。
+  const docKey=state.processingResult?.docKey??state.target?.docKey
+  const curve=state.processingResult?.curve??state.target?.curve
+  if(docKey&&curve)selectPeakForAnalysis(docKey,curve,Number(value))
+}
 function onSourceChange(value:string){state.peakAnalysisSource=value as 'local'|'nist'}
 function onStageChange(value:string){state.peakAnalysisMaxStage=value===''?null:Number(value)}
 async function overlayReference(candidate:PeakCandidate){

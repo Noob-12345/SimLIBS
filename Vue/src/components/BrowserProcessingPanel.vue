@@ -12,6 +12,9 @@ import {
   cancelProcessing,
   clearProcessing,
   setProcessingTarget,
+  ALL_PROCESSING_TARGET,
+  isAllProcessingTarget,
+  setAllProcessingView,
   setTargetProcessingView,
   resetProcessingStage,
   commitProcessingStage,
@@ -82,8 +85,19 @@ const result = computed(() => state.processingResult)
 const rows = computed(() => result.value?.peaks.slice(page.value * pageSize, (page.value + 1) * pageSize) ?? [])
 // Curve targets span every loaded file; value is docKey:curveId and the first
 // colon always splits it because document keys are uuid hex without colons.
-const targetOptions = computed(() => state.docs.flatMap(doc => doc.spectrum.curves.map(c => ({ value: doc.key + ':' + c.id, label: doc.name + ' · ' + c.label }))))
-const targetValue = computed(() => state.target ? state.target.docKey + ':' + state.target.curve : '')
+const curveTargets = computed(() => state.docs.flatMap(doc => doc.spectrum.curves.map(c => ({ value: doc.key + ':' + c.id, label: doc.name + ' · ' + c.label }))))
+// 「全部光谱」批量目标固定排在列表最顶部：一次处理所有已加载文件的每条曲线。
+const targetOptions = computed(() => curveTargets.value.length
+  ? [{ value: ALL_PROCESSING_TARGET, label: '全部光谱（共 ' + state.docs.length + ' 文件 / ' + curveTargets.value.length + ' 曲线）' }, ...curveTargets.value]
+  : curveTargets.value)
+const targetValue = computed(() => isAllProcessingTarget() ? ALL_PROCESSING_TARGET : (state.target ? state.target.docKey + ':' + state.target.curve : ''))
+const batchProgress = computed(() => isAllProcessingTarget() ? state.processingBatchProgress : null)
+const previewLabel = computed(() => {
+  const res = result.value
+  if (!res?.docKey) return ''
+  const doc = state.docs.find(d => d.key === res.docKey)
+  return doc ? doc.name + ' · ' + res.curve : res.curve
+})
 const resultOrphan = computed(() => !!result.value && !!result.value.docKey && !state.docs.some(d => d.key === result.value!.docKey))
 
 const hasUnsavedChanges = computed(() => STAGES.some(stage => isCommitted(stage) && isProcessingStageDirty(stage)))
@@ -376,7 +390,8 @@ function clearEfficiencyFile() {
 // Switching the target only swaps the saved state; results are restored
 // instantly and no backend request is re-triggered for the new target.
 function changeView(view: string) {
-  if (state.target) setTargetProcessingView(state.target.docKey, state.target.curve, view)
+  if (isAllProcessingTarget()) setAllProcessingView(view)
+  else if (state.target) setTargetProcessingView(state.target.docKey, state.target.curve, view)
 }
 
 function onTargetChange(value: string) {
@@ -412,7 +427,10 @@ watch(() => state.pfGuidePulse, () => {
   <section class="panel processing-panel">
     <button type="button" class="processing-heading" :aria-controls="id" :aria-expanded="state.processingExpanded" @click="state.processingExpanded = !state.processingExpanded">
       <h2>光谱预处理</h2>
-      <span v-if="state.processingPending">处理中…</span>
+      <span v-if="batchProgress && state.processingPending">处理中 {{ batchProgress.done }}/{{ batchProgress.total }}</span>
+      <span v-else-if="batchProgress && !state.processingPending && !state.processingError && batchProgress.done >= batchProgress.total">全部已处理 · {{ batchProgress.done }}/{{ batchProgress.total }}</span>
+      <span v-else-if="batchProgress && !state.processingPending && !state.processingError">批量完成 · {{ batchProgress.done }}/{{ batchProgress.total }}</span>
+      <span v-else-if="state.processingPending">处理中…</span>
       <span v-else-if="pendingSetupCount > 0" class="heading-pending-tag">待确认 {{ pendingSetupCount }}</span>
       <span v-else-if="state.processingError" class="error-text">处理失败</span>
       <span v-else-if="result && isCommitted('pf')">{{ result.peaks.length }} 峰</span>
@@ -576,9 +594,10 @@ watch(() => state.pfGuidePulse, () => {
 
         <div class="processing-actions">
           <button v-if="state.processingPending" type="button" class="btn" @click="cancelProcessing">取消处理</button>
-<button type="button" class="btn" @click="state.target && setTargetProcessingView(state.target.docKey, state.target.curve, 'original')">恢复原始视图</button>
+<button type="button" class="btn" @click="state.target && (isAllProcessingTarget() ? setAllProcessingView('original') : setTargetProcessingView(state.target.docKey, state.target.curve, 'original'))">恢复原始视图</button>
         </div>
-        <p v-if="state.processingPending" class="hint" role="status">正在自动处理当前曲线…</p>
+        <p v-if="batchProgress && state.processingPending" class="hint" role="status">正在批量处理 {{ batchProgress.done }} / {{ batchProgress.total }} 条曲线（{{ batchProgress.currentName }}）…</p>
+        <p v-else-if="state.processingPending" class="hint" role="status">正在自动处理当前曲线…</p>
         <p v-if="state.processingError" class="error-text" role="alert">{{ state.processingError }}</p>
 
         <template v-if="result">
@@ -587,6 +606,7 @@ watch(() => state.pfGuidePulse, () => {
           <p v-if="resultOrphan" class="hint">所属文件已移除；结果仅保留显示，重新选择曲线后更新。</p>
           <details>
             <summary>{{ !isCommitted('pf') && isCommitted('dc') ? '漂移校正诊断与处理来源' : '峰表与处理来源' }}</summary>
+            <p v-if="isAllProcessingTarget() && previewLabel" class="hint">当前预览曲线：{{ previewLabel }}</p>
             <p class="hint">输入曲线 {{ result.curve }} · {{ result.source.unit }} · SHA256 {{ result.source.sha256.slice(0, 12) }}…</p>
             <template v-if="!isCommitted('pf') && isCommitted('dc') && result.drift_model">
               <div class="processing-table">
