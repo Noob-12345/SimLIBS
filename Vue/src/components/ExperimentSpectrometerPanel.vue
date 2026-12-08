@@ -50,17 +50,21 @@ const darkBackground = ref(false)
     </header>
 
     <div class="spec-params-bar">
-      <label class="param">积分时间 (ms)<input v-model="integrationTime" type="text" inputmode="decimal" aria-label="积分时间" /></label>
-      <label class="param">平均次数<input v-model="average" type="text" inputmode="decimal" aria-label="平均次数" /></label>
-      <label class="param">触发模式<select v-model="triggerMode" aria-label="触发模式"><option>软件内触发</option><option>硬件外触发（LIBS 同步）</option></select></label>
-      <label class="param">触发延时 (μs)<input v-model="delayUs" type="text" inputmode="decimal" aria-label="触发延时" /></label>
-      <label class="param check"><input v-model="darkBackground" type="checkbox" />扣暗背景</label>
-      <div class="spec-actions-bar">
-        <button type="button" class="btn" disabled :title="collectDisabledTitle">采暗谱</button>
-        <button type="button" class="btn primary" disabled :title="collectDisabledTitle">单次采集</button>
-        <button type="button" class="btn" disabled :title="collectDisabledTitle">连续采集</button>
-        <button type="button" class="btn danger" disabled title="实时采集驱动待接入">停止</button>
-        <button type="button" class="btn" disabled :title="collectDisabledTitle">保存/送入光谱浏览</button>
+      <div class="spec-params-fields">
+        <label class="param">积分时间 (ms)<input v-model="integrationTime" type="text" inputmode="decimal" aria-label="积分时间" /></label>
+        <label class="param">平均次数<input v-model="average" type="text" inputmode="decimal" aria-label="平均次数" /></label>
+        <label class="param">触发模式<select v-model="triggerMode" aria-label="触发模式"><option>软件内触发</option><option>硬件外触发（LIBS 同步）</option></select></label>
+        <label class="param">触发延时 (μs)<input v-model="delayUs" type="text" inputmode="decimal" aria-label="触发延时" /></label>
+      </div>
+      <div class="spec-params-controls">
+        <label class="param check"><input v-model="darkBackground" type="checkbox" />扣暗背景</label>
+        <div class="spec-actions-bar">
+          <button type="button" class="btn" disabled :title="collectDisabledTitle">采暗谱</button>
+          <button type="button" class="btn primary" disabled :title="collectDisabledTitle">单次采集</button>
+          <button type="button" class="btn" disabled :title="collectDisabledTitle">连续采集</button>
+          <button type="button" class="btn danger" disabled title="实时采集驱动待接入">停止</button>
+          <button type="button" class="btn" disabled :title="collectDisabledTitle">保存/送入光谱浏览</button>
+        </div>
       </div>
     </div>
 
@@ -117,11 +121,14 @@ const darkBackground = ref(false)
 .state-badge.is-muted { color: var(--muted) }
 .arch-tag { flex: none; padding: 2px 8px; border-radius: 6px; font-size: var(--text-aux); border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--border)); color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--panel)) }
 .spec-actions, .spec-actions-bar { display: flex; gap: 6px; flex-wrap: wrap }
+.spec-actions-bar .btn { white-space: nowrap }
 .btn.warn { color: var(--runtime-warning); border-color: color-mix(in srgb, var(--runtime-warning) 45%, var(--border)) }
 .btn.ghost { border-color: var(--border); color: var(--muted) }
-.spec-params-bar { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) auto auto; gap: 8px; align-items: end; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft) }
-.param { display: flex; flex-direction: column; gap: 3px; font-size: var(--text-aux); color: var(--muted) }
-.param input, .param select { min-height: 30px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-meta) }
+.spec-params-bar { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft) }
+.spec-params-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 10px; align-items: end }
+.spec-params-controls { display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 8px }
+.param { display: flex; flex-direction: column; gap: 3px; min-width: 0; font-size: var(--text-aux); color: var(--muted); white-space: nowrap }
+.param input, .param select { width: 100%; min-width: 0; box-sizing: border-box; min-height: 30px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-meta) }
 .param.check { flex-direction: row; align-items: center; gap: 6px; padding-bottom: 6px }
 .spec-viewport { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 420px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); overflow: hidden }
 .spec-statusbar { display: flex; gap: 14px; flex-wrap: wrap; padding: 7px 12px; border-bottom: 1px solid var(--border); background: var(--panel-soft); font-size: var(--text-aux); color: var(--muted) }
@@ -137,6 +144,5 @@ const darkBackground = ref(false)
 .canvas-state.is-warning strong { color: var(--runtime-warning) }
 .canvas-state.is-ok strong { color: var(--good) }
 .canvas-actions { display: flex; gap: 8px; margin-top: 4px }
-@media (max-width: 1080px) { .spec-params-bar { grid-template-columns: repeat(2, minmax(0, 1fr)) } .spec-actions-bar { grid-column: 1 / -1 } }
-@media (max-width: 640px) { .spec-params-bar { grid-template-columns: 1fr } }
+@media (max-width: 640px) { .spec-params-controls { justify-content: flex-start } }
 </style>

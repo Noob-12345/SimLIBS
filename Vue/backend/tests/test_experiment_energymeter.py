@@ -355,6 +355,22 @@ class BridgeSubprocessTests(unittest.TestCase):
         self.assertTrue(hasattr(em, '_PROBE_LOCK'))
         self.assertIsInstance(em._PROBE_LOCK, type(threading.Lock()))
 
+    def test_real_subprocess_no_attribute_error(self):
+        # Real subprocess test: launch actual compiled bridge exe with a non-existent DLL
+        # Must NOT raise AttributeError; must return ok=False with real LoadLibrary error
+        bridge = Path(__file__).resolve().parents[1] / 'energymeter_bridge' / 'SimLIBS.EnergyMeterBridge.exe'
+        if not bridge.is_file():
+            self.skipTest('bridge exe not built')
+        with tempfile.TemporaryDirectory() as tmp:
+            dummy_dll = Path(tmp) / 'nonexistent.dll'
+            result = run_thorlabs_probe_subprocess(
+                str(dummy_dll), runner=subprocess.run, arch='x86', bridge_exe=str(bridge))
+        self.assertFalse(result['ok'])
+        self.assertNotIn('AttributeError', result['error'])
+        self.assertNotIn('无输出', result['error'])
+        # Bridge should report LoadLibrary failure with Win32 error code
+        self.assertIn('LoadLibrary', result['error'])
+
 
 class ProbeStateTests(unittest.TestCase):
     def setUp(self):

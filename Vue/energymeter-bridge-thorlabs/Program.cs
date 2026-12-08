@@ -316,7 +316,6 @@ namespace SimLIBS.EnergyMeterBridge
                     try { close(s); } catch { }
                 }
                 Console.Out.Flush();
-                Environment.Exit(0);
             }
         }
     }

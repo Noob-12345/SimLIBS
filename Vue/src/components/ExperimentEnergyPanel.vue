@@ -68,9 +68,11 @@ const threshold = ref('5%')
     </div>
 
     <div class="energy-controls">
-      <label class="ctl">波长 (nm)<input v-model="wavelength" type="text" inputmode="decimal" aria-label="波长" /></label>
-      <label class="ctl">量程<select v-model="range" aria-label="量程"><option>自动</option><option>50 mJ</option><option>500 mJ</option></select></label>
-      <label class="ctl">触发阈值<input v-model="threshold" type="text" aria-label="触发阈值" /></label>
+      <div class="energy-fields">
+        <label class="ctl">波长 (nm)<input v-model="wavelength" type="text" inputmode="decimal" aria-label="波长" /></label>
+        <label class="ctl">量程<select v-model="range" aria-label="量程"><option>自动</option><option>50 mJ</option><option>500 mJ</option></select></label>
+        <label class="ctl">触发阈值<input v-model="threshold" type="text" aria-label="触发阈值" /></label>
+      </div>
       <div class="energy-buttons">
         <button type="button" class="btn primary" disabled :title="collectDisabledTitle">开始监控</button>
         <button type="button" class="btn" disabled :title="collectDisabledTitle">清零统计</button>
@@ -120,14 +122,15 @@ const threshold = ref('5%')
 .stat { display: flex; flex-direction: column; gap: 2px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); min-width: 64px }
 .stat-label { font-size: var(--text-aux); color: var(--muted) }
 .stat-value { font-size: var(--text-meta); color: var(--text) }
-.energy-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; gap: 8px; align-items: end }
-.ctl { display: flex; flex-direction: column; gap: 3px; font-size: var(--text-aux); color: var(--muted) }
-.ctl input, .ctl select { min-height: 30px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-meta) }
-.energy-buttons { display: flex; gap: 6px }
+.energy-controls { display: flex; flex-direction: column; gap: 10px }
+.energy-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 10px; align-items: end }
+.ctl { display: flex; flex-direction: column; gap: 3px; min-width: 0; font-size: var(--text-aux); color: var(--muted); white-space: nowrap }
+.ctl input, .ctl select { width: 100%; min-width: 0; box-sizing: border-box; min-height: 30px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-meta) }
+.energy-buttons { display: flex; gap: 6px; flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 8px }
+.energy-buttons .btn { white-space: nowrap }
 .energy-trend { min-height: 110px }
 .trend-grid { position: relative; height: 110px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background-color: var(--panel-soft); background-image: repeating-linear-gradient(to right, color-mix(in srgb, var(--border) 55%, transparent) 0 1px, transparent 1px 25%), repeating-linear-gradient(to bottom, color-mix(in srgb, var(--border) 55%, transparent) 0 1px, transparent 1px 25%) }
 .axis-y { position: absolute; top: 6px; left: 8px; font-size: var(--text-aux); color: var(--faint) }
 .axis-x { position: absolute; bottom: 6px; right: 8px; font-size: var(--text-aux); color: var(--faint) }
 .trend-hint { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 0 14px; text-align: center; font-size: var(--text-meta); color: var(--muted); line-height: 1.6 }
-@media (max-width: 720px) { .energy-controls { grid-template-columns: 1fr 1fr } .energy-buttons { grid-column: 1 / -1 } }
 </style>

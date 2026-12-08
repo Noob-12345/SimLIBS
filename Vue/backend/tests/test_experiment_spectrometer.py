@@ -420,6 +420,13 @@ class BridgeExeBinaryTests(unittest.TestCase):
         self.assertEqual(payload['devices'], [])
         self.assertIsNotNone(payload['error'])
 
+    def test_invalid_dll_passes_loadlibrary_error(self):
+        """真实调用桥接进程：无效 DLL 路径时非零退出码必须透传 LoadLibrary 失败详情。"""
+        result = run_avantes_probe_subprocess(
+            r'Z:\no\such\avaspec.dll', arch='x86', bridge_exe=str(self.exe))
+        self.assertFalse(result['ok'])
+        self.assertIn('LoadLibrary 失败', result['error'])
+
 
 class ProbeStateTests(unittest.TestCase):
     def setUp(self):
