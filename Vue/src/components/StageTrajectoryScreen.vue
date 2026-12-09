@@ -118,22 +118,22 @@ const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
 <style scoped>
 .stage-trajectory-screen {
   position: relative;
-  height: 168px;
-  padding: 6px;
-  border-radius: 11px;
+  height: 210px;
+  padding: 8px;
+  border-radius: 12px;
   background: var(--panel-soft);
   border: 1px solid var(--border);
   box-shadow: var(--shadow);
   overflow: hidden;
 }
-.stage-trajectory-screen.is-compact { height: 146px }
+.stage-trajectory-screen.is-compact { height: 188px }
 .stage-trajectory-screen::before {
   content: '';
   position: absolute;
   inset: 0;
   background-image: radial-gradient(circle, color-mix(in srgb, var(--border) 80%, transparent) 1px, transparent 1.1px);
   background-size: 8px 8px;
-  opacity: .85;
+  opacity: .6;
   pointer-events: none;
 }
 .screen-art { position: relative; z-index: 1; display: block; width: 100%; height: 100% }

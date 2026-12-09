@@ -235,7 +235,8 @@ function onSendToBrowser() {
   <section class="spec-panel" aria-label="光谱仪采集界面">
     <header class="spec-head">
       <div class="spec-title">
-        <h3>光谱仪 · Avantes AvaSpec-ULS2048CL-EVO-RS</h3>
+        <h3>光谱仪</h3>
+        <span class="spec-model">Avantes AvaSpec-ULS2048CL-EVO-RS</span>
         <span class="state-badge" :class="badgeClass">{{ badgeText }}{{ state === 'ok' && serial ? ' · SN: ' + serial : '' }}</span>
         <span v-if="archTag" class="arch-tag">{{ archTag }}</span>
       </div>
@@ -260,7 +261,7 @@ function onSendToBrowser() {
         <label v-if="visibleParams.includes('integrationTime')" class="param">积分时间 (ms)<input v-model="integrationTime" type="text" inputmode="decimal" aria-label="积分时间" /></label>
         <label v-if="visibleParams.includes('average')" class="param">平均次数<input v-model="average" type="text" inputmode="decimal" aria-label="平均次数" /></label>
         <label v-if="visibleParams.includes('triggerMode')" class="param">触发模式<select v-model="triggerMode" aria-label="触发模式"><option>软件内触发</option><option>硬件外触发（LIBS 同步）</option></select></label>
-        <label v-if="visibleParams.includes('triggerEdge')" class="param">触发沿沿<select v-model="triggerEdge" aria-label="触发沿沿"><option>上升沿</option><option>下降沿</option></select></label>
+        <label v-if="visibleParams.includes('triggerEdge')" class="param">触发边沿<select v-model="triggerEdge" aria-label="触发边沿"><option>上升沿</option><option>下降沿</option></select></label>
         <label v-if="visibleParams.includes('delayUs')" class="param">触发延时 (μs)<input v-model="delayUs" type="text" inputmode="decimal" aria-label="触发延时" /></label>
         <label v-if="visibleParams.includes('frameCount')" class="param">采样帧数<input v-model="frameCount" type="text" inputmode="decimal" aria-label="采样帧数" /></label>
         <label v-if="visibleParams.includes('intervalMs')" class="param">采集间隔 (ms)<input v-model="intervalMs" type="text" inputmode="decimal" aria-label="采集间隔" /></label>
@@ -355,9 +356,9 @@ function onSendToBrowser() {
             </div>
           </template>
           <template v-else-if="state === 'ok' && diagnostic">
-            <strong>设备已就绪，等待采集驱动接入</strong>
-            <p>序列号 {{ serial || '未知' }}{{ userName ? ' · ' + userName : '' }} 已完成硬件检测。</p>
-            <p class="hint">{{ canvasHintText || '当前采集参数：积分 ' + integrationTime + ' ms · 平均 ' + average + ' 次' }}。接入采集驱动后即可实时出谱。</p>
+            <strong>光谱仪已就绪</strong>
+            <p>序列号 {{ serial || '未知' }}{{ userName ? ' · ' + userName : '' }} 已完成检测，点击上方「{{ startButtonLabel }}」或顶栏「一键采集」即可实时出谱。</p>
+            <p class="hint">{{ canvasHintText || ('当前参数：积分 ' + integrationTime + ' ms · 平均 ' + average + ' 次') }}</p>
           </template>
           <template v-else-if="state === 'checking'">正在检测光谱仪连接中…</template>
           <template v-else>等待光谱仪检测结果</template>
@@ -368,11 +369,12 @@ function onSendToBrowser() {
 </template>
 
 <style scoped>
-.spec-panel { --runtime-warning: #94600d; display: flex; flex-direction: column; gap: 10px; min-height: 0; flex: 1 1 auto }
+.spec-panel { --runtime-warning: #94600d; display: flex; flex-direction: column; gap: 12px; min-height: 0; flex: 1 1 auto }
 :global(:root[data-theme=dark] .spec-panel) { --runtime-warning: #efbe66 }
-.spec-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap }
+.spec-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding-bottom: 10px; border-bottom: 1px solid var(--border) }
 .spec-title { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap }
 .spec-title h3 { margin: 0; font-size: var(--text-subsection); font-weight: 600 }
+.spec-model { font-size: var(--text-aux); color: var(--muted); font-weight: 400; white-space: nowrap }
 .state-badge { flex: none; padding: 2px 9px; border-radius: 999px; font-size: var(--text-aux); border: 1px solid var(--border); color: var(--muted); white-space: nowrap }
 .state-badge.is-ok { color: var(--good); border-color: color-mix(in srgb, var(--good) 45%, var(--border)); background: color-mix(in srgb, var(--good) 10%, var(--panel)) }
 .state-badge.is-warning { color: var(--runtime-warning); border-color: color-mix(in srgb, var(--runtime-warning) 45%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 10%, var(--panel)) }
@@ -383,17 +385,17 @@ function onSendToBrowser() {
 .spec-actions-bar .btn { white-space: nowrap }
 .btn.warn { color: var(--runtime-warning); border-color: color-mix(in srgb, var(--runtime-warning) 45%, var(--border)) }
 .btn.ghost { border-color: var(--border); color: var(--muted) }
-.spec-params-bar { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft) }
-.spec-params-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); gap: 10px; align-items: end }
-.spec-params-controls { display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 8px }
+.spec-params-bar { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); border-radius: 12px; background: var(--panel-soft) }
+.spec-params-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(116px, 1fr)); gap: 10px 12px; align-items: end }
+.spec-params-controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 8px }
 .param { display: flex; flex-direction: column; gap: 3px; min-width: 0; font-size: var(--text-aux); color: var(--muted); white-space: nowrap }
 .param input, .param select { width: 100%; min-width: 0; box-sizing: border-box; min-height: 32px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--text); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-size: var(--text-body) }
 .param.check { flex-direction: row; align-items: center; gap: 6px; padding-bottom: 6px; font-size: var(--text-body) }
 .spec-alert { padding: 7px 12px; border-radius: 8px; font-size: var(--text-aux); overflow-wrap: anywhere }
 .spec-alert.is-error { color: var(--bad); border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--border)); background: color-mix(in srgb, var(--bad) 10%, var(--panel)) }
 .spec-alert.is-notice { color: var(--good); border: 1px solid color-mix(in srgb, var(--good) 45%, var(--border)); background: color-mix(in srgb, var(--good) 10%, var(--panel)) }
-.spec-viewport { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 420px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); overflow: hidden }
-.spec-statusbar { display: flex; gap: 14px; flex-wrap: wrap; padding: 7px 12px; border-bottom: 1px solid var(--border); background: var(--panel-soft); font-size: var(--text-aux); color: var(--muted) }
+.spec-viewport { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 260px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); overflow: hidden }
+.spec-statusbar { display: flex; gap: 16px; flex-wrap: wrap; padding: 8px 14px; border-bottom: 1px solid var(--border); background: var(--panel-soft); font-size: var(--text-aux); color: var(--muted); font-variant-numeric: tabular-nums }
 .spec-statusbar .is-saturated { color: var(--bad); font-weight: 600 }
 .spec-statusbar .is-normal { color: var(--good) }
 .spec-canvas { position: relative; flex: 1 1 auto; min-height: 0; background-color: var(--panel-soft); background-image: repeating-linear-gradient(to right, color-mix(in srgb, var(--border) 55%, transparent) 0 1px, transparent 1px 20%), repeating-linear-gradient(to bottom, color-mix(in srgb, var(--border) 55%, transparent) 0 1px, transparent 1px 16.66%) }
@@ -417,12 +419,12 @@ function onSendToBrowser() {
 .canvas-state.is-warning strong { color: var(--runtime-warning) }
 .canvas-state.is-ok strong { color: var(--good) }
 .canvas-actions { display: flex; gap: 8px; margin-top: 4px }
-.spec-watch{border:1px solid var(--border);border-radius:10px;background:var(--panel-soft)}
+.spec-watch{border:1px dashed color-mix(in srgb, var(--border) 88%, transparent);border-radius:10px;background:var(--panel-soft)}
 .spec-watch-head{display:flex;align-items:center;gap:8px;width:100%;padding:7px 12px;border:0;background:none;color:var(--text);font:inherit;cursor:pointer;text-align:left}
 .spec-watch-head:focus-visible{outline:2px solid var(--accent-text);outline-offset:-2px}
 .spec-watch-chevron{flex:none;color:var(--muted);font-size:var(--text-aux)}
-.spec-watch-title{flex:1 1 auto;min-width:0;font-size:var(--text-body);font-weight:600;color:var(--muted);overflow-wrap:anywhere}
-.spec-watch-body{display:flex;flex-direction:column;gap:10px;padding:0 12px 12px}
+.spec-watch-title{flex:1 1 auto;min-width:0;font-size:var(--text-aux);font-weight:500;color:var(--muted);overflow-wrap:anywhere}
+.spec-watch-body{display:flex;flex-direction:column;gap:10px;padding:0 14px 14px}
 .spec-watch-directory{display:flex;gap:8px;flex-wrap:wrap}
 .spec-watch-directory input{flex:1 1 220px;min-width:0;box-sizing:border-box;min-height:32px;padding:4px 8px;border:1px solid var(--border);border-radius:7px;background:var(--panel);color:var(--text);font-family:var(--font-ui);font-variant-numeric:tabular-nums;font-size:var(--text-body)}
 .spec-watch-actions{display:flex;gap:8px;flex-wrap:wrap}

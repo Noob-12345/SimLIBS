@@ -895,6 +895,8 @@ class EnergyMeterManager:
         self.wavelength_nm = None
         self.range_value = 'auto'
         self.trigger_threshold = None
+        self.avg_time_ms = None
+        self.avg_count = 1
         self.last_value = None
         self.last_timestamp = None
         self.shot_count = 0
@@ -935,6 +937,7 @@ class EnergyMeterManager:
                 'driver': self.driver, 'mode': self.mode, 'unit': self.unit, 'display_unit': self.display_unit,
                 'model_name': self.model_name, 'serial_number': self.serial_number, 'sensor_name': self.sensor_name,
                 'wavelength_nm': self.wavelength_nm, 'range_value': self.range_value, 'trigger_threshold': self.trigger_threshold,
+                'avg_time_ms': self.avg_time_ms, 'avg_count': self.avg_count,
                 'last_value': self.last_value, 'last_timestamp': self.last_timestamp, 'shot_count': self.shot_count,
                 'mean': self.mean, 'rsd_percent': self.rsd_percent, 'min_value': self.min_value, 'max_value': self.max_value,
                 'history': list(self.history), 'waiting_pulse': self.waiting_pulse, 'last_error': self.last_error,
@@ -972,7 +975,8 @@ class EnergyMeterManager:
         info = client.request('open')
         return client, info
 
-    def start(self, wavelength_nm=None, range_value=None, trigger_threshold=None, mode=None):
+    def start(self, wavelength_nm=None, range_value=None, trigger_threshold=None, mode=None,
+              avg_time_ms=None, avg_count=None):
         with self._lock:
             if not self.connected:
                 try:
@@ -999,6 +1003,10 @@ class EnergyMeterManager:
                 self.wavelength_nm = hw.get('wavelength_nm') or wavelength_nm
                 self.range_value = hw.get('range_current') or range_value or 'auto'
                 self.trigger_threshold = hw.get('trigger_threshold') or trigger_threshold
+                if hw.get('avg_time_ms') is not None:
+                    self.avg_time_ms = hw.get('avg_time_ms')
+                if hw.get('avg_count') is not None:
+                    self.avg_count = hw.get('avg_count')
             if self.paused:
                 self.paused = False
             params = {}
@@ -1010,11 +1018,19 @@ class EnergyMeterManager:
                 params['trigger_threshold'] = trigger_threshold
             if mode is not None:
                 params['mode'] = mode
+            if avg_time_ms is not None:
+                params['avg_time_ms'] = avg_time_ms
+            if avg_count is not None:
+                params['avg_count'] = avg_count
             if params and self.connected and self._client is not None:
                 try:
                     self._client.request('set_params', params)
                 except Exception as error:
                     self.last_error = str(error)
+            if avg_time_ms is not None:
+                self.avg_time_ms = avg_time_ms
+            if avg_count is not None:
+                self.avg_count = avg_count
             if not self.monitoring and self.connected:
                 self._stop_event.clear()
                 self.monitoring = True
@@ -1052,10 +1068,11 @@ class EnergyMeterManager:
                                 std = math.sqrt(var)
                                 self.rsd_percent = abs(std / self.mean) * 100.0
                         self.history.append({'value': float(value), 'timestamp': self.last_timestamp})
+                        self.history[-1]['index'] = self.shot_count
                         if len(self.history) > 500:
                             self.history = self.history[-500:]
                     self._broadcast()
-            time.sleep(self._interval)
+            time.sleep(0.005 if self.mode == 'energy' else self._interval)
 
     def pause(self):
         with self._lock:
@@ -1089,7 +1106,8 @@ class EnergyMeterManager:
             self.waiting_pulse = False
             self._broadcast()
 
-    def update_params(self, wavelength_nm=None, range_value=None, trigger_threshold=None):
+    def update_params(self, wavelength_nm=None, range_value=None, trigger_threshold=None,
+                      avg_time_ms=None, avg_count=None):
         if wavelength_nm is not None:
             try:
                 w = float(wavelength_nm)
@@ -1118,6 +1136,22 @@ class EnergyMeterManager:
             if not (0 < t <= 100):
                 raise EnergyMeterError('阈值必须 0 < v <= 100')
             trigger_threshold = t
+        if avg_time_ms is not None:
+            try:
+                a = float(avg_time_ms)
+            except (TypeError, ValueError):
+                raise EnergyMeterError('平均时间必须为数字')
+            if a <= 0:
+                raise EnergyMeterError('平均时间必须 > 0 ms')
+            avg_time_ms = a
+        if avg_count is not None:
+            try:
+                c = int(avg_count)
+            except (TypeError, ValueError):
+                raise EnergyMeterError('平均次数必须为整数')
+            if not (1 <= c <= 10000):
+                raise EnergyMeterError('平均次数必须 1 <= n <= 10000')
+            avg_count = c
         with self._lock:
             if wavelength_nm is not None:
                 self.wavelength_nm = wavelength_nm
@@ -1125,6 +1159,10 @@ class EnergyMeterManager:
                 self.range_value = range_value
             if trigger_threshold is not None:
                 self.trigger_threshold = trigger_threshold
+            if avg_time_ms is not None:
+                self.avg_time_ms = avg_time_ms
+            if avg_count is not None:
+                self.avg_count = avg_count
             params = {}
             if wavelength_nm is not None:
                 params['wavelength_nm'] = wavelength_nm
@@ -1132,6 +1170,10 @@ class EnergyMeterManager:
                 params['range_value'] = range_value
             if trigger_threshold is not None:
                 params['trigger_threshold'] = trigger_threshold
+            if avg_time_ms is not None:
+                params['avg_time_ms'] = avg_time_ms
+            if avg_count is not None:
+                params['avg_count'] = avg_count
             if params and self.connected and self._client is not None:
                 try:
                     self._client.request('set_params', params)
@@ -1175,7 +1217,7 @@ def _session_resolve_funcs(lib, prefix):
                         ('getPeakThreshold', ('getPeakThreshold',)), ('setWavelength', ('setWavelength',)),
                         ('setEnergyRange', ('setEnergyRange',)), ('setPowerRange', ('setPowerRange',)),
                         ('setPowerAutoRange', ('setPowerAutoRange', 'setPowerAutorange')), ('setPeakThreshold', ('setPeakThreshold',)),
-                        ('measEnergy', ('measEnergy',)), ('measPower', ('measPower',)), ('setTimeoutValue', ('setTimeoutValue',))):
+                        ('measEnergy', ('measEnergy',)), ('measPower', ('measPower',)), ('setTimeoutValue', ('setTimeoutValue',)), ('setAvgTime', ('setAvgTime',)), ('getAvgTime', ('getAvgTime',)), ('setAvgCnt', ('setAvgCnt',)), ('getAvgCnt', ('getAvgCnt',))):
         func = None
         for nm in names:
             try:
@@ -1187,10 +1229,18 @@ def _session_resolve_funcs(lib, prefix):
                     f.argtypes = [ctypes.c_uint32, ctypes.c_int16]
                 elif nm == 'setTimeoutValue':
                     f.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+                elif nm == 'setAvgTime':
+                    f.argtypes = [ctypes.c_uint32, ctypes.c_double]
+                elif nm == 'setAvgCnt':
+                    f.argtypes = [ctypes.c_uint32, ctypes.c_int16]
                 elif nm in ('measEnergy', 'measPower'):
                     f.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_double)]
                 elif nm in ('getWavelength', 'getEnergyRange', 'getPowerRange', 'getPeakThreshold'):
                     f.argtypes = [ctypes.c_uint32, ctypes.c_uint16, ctypes.POINTER(ctypes.c_double)]
+                elif nm == 'getAvgTime':
+                    f.argtypes = [ctypes.c_uint32, ctypes.c_uint16, ctypes.POINTER(ctypes.c_double)]
+                elif nm == 'getAvgCnt':
+                    f.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_int16)]
                 elif nm == 'getPowerAutorange':
                     f.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_int16)]
                 func = f
@@ -1336,9 +1386,22 @@ def _session_set_params(funcs, session, args):
             elif not energy and funcs.get('setPowerRange') is not None:
                 funcs['setPowerRange'](session, ctypes.c_double(float(rv)))
             applied['range_value'] = rv
-    if 'trigger_threshold' in args and funcs.get('setPeakThreshold') is not None:
-        funcs['setPeakThreshold'](session, ctypes.c_double(float(args['trigger_threshold'])))
-        applied['trigger_threshold'] = args['trigger_threshold']
+    if 'avg_time_ms' in args and funcs.get('setAvgTime') is not None:
+        try:
+            a = float(args['avg_time_ms'])
+        except (TypeError, ValueError):
+            a = None
+        if a is not None and a > 0:
+            funcs['setAvgTime'](session, ctypes.c_double(a / 1000.0))
+            applied['avg_time_ms'] = a
+    if 'avg_count' in args and funcs.get('setAvgCnt') is not None:
+        try:
+            c = int(args['avg_count'])
+        except (TypeError, ValueError):
+            c = None
+        if c is not None and 1 <= c <= 10000:
+            funcs['setAvgCnt'](session, ctypes.c_int16(c))
+            applied['avg_count'] = c
     return {'id': None, 'ok': True, 'data': applied}
 
 

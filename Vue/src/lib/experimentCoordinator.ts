@@ -1,0 +1,209 @@
+import { reactive } from 'vue'
+import { request, service } from './backend'
+import { ensureEnergyConnected } from './experimentEnergy'
+import { ensureSpecConnected } from './experimentSpectrometer'
+
+export type OneClickPhase = 'idle' | 'waiting_spectrum' | 'running' | 'completed' | 'stopped' | 'error'
+
+export interface OneClickStatus {
+  phase: OneClickPhase
+  active: boolean
+  message: string
+  started_at: number | null
+  stage_started_at: number | null
+  ended_at: number | null
+  spec_frames_delta: number
+  energy_shots_delta: number
+  use_energymeter: boolean
+  use_spectrometer: boolean
+  trigger_source: string | null
+  last_error: string | null
+}
+
+export interface OneClickStartPayload {
+  stage_script: string
+  use_energymeter: boolean
+  use_spectrometer: boolean
+  spec_params: {
+    mode: string
+    integration_time_ms: number
+    averages: number
+    trigger_mode: string
+    trigger_edge: string
+    delay_us: number
+    frame_count: number
+    interval_ms: number
+    subtract_dark: boolean
+  }
+  energy_params: {
+    wavelength_nm?: number | null
+    range_value?: string | number | null
+    trigger_threshold?: number | null
+    mode?: string | null
+    avg_time_ms?: number | null
+    avg_count?: number | null
+  }
+}
+
+export const coordinatorState = reactive({
+  phase: 'idle' as OneClickPhase,
+  active: false,
+  message: '',
+  startedAt: null as number | null,
+  stageStartedAt: null as number | null,
+  endedAt: null as number | null,
+  specFramesDelta: 0,
+  energyShotsDelta: 0,
+  useEnergymeter: false,
+  useSpectrometer: false,
+  triggerSource: null as string | null,
+  lastError: null as string | null,
+  streamConnected: false,
+  busy: false,
+  notice: '',
+  error: '',
+})
+
+function applyStatus(status: OneClickStatus) {
+  coordinatorState.phase = status.phase
+  coordinatorState.active = status.active
+  coordinatorState.message = status.message
+  coordinatorState.startedAt = status.started_at
+  coordinatorState.stageStartedAt = status.stage_started_at
+  coordinatorState.endedAt = status.ended_at
+  coordinatorState.specFramesDelta = status.spec_frames_delta
+  coordinatorState.energyShotsDelta = status.energy_shots_delta
+  coordinatorState.useEnergymeter = status.use_energymeter
+  coordinatorState.useSpectrometer = status.use_spectrometer
+  coordinatorState.triggerSource = status.trigger_source
+  coordinatorState.lastError = status.last_error
+}
+
+export async function refreshCoordinatorStatus() {
+  const status = await request<OneClickStatus>('/experiment/one-click/status')
+  applyStatus(status)
+  return status
+}
+
+export async function ensureCoordinatorConnected() {
+  try {
+    await refreshCoordinatorStatus()
+    if (coordinatorState.active) startCoordinatorStream()
+  } catch {
+    // 连接失败时静默降级，由 service.error / coordinatorState.error 展示
+  }
+}
+
+export async function startOneClickAcquisition(payload: OneClickStartPayload) {
+  coordinatorState.busy = true
+  coordinatorState.error = ''
+  coordinatorState.notice = ''
+  try {
+    // 同时确保能量计与光谱仪面板的 SSE 流也实时刷新画面
+    void ensureEnergyConnected()
+    void ensureSpecConnected()
+    const status = await request<OneClickStatus>('/experiment/one-click/start', payload)
+    applyStatus(status)
+    startCoordinatorStream()
+  } catch (e) {
+    coordinatorState.error = String(e instanceof Error ? e.message : e)
+  } finally {
+    coordinatorState.busy = false
+  }
+}
+
+// 急停：独立于 busy，任何时候点下立刻 POST /experiment/one-click/stop
+export async function stopOneClickAcquisition() {
+  try {
+    const status = await request<OneClickStatus>('/experiment/one-click/stop', {})
+    applyStatus(status)
+  } catch (e) {
+    coordinatorState.error = String(e instanceof Error ? e.message : e)
+  }
+}
+
+// ---- SSE 实时流消费（fetch + ReadableStream，禁用 EventSource）----
+
+let streamController: AbortController | undefined
+let streamActive = false
+let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+let streamBackoff = 1000
+let coordinatorDisposed = false
+
+function startCoordinatorStream() {
+  if (streamActive || coordinatorDisposed) return
+  if (!service.connected || !service.endpoint) return
+  streamActive = true
+  streamBackoff = 1000
+  streamController = new AbortController()
+  void consumeCoordinatorStream(streamController.signal)
+}
+
+function stopCoordinatorStream() {
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = undefined }
+  streamController?.abort()
+  streamController = undefined
+  streamActive = false
+  coordinatorState.streamConnected = false
+}
+
+function scheduleCoordinatorReconnect() {
+  if (coordinatorDisposed || reconnectTimer) return
+  if (!coordinatorState.active) return
+  if (!service.connected) return
+  const delay = streamBackoff
+  streamBackoff = Math.min(streamBackoff * 2, 15000)
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = undefined
+    if (!coordinatorDisposed && coordinatorState.active && service.connected) startCoordinatorStream()
+  }, delay)
+}
+
+async function consumeCoordinatorStream(signal: AbortSignal) {
+  try {
+    const response = await fetch(service.endpoint + '/api/experiment/one-click/stream', {
+      headers: { 'X-SimLIBS-Token': service.token },
+      signal,
+    })
+    // 404：旧后端无 SSE 接口，静默降级不刷屏报错
+    if (response.status === 404) {
+      coordinatorState.streamConnected = false
+      return
+    }
+    if (!response.ok || !response.body) throw new Error('联合采集状态流 HTTP ' + response.status)
+    coordinatorState.streamConnected = true
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let newlineIndex: number
+      while ((newlineIndex = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, newlineIndex)
+        buffer = buffer.slice(newlineIndex + 1)
+        if (!line.startsWith('data:')) continue
+        const payload = line.slice(5).trim()
+        if (!payload) continue
+        try {
+          const event = JSON.parse(payload) as { type?: string; status?: OneClickStatus }
+          if (event.status) applyStatus(event.status)
+        } catch {
+          // 忽略无法解析的单帧
+        }
+      }
+    }
+  } catch {
+    // 流意外中断：带退避自动重连（未中止且仍需订阅时）
+  } finally {
+    streamActive = false
+    coordinatorState.streamConnected = false
+    if (!signal.aborted && !coordinatorDisposed && coordinatorState.active) scheduleCoordinatorReconnect()
+  }
+}
+
+export function disposeCoordinatorStream() {
+  coordinatorDisposed = true
+  stopCoordinatorStream()
+}

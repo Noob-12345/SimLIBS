@@ -505,14 +505,18 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
     <!-- 第 2 层：读数与手动定位 -->
     <div class="console-readouts">
       <div class="console-readout" :data-moving="state.xState === 1">
-        <span class="readout-label">X 位置</span>
+        <div class="readout-head">
+          <span class="readout-label">X 位置</span>
+          <span class="readout-state"><i class="readout-dot" :data-on="state.xState === 1"></i>{{ state.xState === 1 ? '运动中' : '就绪' }}</span>
+        </div>
         <span class="readout-value"><b class="stage-mono">{{ state.xPos.toFixed(1) }}</b><span>mm</span></span>
-        <span class="readout-state"><i class="readout-dot" :data-on="state.xState === 1"></i>{{ state.xState === 1 ? '运动中' : '就绪' }}</span>
       </div>
       <div class="console-readout" :data-moving="state.yState === 1">
-        <span class="readout-label">Y 位置</span>
+        <div class="readout-head">
+          <span class="readout-label">Y 位置</span>
+          <span class="readout-state"><i class="readout-dot" :data-on="state.yState === 1"></i>{{ state.yState === 1 ? '运动中' : '就绪' }}</span>
+        </div>
         <span class="readout-value"><b class="stage-mono">{{ state.yPos.toFixed(1) }}</b><span>mm</span></span>
-        <span class="readout-state"><i class="readout-dot" :data-on="state.yState === 1"></i>{{ state.yState === 1 ? '运动中' : '就绪' }}</span>
       </div>
     </div>
     <div class="console-control-zone">
@@ -631,8 +635,10 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 </template>
 
 <style scoped>
+/* 面板容器：显式 flex 列与间距，给上下留出呼吸空间 */
+.stage-panel { display: flex; flex-direction: column; gap: 12px; min-height: 0 }
 /* 机顶条 */
-.console-topbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 5px 9px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel-soft) }
+.console-topbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 0 2px 10px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent }
 .console-brand { display: flex; align-items: center; gap: 7px; min-width: 0 }
 .console-title { font-size: var(--text-subsection); font-weight: 600; letter-spacing: 0; color: var(--text); white-space: nowrap }
 .console-link { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--muted); box-shadow: 0 0 0 3px color-mix(in srgb, var(--muted) 20%, transparent) }
@@ -648,27 +654,28 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 
 
 /* 第 2 层：读数与手动定位 */
-.console-readouts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px }
-.console-readout { display: flex; flex-direction: column; gap: 1px; min-width: 0; padding: 6px 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel-soft) }
+.console-readouts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px }
+.console-readout { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 10px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft) }
+.readout-head { display: flex; align-items: center; justify-content: space-between; gap: 8px }
 .console-readout[data-moving='true'] { border-color: color-mix(in srgb, var(--accent) 58%, var(--border)); background: color-mix(in srgb, var(--accent) 9%, var(--panel)) }
 .readout-label { font-size: var(--text-aux); font-family: var(--font-ui); color: var(--muted) }
 .readout-value { display: flex; align-items: baseline; gap: 4px; min-width: 0 }
-.readout-value b { font-size: 24px; font-weight: 700; line-height: 1.05; color: var(--text); font-family: var(--font-ui); font-variant-numeric: tabular-nums }
+.readout-value b { font-size: 25px; font-weight: 700; line-height: 1.05; color: var(--text); font-family: var(--font-ui); font-variant-numeric: tabular-nums }
 .readout-value span { font-size: var(--text-meta); color: var(--muted) }
 .readout-state { display: inline-flex; align-items: center; gap: 5px; font-size: var(--text-aux); font-family: var(--font-ui); color: var(--muted) }
 .readout-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--muted) }
 .readout-dot[data-on='true'] { background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent) }
 .console-readout[data-moving='true'] .readout-state { color: var(--accent-text); font-weight: 600 }
-.console-jog { display: flex; align-items: center; gap: 5px; min-width: 0; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel) }
+.console-jog { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); border-radius: 10px; background: var(--panel-soft) }
 .jog-label { flex: none; font-size: var(--text-aux); font-family: var(--font-ui); font-weight: 700; color: var(--accent-text) }
-.console-jog input { flex: 1 1 36px; width: 100%; min-width: 0; height: 30px; padding: 0 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel-soft); font-family: var(--font-ui); font-size: var(--text-body); font-variant-numeric: tabular-nums; color: var(--text) }
+.console-jog input { flex: 1 1 36px; width: 100%; min-width: 0; height: 32px; padding: 0 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); font-family: var(--font-ui); font-size: var(--text-body); font-variant-numeric: tabular-nums; color: var(--text) }
 .console-jog .console-mini { flex: none }
 .jog-unit { flex: none; font-size: var(--text-aux); font-family: var(--font-ui); color: var(--muted) }
 
 /* 第 3 层：左参数 + 右实体键 */
-.console-controls { display: grid; grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr); gap: 8px; align-items: stretch }
-.console-keys { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 6px; min-width: 0 }
-.console-key { position: relative; display: flex; align-items: center; justify-content: center; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-weight: 600; line-height: 1.2; white-space: nowrap; cursor: pointer; box-shadow: 0 2px 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 1px 3px #00000018; transition: transform .07s ease, box-shadow .07s ease, background .15s ease }
+.console-controls { display: grid; grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr); gap: 10px; align-items: stretch }
+.console-keys { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0 }
+.console-key { position: relative; display: flex; align-items: center; justify-content: center; min-width: 0; min-height: 44px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-weight: 600; line-height: 1.2; white-space: nowrap; cursor: pointer; box-shadow: 0 2px 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 1px 3px #00000018; transition: transform .07s ease, box-shadow .07s ease, background .15s ease }
 .console-key:active:not(:disabled) { transform: translateY(2px); box-shadow: 0 0 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 0 0 #0000 }
 .console-key:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px }
 .console-key.is-run { border-color: color-mix(in srgb, var(--good) 55%, var(--border)); background: color-mix(in srgb, var(--good) 13%, var(--panel)); color: color-mix(in srgb, var(--good) 82%, var(--text)) }
@@ -678,7 +685,7 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 .stage-panel.is-compact-workbench .console-key { font-size: var(--text-aux); padding: 6px 8px }
 
 /* 第 4 层：高级参数设置 */
-.stage-advanced { border: 1px solid var(--border); border-radius: 10px; background: var(--panel) }
+.stage-advanced { border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft) }
 .stage-advanced > summary { display: flex; align-items: center; gap: 10px; min-height: 34px; padding: 6px 12px; border-radius: 9px; cursor: pointer; list-style: none }
 .stage-advanced > summary::-webkit-details-marker { display: none }
 .stage-advanced > summary:hover { background: var(--panel-soft) }
@@ -688,7 +695,7 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 .stage-advanced-caret { flex: none; width: 7px; height: 7px; border-right: 1.6px solid var(--muted); border-bottom: 1.6px solid var(--muted); transform: rotate(-45deg); transition: transform .18s ease }
 .stage-advanced[open] .stage-advanced-caret { transform: rotate(45deg) }
 .stage-advanced[open] > summary { border-bottom: 1px solid var(--border); border-radius: 9px 9px 0 0 }
-.stage-advanced-body { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px }
+.stage-advanced-body { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px }
 .stage-advanced-actions { display: flex; gap: 6px; flex-wrap: wrap }
 .params-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px }
 .stage-param { display: flex; flex-direction: column; gap: 2px; min-width: 0 }
@@ -716,6 +723,7 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 .calibration-guide { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 9px; border: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--border)); border-radius: 8px; background: color-mix(in srgb, var(--accent) 8%, var(--panel)); color: var(--text); font-size: var(--text-aux); font-family: var(--font-ui) }
 .calibration-guide span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .console-control-zone { position: relative }
+.console-control-zone-inner { display: flex; flex-direction: column; gap: 10px }
 .console-control-zone-inner.is-calibrating-blur { filter: blur(2.5px); opacity: .45; pointer-events: none; user-select: none }
 .calibrating-overlay { position: absolute; inset: 0; z-index: 20; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 12px; border-radius: 10px; background: color-mix(in srgb, var(--panel) 90%, transparent); text-align: center; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bad) 45%, transparent) }
 .calibrating-overlay b { font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-weight: 700; color: var(--text) }

@@ -764,6 +764,28 @@ class EnergyMeterManagerTests(unittest.TestCase):
         self.assertTrue(any('wavelength_nm' in a for a in pushed))
         manager.stop()
 
+    def test_avg_time_and_count_validation_and_push(self):
+        manager, client = self._manager(pulses=[])
+        manager.start()
+        with self.assertRaises(em.EnergyMeterError):
+            manager.update_params(avg_time_ms=0)
+        with self.assertRaises(em.EnergyMeterError):
+            manager.update_params(avg_time_ms=-5)
+        with self.assertRaises(em.EnergyMeterError):
+            manager.update_params(avg_count=0)
+        with self.assertRaises(em.EnergyMeterError):
+            manager.update_params(avg_count=10001)
+        with self.assertRaises(em.EnergyMeterError):
+            manager.update_params(avg_count='abc')
+        manager.update_params(avg_time_ms=250.0, avg_count=10)
+        status = manager.status()
+        self.assertEqual(status['avg_time_ms'], 250.0)
+        self.assertEqual(status['avg_count'], 10)
+        pushed = [args for cmd, args in client.calls if cmd == 'set_params']
+        self.assertTrue(any('avg_time_ms' in a for a in pushed))
+        self.assertTrue(any('avg_count' in a for a in pushed))
+        manager.stop()
+
     def test_stop_releases_session(self):
         manager, client = self._manager(pulses=[1.0, 2.0])
         manager.start()

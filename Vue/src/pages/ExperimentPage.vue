@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import ExperimentCoverArt from '../components/ExperimentCoverArt.vue'
 import ExperimentDeviceArt from '../components/ExperimentDeviceArt.vue'
@@ -13,6 +13,9 @@ import {
   saveSpectrometerConfig, saveEnergymeterConfig,
 } from '../lib/experiment'
 import { checkRuntime, openRuntimeDiagnostics, recheckRuntime, runtime, service, type ExperimentDeviceDiagnostic } from '../lib/backend'
+import { coordinatorState, ensureCoordinatorConnected, startOneClickAcquisition, stopOneClickAcquisition } from '../lib/experimentCoordinator'
+import { specState } from '../lib/experimentSpectrometer'
+import { energyState } from '../lib/experimentEnergy'
 import { page } from '../lib/workbench'
 import { useWorkbenchResize } from '../lib/useWorkbenchResize'
 
@@ -265,8 +268,74 @@ function clearEnergymeterDll() { state.energymeterDllPath = ''; void runAction('
 
 function backToHub() { activeView.value = 'hub' }
 
+// ---- 一键联合采集 ----
+// 仅在真运行/等待中时按钮显示红色「停止一键采集」，其余状态恢复主色「一键采集」。
+const oneClickRunning = computed(() => coordinatorState.active)
+// 状态横条显隐：运行/等待/出错时展示；用户可手动关闭非运行态横条。
+const oneClickDismissed = ref(false)
+watch(() => [coordinatorState.phase, coordinatorState.startedAt, coordinatorState.error], () => {
+  oneClickDismissed.value = false
+})
+const oneClickBannerVisible = computed(() =>
+  !oneClickDismissed.value
+  && (coordinatorState.active || coordinatorState.phase !== 'idle' || Boolean(oneClickError.value)),
+)
+const oneClickPhaseBadge = computed(() => {
+  const phase = coordinatorState.phase
+  if (phase === 'waiting_spectrum') return { text: '等待光谱仪首帧触发…', cls: 'is-waiting' }
+  if (phase === 'running') return { text: '联合采集中 · 位移台已启动', cls: 'is-running' }
+  if (phase === 'completed') return { text: '联合采集完成', cls: 'is-done' }
+  if (phase === 'stopped') return { text: '已停止', cls: 'is-stopped' }
+  if (phase === 'error') return { text: '异常', cls: 'is-error' }
+  return { text: '待命', cls: 'is-idle' }
+})
+const oneClickDeltaText = computed(() => {
+  const parts: string[] = []
+  if (coordinatorState.specFramesDelta > 0) parts.push('+ ' + coordinatorState.specFramesDelta + ' 帧');
+  if (coordinatorState.energyShotsDelta > 0) parts.push('+ ' + coordinatorState.energyShotsDelta + ' 发');
+  return parts.join('  ')
+})
+const oneClickError = computed(() => coordinatorState.error || coordinatorState.lastError)
+
+function onStartOneClick() {
+  oneClickDismissed.value = false
+  if (!state.initialized) { state.error = '位移平台尚未初始化，请先初始化平台'; return }
+  const script = state.scriptText.trim()
+  if (!script) { state.error = '位移台脚本为空，请先填写运动脚本'; return }
+  state.error = ''
+  const useSpectrometer = spectrometerDiagnostic.value?.state === 'ok'
+  const useEnergymeter = energymeterDiagnostic.value?.state === 'ok'
+  const payload = {
+    stage_script: script,
+    use_energymeter: useEnergymeter,
+    use_spectrometer: useSpectrometer,
+    spec_params: {
+      mode: specState.mode,
+      integration_time_ms: specState.integrationTimeMs,
+      averages: specState.averages,
+      trigger_mode: specState.triggerMode,
+      trigger_edge: specState.triggerEdge,
+      delay_us: specState.delayUs,
+      frame_count: specState.frameCount,
+      interval_ms: specState.intervalMs,
+      subtract_dark: specState.subtractDark,
+    },
+    energy_params: {
+      wavelength_nm: energyState.wavelength,
+      range_value: energyState.rangeValue,
+      trigger_threshold: energyState.triggerThreshold,
+      mode: energyState.mode,
+      avg_time_ms: energyState.avgTimeMs,
+      avg_count: energyState.avgCount,
+    },
+  }
+  void startOneClickAcquisition(payload)
+}
+function onStopOneClick() { void stopOneClickAcquisition() }
+
 onMounted(() => {
   void ensureExperimentConnected().catch((e) => { state.error = e instanceof Error ? e.message : '连接失败' })
+  void ensureCoordinatorConnected()
   if (service.connected && !runtime.checkedAt && !runtime.checking) void checkRuntime(true).catch(() => {})
 })
 </script>
@@ -334,26 +403,37 @@ onMounted(() => {
     <!-- 三板块联合实验工作台 -->
     <template v-else-if="activeView === 'workbench'">
       <div class="detail-topbar">
-        <button type="button" class="btn sm" @click="openModule('hub')"><AppIcon name="arrow" :size="14" />返回实验总览</button>
-        <h2>联合实验工作台</h2>
-        <div class="capsule-row">
-          <button
-            v-for="capsule in deviceCapsules"
-            :key="capsule.view"
-            type="button"
-            class="device-capsule"
-            :class="capsule.cls"
-            :title="capsule.title"
-            @click="openModule(capsule.view)"
-          >
-            <span class="capsule-dot" aria-hidden="true"></span>{{ capsule.label }}
-          </button>
+        <div class="detail-topbar-left">
+          <button type="button" class="btn sm" @click="openModule('hub')"><AppIcon name="arrow" :size="14" />返回实验总览</button>
+          <h2>联合实验工作台</h2>
+          <div class="capsule-row">
+            <button
+              v-for="capsule in deviceCapsules"
+              :key="capsule.view"
+              type="button"
+              class="device-capsule"
+              :class="capsule.cls"
+              :title="capsule.title"
+              @click="openModule(capsule.view)"
+            >
+              <span class="capsule-dot" aria-hidden="true"></span>{{ capsule.label }}
+            </button>
+          </div>
         </div>
         <div class="detail-topbar-actions">
-          <button type="button" class="btn sm" :disabled="runtime.checking" @click="recheckRuntime"><AppIcon name="refresh" :size="14" />重新检测</button>
-          <button type="button" class="btn sm" @click="openRuntimeDiagnostics"><AppIcon name="settings" :size="14" />查看运行诊断</button>
-          <button type="button" class="btn sm" @click="gotoSpectrumBrowser"><AppIcon name="external-link" :size="14" />前往光谱浏览</button>
+          <button type="button" class="btn sm" :class="oneClickRunning ? 'danger' : 'primary'" :disabled="coordinatorState.busy && !oneClickRunning" @click="oneClickRunning ? onStopOneClick() : onStartOneClick()">{{ oneClickRunning ? '停止一键采集' : '一键采集' }}</button>
+          <span class="detail-topbar-divider" aria-hidden="true"></span>
+          <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime"><AppIcon name="refresh" :size="14" />重新检测</button>
+          <button type="button" class="btn sm ghost" @click="openRuntimeDiagnostics"><AppIcon name="settings" :size="14" />查看运行诊断</button>
+          <button type="button" class="btn sm ghost" @click="gotoSpectrumBrowser"><AppIcon name="external-link" :size="14" />前往光谱浏览</button>
         </div>
+      </div>
+      <div v-if="oneClickBannerVisible" class="oneclick-statusbar" :class="oneClickPhaseBadge.cls" role="status">
+        <span class="oneclick-badge">{{ oneClickPhaseBadge.text }}</span>
+        <span v-if="oneClickDeltaText" class="oneclick-delta">{{ oneClickDeltaText }}</span>
+        <span v-if="coordinatorState.message" class="oneclick-message">{{ coordinatorState.message }}</span>
+        <span v-else-if="oneClickError" class="oneclick-message">{{ oneClickError }}</span>
+        <button v-if="!oneClickRunning" type="button" class="oneclick-close" title="关闭提示" aria-label="关闭提示" @click="oneClickDismissed = true">×</button>
       </div>
 
         <div
@@ -365,19 +445,21 @@ onMounted(() => {
           :ref="(el) => resize.bindRowContainer(el as HTMLElement | null)"
           class="workbench-left"
         >
-          <div class="workbench-module-card workbench-stage-card">
-            <div v-if="stageNeedsAttention" class="workbench-alert" :class="stageBannerClass" role="alert">
-              <span>{{ stageDiagnostic?.summary ?? '尚未取得位移平台检测结果' }}</span>
-              <button type="button" class="btn sm" @click="openModule('stage')">去修复</button>
-            </div>
-            <ExperimentStagePanel hide-messages compact-workbench />
+          <div class="workbench-module-card workbench-spec-card">
+            <ExperimentSpectrometerPanel
+            :diagnostic="spectrometerDiagnostic"
+            :checking="runtime.checking"
+            @repair="openModule('spectrometer')"
+            @recheck="recheckRuntime"
+            @open-browser="gotoSpectrumBrowser"
+          />
           </div>
           <div
             class="wb-splitter is-row"
             role="separator"
             aria-orientation="horizontal"
             tabindex="0"
-            title="上下拖动调整位移平台与能量计高度，双击恢复默认"
+            title="上下拖动调整光谱仪与能量计高度，双击恢复默认"
             :class="{ 'is-active': resize.rowDragging.value }"
             @pointerdown="resize.startRowResize($event, resize.rowContainerEl.value)"
             @dblclick="resize.resetRow"
@@ -385,6 +467,7 @@ onMounted(() => {
           ></div>
           <div class="workbench-module-card workbench-energy-card">
             <ExperimentEnergyPanel
+            horizontal
             :diagnostic="energymeterDiagnostic"
             :checking="runtime.checking"
             @repair="openModule('energymeter')"
@@ -397,21 +480,19 @@ onMounted(() => {
           role="separator"
           aria-orientation="vertical"
           tabindex="0"
-          title="左右拖动调整左右栏宽度，双击恢复默认"
+          title="左右拖动调整主画布与位移台宽度，双击恢复默认"
           :class="{ 'is-active': resize.colDragging.value }"
           @pointerdown="resize.startColResize($event, resize.colContainerEl.value)"
           @dblclick="resize.resetCol"
           @keydown="resize.onColKeydown"
         ></div>
         <div class="workbench-right">
-          <div class="workbench-module-card workbench-spec-card">
-            <ExperimentSpectrometerPanel
-            :diagnostic="spectrometerDiagnostic"
-            :checking="runtime.checking"
-            @repair="openModule('spectrometer')"
-            @recheck="recheckRuntime"
-            @open-browser="gotoSpectrumBrowser"
-          />
+          <div class="workbench-module-card workbench-stage-card">
+            <div v-if="stageNeedsAttention" class="workbench-alert" :class="stageBannerClass" role="alert">
+              <span>{{ stageDiagnostic?.summary ?? '尚未取得位移平台检测结果' }}</span>
+              <button type="button" class="btn sm" @click="openModule('stage')">去修复</button>
+            </div>
+            <ExperimentStagePanel hide-messages compact-workbench />
           </div>
         </div>
       </div>
@@ -675,16 +756,17 @@ onMounted(() => {
 .spectrometer-tag.error { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, var(--border)); background: color-mix(in srgb, var(--bad) 10%, var(--panel)) }
 
 /* 封面总览页 */
-.experiment-cover { min-height: calc(100dvh - 128px); display: flex; flex-direction: column; justify-content: center; align-items: center; width: min(960px, 100%); margin: 0 auto; padding: 32px 20px; box-sizing: border-box; gap: 28px }
+/* 封面总览页：3 列等宽对称 */
+.experiment-cover { min-height: calc(100dvh - 128px); display: flex; flex-direction: column; justify-content: center; align-items: center; width: min(1180px, 100%); margin: 0 auto; padding: 36px 28px; box-sizing: border-box; gap: 32px }
 .cover-hero { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center }
 .cover-hero h2 { margin: 0 }
 .cover-subtitle { margin: 0; color: var(--muted) }
 .cover-actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; margin-top: 6px }
-.module-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; width: 100% }
-.module-card { display: flex; flex-direction: row; align-items: stretch; gap: 14px; text-align: left; padding: 18px; border-radius: 12px; border: 1px solid var(--border); background: var(--panel); cursor: pointer; font: inherit; color: inherit; transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease; overflow: hidden }
-.module-card-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 7px }
-.module-art { flex: none; align-self: center; transition: transform .18s ease }
-.module-card:hover .module-art { transform: translateY(-1px) }
+.module-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; width: 100% }
+.module-card { display: flex; flex-direction: column; gap: 12px; text-align: left; padding: 18px; border-radius: 14px; border: 1px solid var(--border); background: var(--panel); cursor: pointer; font: inherit; color: inherit; transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease; overflow: hidden }
+.module-card-main { display: flex; flex-direction: column; gap: 7px }
+.module-art { flex: none; align-self: center; transition: transform .18s ease; margin-top: auto }
+.module-card:hover .module-art { transform: translateY(-2px) }
 .module-card:hover { transform: translateY(-2px); box-shadow: 0 8px 22px color-mix(in srgb, var(--text) 10%, transparent) }
 .module-card.is-ok { border-color: color-mix(in srgb, var(--good) 45%, var(--border)) }
 .module-card.is-warning { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 7%, var(--panel)) }
@@ -705,10 +787,28 @@ onMounted(() => {
 /* 详情子视图 */
 .detail-shell { display: flex; flex-direction: column; gap: 20px; width: min(1040px, 100%); margin: 0 auto }
 .detail-shell.is-stage { width: min(1180px, 100%) }
-.detail-topbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 2px 2px 0 }
+/* 联合实验工作台顶栏：清爽左右两区 */
+.detail-topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap; padding: 10px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel) }
+.detail-topbar-left { display: flex; align-items: center; gap: 10px 14px; flex-wrap: wrap; min-width: 0 }
 .detail-topbar h2 { margin: 0; line-height: 1.4 }
 .detail-topbar .experiment-tag { margin-left: 2px }
-.detail-topbar-actions { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap }
+.detail-topbar-divider { width: 1px; align-self: stretch; background: color-mix(in srgb, var(--border) 70%, transparent); margin: 0 2px }
+.detail-topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap }
+ .oneclick-statusbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 2px 0 8px; padding: 6px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft); font-size: var(--text-aux); color: var(--muted) }
+.oneclick-statusbar.is-waiting { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 8%, var(--panel)) }
+.oneclick-statusbar.is-running, .oneclick-statusbar.is-done { border-color: color-mix(in srgb, var(--good) 45%, var(--border)); background: color-mix(in srgb, var(--good) 8%, var(--panel)) }
+.oneclick-statusbar.is-error { border-color: color-mix(in srgb, var(--bad) 55%, var(--border)); background: color-mix(in srgb, var(--bad) 9%, var(--panel)); color: var(--bad) }
+ .oneclick-badge { flex: none; padding: 2px 9px; border-radius: 999px; font-size: var(--text-aux); border: 1px solid var(--border); white-space: nowrap }
+ .oneclick-badge.is-waiting { color: var(--accent-text); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 8%, var(--panel)) }
+ .oneclick-badge.is-running { color: var(--good); border-color: color-mix(in srgb, var(--good) 45%, var(--border)); background: color-mix(in srgb, var(--good) 10%, var(--panel)) }
+ .oneclick-badge.is-done { color: var(--good); border-color: color-mix(in srgb, var(--good) 45%, var(--border)); background: color-mix(in srgb, var(--good) 10%, var(--panel)) }
+ .oneclick-badge.is-stopped { color: var(--muted); border-color: var(--border); background: var(--panel) }
+ .oneclick-badge.is-error { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--border)); background: color-mix(in srgb, var(--bad) 10%, var(--panel)) }
+ .oneclick-badge.is-idle { color: var(--muted); border-color: var(--border); background: var(--panel) }
+ .oneclick-delta { color: var(--accent-text); font-variant-numeric: tabular-nums; white-space: nowrap }
+ .oneclick-message { flex: 1 1 auto; min-width: 0; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+ .oneclick-close { flex: none; margin-left: auto; padding: 0 6px; border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 16px; line-height: 1 }
+ .oneclick-close:hover { color: var(--text) }
 
 /* 连接状态与诊断详情 */
 .repair-panel { display: flex; flex-direction: column; gap: 16px; padding: 22px 26px; border-radius: 14px; border-left-width: 4px; border-left-style: solid; border-left-color: var(--border) }
@@ -788,14 +888,16 @@ onMounted(() => {
 .device-capsule.is-error { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 55%, var(--border)); background: color-mix(in srgb, var(--bad) 8%, var(--panel)) }
 .device-capsule.is-error .capsule-dot { background: var(--bad) }
 
-.workbench-grid { display: grid; grid-template-columns: minmax(320px, var(--wb-left-pct)) 10px minmax(380px, 1fr); align-items: stretch; min-height: 680px; height: calc(100dvh - 150px) }
-.workbench-module-card { display: flex; flex-direction: column; min-height: 0; overflow: auto; background: var(--panel); border: 1px solid color-mix(in srgb, var(--border) 82%, var(--text) 18%); border-radius: 13px; padding: 14px; box-shadow: 0 2px 10px color-mix(in srgb, var(--text) 5%, transparent) }
+/* 联合实验工作台：左宽右控，单屏铺满 */
+.workbench-grid { display: grid; grid-template-columns: minmax(480px, var(--wb-left-pct)) 12px minmax(380px, 1fr); align-items: stretch; min-height: 760px; height: max(760px, calc(100dvh - 156px)) }
+.workbench-module-card { display: flex; flex-direction: column; min-height: 0; overflow: auto; background: var(--panel); border: 1px solid color-mix(in srgb, var(--border) 88%, transparent); border-radius: 14px; padding: 16px 18px; box-shadow: 0 1px 4px color-mix(in srgb, var(--text) 4%, transparent) }
 :global(:root[data-theme=dark] .workbench-module-card) { box-shadow: 0 2px 12px #00000033 }
-.workbench-stage-card { border-top: 3px solid var(--accent) }
-.workbench-energy-card { border-top: 3px solid var(--good) }
-.workbench-left { display: grid; grid-template-rows: minmax(220px, var(--wb-stage-pct)) 10px minmax(190px, 1fr); min-width: 0; min-height: 0 }
+.workbench-spec-card { border-top: 2px solid color-mix(in srgb, var(--accent) 40%, transparent) }
+.workbench-stage-card { border-top: 2px solid color-mix(in srgb, var(--good) 40%, transparent) }
+.workbench-energy-card { border-top: 2px solid color-mix(in srgb, var(--runtime-warning) 40%, transparent) }
+.workbench-left { display: grid; grid-template-rows: minmax(320px, var(--wb-stage-pct)) 12px minmax(210px, 1fr); min-width: 0; min-height: 0 }
 .workbench-right { display: flex; flex-direction: column; min-width: 0; min-height: 0 }
-.workbench-spec-card { flex: 1 1 auto; min-height: 0 }
+.workbench-spec-card, .workbench-stage-card { flex: 1 1 auto; min-height: 0 }
 .wb-splitter { position: relative; display: grid; place-items: center; touch-action: none; outline: none }
 .wb-splitter::before { content: ""; display: block; border-radius: 999px; background: color-mix(in srgb, var(--border) 90%, var(--text) 22%); transition: background .15s ease, box-shadow .15s ease }
 .wb-splitter.is-col { cursor: col-resize }
@@ -809,10 +911,11 @@ onMounted(() => {
 .workbench-alert.is-error { border-color: color-mix(in srgb, var(--bad) 55%, var(--border)); background: color-mix(in srgb, var(--bad) 8%, var(--panel)); color: var(--bad) }
 .workbench-alert.is-warning { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 8%, var(--panel)); color: var(--runtime-warning) }
 
-@media (max-width: 720px) { .module-grid { grid-template-columns: 1fr } }
+@media (max-width: 1020px) { .module-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) } }
+@media (max-width: 680px) { .module-grid { grid-template-columns: minmax(0, 1fr) } }
 @media (max-width: 520px) { .module-card { gap: 10px; padding: 15px } }
 @media (max-width: 1120px) {
-  .workbench-grid { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 0 }
+  .workbench-grid { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 0; gap: 16px }
   .wb-splitter { display: none }
   .workbench-left { display: flex; flex-direction: column; gap: 16px }
   .workbench-module-card { overflow: visible }

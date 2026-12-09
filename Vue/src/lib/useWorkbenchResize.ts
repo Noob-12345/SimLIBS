@@ -1,23 +1,23 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 
-export const WORKBENCH_LAYOUT_KEY = 'simlibs-exp-workbench-layout-v1'
+export const WORKBENCH_LAYOUT_KEY = 'simlibs-exp-workbench-layout-v2'
 
 export interface WorkbenchLayout {
   leftRatio: number
   stageRatio: number
 }
 
-const SPLIT_PX = 10
-const COL_RATIO_MIN = 0.24
-const COL_RATIO_MAX = 0.62
-const ROW_RATIO_MIN = 0.28
+const SPLIT_PX = 12
+const COL_RATIO_MIN = 0.45
+const COL_RATIO_MAX = 0.74
+const ROW_RATIO_MIN = 0.42
 const ROW_RATIO_MAX = 0.78
-const LEFT_MIN_PX = 320
+const LEFT_MIN_PX = 480
 const RIGHT_MIN_PX = 380
-const STAGE_MIN_PX = 220
-const ENERGY_MIN_PX = 190
+const STAGE_MIN_PX = 320
+const ENERGY_MIN_PX = 210
 const KEYBOARD_STEP = 0.02
-const DEFAULT_LAYOUT: WorkbenchLayout = { leftRatio: 0.38, stageRatio: 0.58 }
+const DEFAULT_LAYOUT: WorkbenchLayout = { leftRatio: 0.61, stageRatio: 0.64 }
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
@@ -40,9 +40,9 @@ function loadLayout(): WorkbenchLayout {
 }
 
 /**
- * 联合实验工作台三区自由拖拽布局：
- * - leftRatio：左右分栏中左侧占比（夹紧 0.24~0.62，且左 >= 320px、右 >= 380px）
- * - stageRatio：左侧上下分栏中位移平台区占比（夹紧 0.28~0.78，且位移平台 >= 220px、能量计 >= 190px）
+ * 联合实验工作台「左宽右控」布局拖拽：
+ * - leftRatio：左右分栏中左侧宽栏占比（夹紧 0.45~0.74，且左 >= 480px、右 >= 380px）
+ * - stageRatio：左侧上下分栏中光谱主舞台占比（夹紧 0.42~0.78，且光谱仪 >= 320px、能量计 >= 210px）
  * 布局参数持久化到 localStorage，拖拽 / 双击恢复默认 / 键盘微调均会写回。
  */
 export function useWorkbenchResize() {

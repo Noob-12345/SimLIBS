@@ -24,6 +24,7 @@ import { disposeExperimentStream } from './lib/experiment'
 import { disposeWatchStream } from './lib/experimentWatch'
 import { disposeEnergyStream } from './lib/experimentEnergy'
 import { disposeSpecStream } from './lib/experimentSpectrometer'
+import { disposeCoordinatorStream } from './lib/experimentCoordinator'
 import { onboarding, maybeStartOnboardingOnFirstLaunch } from './lib/onboarding'
 import OnboardingGuide from './components/OnboardingGuide.vue'
 import { savedPreferences } from './lib/preferences'
@@ -48,6 +49,7 @@ onUnmounted(() => { disposeExperimentStream() })
 onUnmounted(() => { disposeWatchStream() })
 onUnmounted(() => { disposeEnergyStream() })
 onUnmounted(() => { disposeSpecStream() })
+onUnmounted(() => { disposeCoordinatorStream() })
 const pages: { id: Page; label: string; subtitle: string }[] = [
   { id: 'experiment', label: '实验模块', subtitle: '' },
   { id: 'spectrum-browser', label: '光谱浏览', subtitle: '' },

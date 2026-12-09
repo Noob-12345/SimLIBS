@@ -31,6 +31,8 @@ export interface EnergyMeterStatus {
   history: EnergyMeterHistoryPoint[]
   waiting_pulse: boolean
   last_error: string | null
+  avg_time_ms?: number | null
+  avg_count?: number | null
 }
 
 export const energyState = reactive({
@@ -57,11 +59,29 @@ export const energyState = reactive({
   history: [] as EnergyMeterHistoryPoint[],
   waitingPulse: false,
   lastError: null as string | null,
+  displayDigits: 4 as 3 | 4 | 5,
+  avgTimeMs: null as number | null,
+  avgCount: 1 as number | null,
   streamConnected: false,
   busy: false,
   notice: '',
   error: '',
 })
+
+// 显示位数持久化（有效数字位数 3 / 4 / 5）
+const DIGITS_KEY = 'simlibs.energymeter.digits.v1'
+function loadDisplayDigits(): 3 | 4 | 5 {
+  try {
+    const raw = localStorage.getItem(DIGITS_KEY)
+    const n = Number(raw)
+    if (n === 3 || n === 4 || n === 5) return n
+  } catch { /* ignore */ }
+  return 4
+}
+function persistDisplayDigits(digits: 3 | 4 | 5) {
+  try { localStorage.setItem(DIGITS_KEY, String(digits)) } catch { /* ignore */ }
+}
+energyState.displayDigits = loadDisplayDigits()
 
 function applyStatus(status: EnergyMeterStatus) {
   energyState.connected = status.connected
@@ -87,6 +107,8 @@ function applyStatus(status: EnergyMeterStatus) {
   energyState.history = Array.isArray(status.history) ? status.history : []
   energyState.waitingPulse = status.waiting_pulse
   energyState.lastError = status.last_error
+  energyState.avgTimeMs = status.avg_time_ms ?? null
+  energyState.avgCount = status.avg_count ?? 1
 }
 
 // ---- 单位换算：国际单位 J/W -> 显示单位 ----
@@ -104,10 +126,14 @@ function formatReadout(value: number | null): { text: string; unit: string } {
   if (converted == null || !Number.isFinite(converted)) return { text: '--.-', unit: energyState.displayUnit }
   const abs = Math.abs(converted)
   let text: string
-  if (abs >= 1000) text = converted.toFixed(0)
-  else if (abs >= 100) text = converted.toFixed(1)
-  else if (abs >= 10) text = converted.toFixed(2)
-  else text = converted.toFixed(2)
+  // 按有效数字位数格式化，避免跳科学计数法，数值整洁
+  const digits = energyState.displayDigits
+  if (abs !== 0 && (abs >= 1e-4 || abs >= 1)) {
+    text = converted.toPrecision(digits).replace(/\.?0+$/, '')
+    if (/e[+-]/i.test(text)) text = converted.toFixed(Math.max(0, digits - 1 - Math.floor(Math.log10(abs))))
+  } else {
+    text = converted.toPrecision(digits)
+  }
   return { text, unit: energyState.displayUnit }
 }
 
@@ -119,7 +145,7 @@ export async function refreshEnergyStatus() {
   return status
 }
 
-export async function startEnergyMonitor(options?: { wavelength_nm?: number; range_value?: string | number; trigger_threshold?: number; mode?: 'energy' | 'power' }) {
+export async function startEnergyMonitor(options?: { wavelength_nm?: number; range_value?: string | number; trigger_threshold?: number; mode?: 'energy' | 'power'; avg_time_ms?: number; avg_count?: number }) {
   if (energyState.busy) return
   energyState.busy = true; energyState.error = ''; energyState.notice = ''
   try {
@@ -128,6 +154,8 @@ export async function startEnergyMonitor(options?: { wavelength_nm?: number; ran
     if (options?.range_value != null) body.range_value = options.range_value
     if (options?.trigger_threshold != null) body.trigger_threshold = options.trigger_threshold
     if (options?.mode != null) body.mode = options.mode
+    if (options?.avg_time_ms != null) body.avg_time_ms = options.avg_time_ms
+    if (options?.avg_count != null) body.avg_count = options.avg_count
     const status = await request<EnergyMeterStatus>('/experiment/energymeter/start', body)
     applyStatus(status)
     energyState.notice = '已开始监控能量计'
@@ -172,7 +200,7 @@ export async function clearEnergyStats() {
   } finally { energyState.busy = false }
 }
 
-export async function applyEnergyParams(params: { wavelength_nm?: number | null; range_value?: string | number | null; trigger_threshold?: number | null }) {
+export async function applyEnergyParams(params: { wavelength_nm?: number | null; range_value?: string | number | null; trigger_threshold?: number | null; avg_time_ms?: number | null; avg_count?: number | null }) {
   if (energyState.busy) return
   energyState.busy = true; energyState.error = ''
   try {
@@ -180,6 +208,8 @@ export async function applyEnergyParams(params: { wavelength_nm?: number | null;
     if (params.wavelength_nm != null) body.wavelength_nm = params.wavelength_nm
     if (params.range_value != null) body.range_value = params.range_value
     if (params.trigger_threshold != null) body.trigger_threshold = params.trigger_threshold
+    if (params.avg_time_ms != null) body.avg_time_ms = params.avg_time_ms
+    if (params.avg_count != null) body.avg_count = params.avg_count
     const status = await request<EnergyMeterStatus>('/experiment/energymeter/params', body)
     applyStatus(status)
   } catch (e) {
@@ -285,4 +315,4 @@ export function disposeEnergyStream() {
   stopEnergyStream()
 }
 
-export { formatReadout, toDisplayUnit }
+export { formatReadout, toDisplayUnit, persistDisplayDigits }
