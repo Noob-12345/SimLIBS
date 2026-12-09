@@ -315,6 +315,13 @@ class EnergyMeterEvidenceTests(unittest.TestCase):
         self.assertEqual(evidence['state'], 'ok')
         self.assertEqual(evidence['driver'], 'injected')
 
+    def test_presets_passthrough(self):
+        presets = {'mode': 'energy', 'display_unit': 'mJ', 'wavelength_nm': 1064.0}
+        evidence = rd.energymeter_evidence(lambda: dict(state='ok', ready=True, configured=True,
+                                                      driver='x', summary='ok', guidance='',
+                                                      evidence=[], presets=presets))
+        self.assertIs(evidence['presets'], presets)
+
     def test_device_types_preserved(self):
         fake = self.fake_probe(state='ok', ready=True, configured=True,
                               driver='x', dll_path='x', dll_found=True,

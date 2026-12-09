@@ -1,16 +1,17 @@
-using System;
+﻿using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace SimLIBS.EnergyMeterBridge
 {
     /// <summary>
     /// Thorlabs PM100USB + ES220C x86 bridge (pure .NET Framework 4.x, no third-party deps).
-    /// Read-only enumeration of 32-bit TLPMX_32.dll / TLPM_32.dll: --ping liveness check;
-    /// --probe &lt;dll_path&gt; outputs UTF-8 JSON {"devices":[...],"error":null}.
-    /// Output format matches Python probe_thorlabs_dll_inprocess 100%.
+    /// --ping liveness check; --probe &lt;dll_path&gt; one-shot read-only JSON; --session &lt;dll_path&gt;
+    /// persistent JSON-Lines session (open/set_params/measure/close).
     /// </summary>
     internal static class Program
     {
@@ -59,8 +60,34 @@ namespace SimLIBS.EnergyMeterBridge
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int GetPeakThresholdDelegate(uint session, ushort attr, ref double value);
 
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int SetWavelengthDelegate(uint session, double wavelength);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int SetEnergyRangeDelegate(uint session, double range);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int SetPowerRangeDelegate(uint session, double range);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int SetPowerAutoRangeDelegate(uint session, short autoRange);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int SetPeakThresholdDelegate(uint session, double threshold);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int MeasEnergyDelegate(uint session, ref double energy);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int MeasPowerDelegate(uint session, ref double power);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int SetTimeoutValueDelegate(uint session, uint timeoutMs);
+
         private const int ResourceBufSize = 512;
         private const int InfoBufSize = 256;
+        private const int SessionTimeoutMs = 500;
+        private const int VIsaTimeout = -1073807339; // 0xBFFF0015 VI_ERROR_TMO
 
         private static int Main(string[] args)
         {
@@ -74,7 +101,11 @@ namespace SimLIBS.EnergyMeterBridge
             {
                 return Probe(args[1]);
             }
-            Console.Error.WriteLine("usage: SimLIBS.EnergyMeterBridge.exe --ping | --probe <dll_path>");
+            if (args.Length == 2 && args[0] == "--session")
+            {
+                return RunSession(args[1]);
+            }
+            Console.Error.WriteLine("usage: SimLIBS.EnergyMeterBridge.exe --ping | --probe <dll_path> | --session <dll_path>");
             return 2;
         }
 
@@ -125,11 +156,11 @@ namespace SimLIBS.EnergyMeterBridge
             string label;
             switch (typeValue)
             {
-                case 0x0: label = "\u672a\u63a5\u63a2\u5934"; break;
-                case 0x1: label = "\u5149\u7535\u4e8c\u6781\u7ba1\u529f\u7387\u63a2\u5934"; break;
-                case 0x2: label = "\u70ed\u7535\u5806\u529f\u7387\u63a2\u5934"; break;
-                case 0x3: label = "\u70ed\u91ca\u7535\u8109\u51b2\u80fd\u91cf\u63a2\u5934"; break;
-                default: label = "\u672a\u77e5\u4f20\u611f\u5668\u7c7b\u578b"; break;
+                case 0x0: label = "未接探头"; break;
+                case 0x1: label = "光电二极管功率探头"; break;
+                case 0x2: label = "热电堆功率探头"; break;
+                case 0x3: label = "热释电脉冲能量探头"; break;
+                default: label = "未知传感器类型"; break;
             }
             return label;
         }
@@ -145,7 +176,7 @@ namespace SimLIBS.EnergyMeterBridge
             return code == 0xBFFF0072 || code == 0xBFFF000F || code == 0xBFFF0011;
         }
 
-        private static string SerializeObject(System.Collections.Generic.Dictionary<string, object> values)
+        private static string SerializeObject(Dictionary<string, object> values)
         {
             var sb = new StringBuilder();
             sb.Append('{');
@@ -180,12 +211,446 @@ namespace SimLIBS.EnergyMeterBridge
             return GetProcAddress(hModule, decorated);
         }
 
-        private static IntPtr GetProcOptional(IntPtr hModule, string plain, string decorated)
+        private static Delegate ResolveOptional(IntPtr hModule, string plain, string decorated, Type delegateType)
         {
             IntPtr p = GetProcAddress(hModule, plain);
-            if (p != IntPtr.Zero) return p;
-            return GetProcAddress(hModule, decorated);
+            if (p == IntPtr.Zero) p = GetProcAddress(hModule, decorated);
+            if (p == IntPtr.Zero) return null;
+            return Marshal.GetDelegateForFunctionPointer(p, delegateType);
         }
+
+        // ---------------- persistent session state ----------------
+
+        private sealed class SessionState
+        {
+            public IntPtr hModule;
+            public string prefix;
+            public FindRsrcDelegate findRsrc;
+            public GetRsrcNameDelegate getRsrcName;
+            public GetRsrcInfoDelegate getRsrcInfo;
+            public InitDelegate init;
+            public GetSensorInfoDelegate getSensorInfo;
+            public CloseDelegate close;
+            public GetWavelengthDelegate getWavelength;
+            public GetEnergyRangeDelegate getEnergyRange;
+            public GetPowerRangeDelegate getPowerRange;
+            public GetPowerAutorangeDelegate getPowerAutorange;
+            public GetPeakThresholdDelegate getPeakThreshold;
+            public SetWavelengthDelegate setWavelength;
+            public SetEnergyRangeDelegate setEnergyRange;
+            public SetPowerRangeDelegate setPowerRange;
+            public SetPowerAutoRangeDelegate setPowerAutoRange;
+            public SetPeakThresholdDelegate setPeakThreshold;
+            public MeasEnergyDelegate measEnergy;
+            public MeasPowerDelegate measPower;
+            public SetTimeoutValueDelegate setTimeoutValue;
+            public uint session;
+            public bool sessionOpen;
+            public Dictionary<string, object> hardware = new Dictionary<string, object>();
+            public string resourceName;
+            public string modelName;
+            public string serialNumber;
+            public string sensorName;
+            public int sensorType;
+            public string sensorTypeLabel;
+            public bool isEnergySensor;
+            public bool isAvailable;
+
+            public void Close()
+            {
+                if (sessionOpen)
+                {
+                    try { close(session); } catch { }
+                    sessionOpen = false;
+                }
+            }
+        }
+
+        private static SessionState LoadSession(string dllPath)
+        {
+            string dir = Path.GetDirectoryName(dllPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                SetDllDirectoryW(dir);
+                try { Directory.SetCurrentDirectory(dir); } catch { }
+            }
+            IntPtr hModule = LoadLibraryExW(dllPath, IntPtr.Zero, 0x00000008);
+            if (hModule == IntPtr.Zero)
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new InvalidOperationException("LoadLibrary 失败（Win32 " + err + "）：" + dllPath);
+            }
+            var s = new SessionState { hModule = hModule };
+            IntPtr pFind = GetProc(hModule, "TLPMX_findRsrc", "_TLPMX_findRsrc@8");
+            if (pFind == IntPtr.Zero) pFind = GetProc(hModule, "TLPM_findRsrc", "_TLPM_findRsrc@8");
+            if (pFind == IntPtr.Zero) throw new InvalidOperationException("findRsrc 导出未找到");
+            s.findRsrc = (FindRsrcDelegate)Marshal.GetDelegateForFunctionPointer(pFind, typeof(FindRsrcDelegate));
+            s.prefix = "TLPMX_";
+
+            IntPtr pName = GetProc(hModule, "TLPMX_getRsrcName", "_TLPMX_getRsrcName@12");
+            if (pName == IntPtr.Zero) { pName = GetProc(hModule, "TLPM_getRsrcName", "_TLPM_getRsrcName@12"); s.prefix = "TLPM_"; }
+            if (pName == IntPtr.Zero) throw new InvalidOperationException("getRsrcName 导出未找到");
+            s.getRsrcName = (GetRsrcNameDelegate)Marshal.GetDelegateForFunctionPointer(pName, typeof(GetRsrcNameDelegate));
+
+            IntPtr pInfo = GetProc(hModule, "TLPMX_getRsrcInfo", "_TLPMX_getRsrcInfo@24");
+            if (pInfo == IntPtr.Zero) pInfo = GetProc(hModule, "TLPM_getRsrcInfo", "_TLPM_getRsrcInfo@24");
+            if (pInfo == IntPtr.Zero) throw new InvalidOperationException("getRsrcInfo 导出未找到");
+            s.getRsrcInfo = (GetRsrcInfoDelegate)Marshal.GetDelegateForFunctionPointer(pInfo, typeof(GetRsrcInfoDelegate));
+
+            IntPtr pInit = GetProc(hModule, "TLPMX_init", "_TLPMX_init@16");
+            if (pInit == IntPtr.Zero) pInit = GetProc(hModule, "TLPM_init", "_TLPM_init@16");
+            if (pInit == IntPtr.Zero) throw new InvalidOperationException("init 导出未找到");
+            s.init = (InitDelegate)Marshal.GetDelegateForFunctionPointer(pInit, typeof(InitDelegate));
+
+            IntPtr pSensor = GetProc(hModule, "TLPMX_getSensorInfo", "_TLPMX_getSensorInfo@28");
+            if (pSensor == IntPtr.Zero) pSensor = GetProc(hModule, "TLPM_getSensorInfo", "_TLPM_getSensorInfo@28");
+            if (pSensor == IntPtr.Zero) throw new InvalidOperationException("getSensorInfo 导出未找到");
+            s.getSensorInfo = (GetSensorInfoDelegate)Marshal.GetDelegateForFunctionPointer(pSensor, typeof(GetSensorInfoDelegate));
+
+            IntPtr pClose = GetProc(hModule, "TLPMX_close", "_TLPMX_close@4");
+            if (pClose == IntPtr.Zero) pClose = GetProc(hModule, "TLPM_close", "_TLPM_close@4");
+            if (pClose == IntPtr.Zero) throw new InvalidOperationException("close 导出未找到");
+            s.close = (CloseDelegate)Marshal.GetDelegateForFunctionPointer(pClose, typeof(CloseDelegate));
+
+            s.getWavelength = ResolveOptional(hModule, "TLPMX_getWavelength", "_TLPMX_getWavelength@12", typeof(GetWavelengthDelegate)) as GetWavelengthDelegate;
+            s.getEnergyRange = ResolveOptional(hModule, "TLPMX_getEnergyRange", "_TLPMX_getEnergyRange@12", typeof(GetEnergyRangeDelegate)) as GetEnergyRangeDelegate;
+            s.getPowerRange = ResolveOptional(hModule, "TLPMX_getPowerRange", "_TLPMX_getPowerRange@12", typeof(GetPowerRangeDelegate)) as GetPowerRangeDelegate;
+            s.getPowerAutorange = ResolveOptional(hModule, "TLPMX_getPowerAutorange", "_TLPMX_getPowerAutorange@8", typeof(GetPowerAutorangeDelegate)) as GetPowerAutorangeDelegate;
+            s.getPeakThreshold = ResolveOptional(hModule, "TLPMX_getPeakThreshold", "_TLPMX_getPeakThreshold@12", typeof(GetPeakThresholdDelegate)) as GetPeakThresholdDelegate;
+            s.setWavelength = ResolveOptional(hModule, "TLPMX_setWavelength", "_TLPMX_setWavelength@12", typeof(SetWavelengthDelegate)) as SetWavelengthDelegate;
+            s.setEnergyRange = ResolveOptional(hModule, "TLPMX_setEnergyRange", "_TLPMX_setEnergyRange@12", typeof(SetEnergyRangeDelegate)) as SetEnergyRangeDelegate;
+            s.setPowerRange = ResolveOptional(hModule, "TLPMX_setPowerRange", "_TLPMX_setPowerRange@12", typeof(SetPowerRangeDelegate)) as SetPowerRangeDelegate;
+            s.setPowerAutoRange = ResolveOptional(hModule, "TLPMX_setPowerAutoRange", "_TLPMX_setPowerAutoRange@8", typeof(SetPowerAutoRangeDelegate)) as SetPowerAutoRangeDelegate;
+            if (s.setPowerAutoRange == null) s.setPowerAutoRange = ResolveOptional(hModule, "TLPMX_setPowerAutorange", "_TLPMX_setPowerAutorange@8", typeof(SetPowerAutoRangeDelegate)) as SetPowerAutoRangeDelegate;
+            s.setPeakThreshold = ResolveOptional(hModule, "TLPMX_setPeakThreshold", "_TLPMX_setPeakThreshold@12", typeof(SetPeakThresholdDelegate)) as SetPeakThresholdDelegate;
+            s.measEnergy = ResolveOptional(hModule, "TLPMX_measEnergy", "_TLPMX_measEnergy@8", typeof(MeasEnergyDelegate)) as MeasEnergyDelegate;
+            s.measPower = ResolveOptional(hModule, "TLPMX_measPower", "_TLPMX_measPower@8", typeof(MeasPowerDelegate)) as MeasPowerDelegate;
+            s.setTimeoutValue = ResolveOptional(hModule, "TLPMX_setTimeoutValue", "_TLPMX_setTimeoutValue@8", typeof(SetTimeoutValueDelegate)) as SetTimeoutValueDelegate;
+            return s;
+        }
+
+        private static int RunSession(string dllPath)
+        {
+            SessionState state = null;
+            var stdin = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8);
+            var stdout = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
+            try
+            {
+                try
+                {
+                    state = LoadSession(dllPath);
+                }
+                catch (Exception ex)
+                {
+                    stdout.WriteLine(SessionResp(null, false, ex.Message));
+                    return 1;
+                }
+                string line;
+                while ((line = stdin.ReadLine()) != null)
+                {
+                    if (line.Trim().Length == 0) continue;
+                    string resp;
+                    try { resp = DispatchSession(state, line); }
+                    catch (Exception ex) { resp = SessionResp(null, false, ex.Message); }
+                    stdout.WriteLine(resp);
+                }
+            }
+            finally
+            {
+                if (state != null) state.Close();
+                try { stdout.Flush(); } catch { }
+            }
+            return 0;
+        }
+
+        private static string SessionResp(string id, bool ok, object dataOrError)
+        {
+            string idPart = id == null ? "null" : "\"" + JsonEscape(id) + "\"";
+            if (ok) return "{\"id\":" + idPart + ",\"ok\":true,\"data\":" + SerializeObject(dataOrError as Dictionary<string, object>) + "}";
+            return "{\"id\":" + idPart + ",\"ok\":false,\"error\":\"" + JsonEscape(Convert.ToString(dataOrError, CultureInfo.InvariantCulture)) + "\"}";
+        }
+
+        private static string SessionOk(string id, Dictionary<string, object> data)
+        {
+            return SessionResp(id, true, data);
+        }
+
+        private static string SessionErr(string id, string error)
+        {
+            return SessionResp(id, false, error);
+        }
+
+        private static string DispatchSession(SessionState s, string line)
+        {
+            object reqObj;
+            try { reqObj = MiniJsonParseEntry(line); }
+            catch { return SessionResp(null, false, "非法 JSON 请求"); }
+            Dictionary<string, object> req = reqObj as Dictionary<string, object>;
+            if (req == null) return SessionResp(null, false, "请求必须为对象");
+            string id = AsStr(req, "id");
+            string cmd = AsStr(req, "cmd");
+            if (cmd == null) return SessionResp(id, false, "缺少 cmd 字段");
+            Dictionary<string, object> args = null;
+            object argsObj;
+            if (req.TryGetValue("args", out argsObj)) args = argsObj as Dictionary<string, object>;
+            switch (cmd)
+            {
+                case "ping":
+                    return SessionOk(id, new Dictionary<string, object> { { "pong", true }, { "arch", "x86" } });
+                case "open":
+                    return CmdOpen(s, id, args);
+                case "set_params":
+                    return CmdSetParams(s, id, args);
+                case "measure":
+                    return CmdMeasure(s, id, args);
+                case "close":
+                    return CmdClose(s, id, args);
+                default:
+                    return SessionErr(id, "未知命令：" + cmd);
+            }
+        }
+
+        private static string AsStr(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null) return null;
+            object v;
+            if (!dict.TryGetValue(key, out v) || v == null) return null;
+            return Convert.ToString(v, CultureInfo.InvariantCulture);
+        }
+
+        private static string CmdOpen(SessionState s, string id, Dictionary<string, object> args)
+        {
+            if (s.sessionOpen) s.Close();
+            uint count = 0;
+            int status = s.findRsrc(0, ref count);
+            if (status < 0) return SessionErr(id, "findRsrc 返回错误码 " + status);
+            string chosenName = null;
+            for (uint i = 0; i < count; i++)
+            {
+                IntPtr resourceBuf = AllocZeroed(ResourceBufSize);
+                try
+                {
+                    s.getRsrcName(0, i, resourceBuf);
+                    string resourceName = PtrToString(resourceBuf, ResourceBufSize);
+                    IntPtr modelBuf = AllocZeroed(InfoBufSize);
+                    IntPtr serialBuf = AllocZeroed(InfoBufSize);
+                    IntPtr mfgBuf = AllocZeroed(InfoBufSize);
+                    try
+                    {
+                        short avail = 0;
+                        s.getRsrcInfo(0, i, modelBuf, serialBuf, mfgBuf, ref avail);
+                        string modelName = PtrToString(modelBuf, InfoBufSize);
+                        string serialNumber = PtrToString(serialBuf, InfoBufSize);
+                        uint testSess = 0;
+                        int testInit = s.init(resourceBuf, 0, 0, ref testSess);
+                        if (testInit >= 0)
+                        {
+                            try { s.close(testSess); } catch { }
+                            chosenName = resourceName;
+                            s.modelName = modelName;
+                            s.serialNumber = serialNumber;
+                            break;
+                        }
+                    }
+                    finally { Marshal.FreeHGlobal(modelBuf); Marshal.FreeHGlobal(serialBuf); Marshal.FreeHGlobal(mfgBuf); }
+                }
+                finally { Marshal.FreeHGlobal(resourceBuf); }
+            }
+            if (chosenName == null) return SessionErr(id, "未找到可用设备（均被占用或初始化失败）");
+            IntPtr openBuf = AllocZeroed(ResourceBufSize);
+            byte[] bytes = Encoding.UTF8.GetBytes(chosenName);
+            for (int k = 0; k < bytes.Length && k < ResourceBufSize; k++) Marshal.WriteByte(openBuf, k, bytes[k]);
+            uint sess = 0;
+            int initStatus = s.init(openBuf, 0, 0, ref sess);
+            Marshal.FreeHGlobal(openBuf);
+            if (initStatus < 0) return SessionErr(id, "打开设备失败（0x" + ((uint)initStatus).ToString("X8") + "）");
+            s.session = sess;
+            s.sessionOpen = true;
+            if (s.setTimeoutValue != null) { try { s.setTimeoutValue(sess, SessionTimeoutMs); } catch { } }
+            s.resourceName = chosenName;
+            s.isAvailable = true;
+            try
+            {
+                IntPtr nameBuf = AllocZeroed(InfoBufSize);
+                IntPtr serialSBuf = AllocZeroed(InfoBufSize);
+                IntPtr msgBuf = AllocZeroed(InfoBufSize);
+                try
+                {
+                    short type = 0, subtype = 0, flags = 0;
+                    s.getSensorInfo(sess, nameBuf, serialSBuf, msgBuf, ref type, ref subtype, ref flags);
+                    s.sensorName = PtrToString(nameBuf, InfoBufSize);
+                    string sensorSerial = PtrToString(serialSBuf, InfoBufSize);
+                    s.sensorType = type;
+                    s.sensorTypeLabel = SensorTypeLabel(type, flags, s.sensorName);
+                    s.isEnergySensor = IsEnergySensor(type, flags, s.sensorName);
+                }
+                finally { Marshal.FreeHGlobal(nameBuf); Marshal.FreeHGlobal(serialSBuf); Marshal.FreeHGlobal(msgBuf); }
+            }
+            catch { }
+            s.hardware = ReadHardware(s);
+            return SessionOk(id, new Dictionary<string, object>
+            {
+                { "resource_name", s.resourceName },
+                { "model_name", s.modelName },
+                { "serial_number", s.serialNumber },
+                { "sensor_name", s.sensorName },
+                { "sensor_type", s.sensorType },
+                { "sensor_type_label", s.sensorTypeLabel },
+                { "is_energy_sensor", s.isEnergySensor },
+                { "hardware", s.hardware },
+                { "available", true },
+                { "in_use_by_other", false },
+            });
+        }
+
+        private static Dictionary<string, object> ReadHardware(SessionState s)
+        {
+            var hw = new Dictionary<string, object>();
+            uint sess = s.session;
+            try
+            {
+                if (s.getWavelength != null)
+                {
+                    double cur = 0, mn = 0, mx = 0;
+                    if (s.getWavelength(sess, 0, ref cur) >= 0) hw["wavelength_nm"] = cur;
+                    if (s.getWavelength(sess, 1, ref mn) >= 0) hw["wavelength_min_nm"] = mn;
+                    if (s.getWavelength(sess, 2, ref mx) >= 0) hw["wavelength_max_nm"] = mx;
+                }
+                if (s.getEnergyRange != null)
+                {
+                    double cur = 0, mn = 0, mx = 0;
+                    if (s.getEnergyRange(sess, 0, ref cur) >= 0) hw["measurement_mode"] = "energy";
+                    if (s.getEnergyRange(sess, 1, ref mn) >= 0) hw["range_unit"] = "J";
+                    if (s.getEnergyRange(sess, 2, ref mx) >= 0) hw["range_current"] = cur;
+                    if (s.getEnergyRange(sess, 3, ref mn) >= 0) hw["range_min"] = mn;
+                    if (s.getEnergyRange(sess, 4, ref mx) >= 0) hw["range_max"] = mx;
+                }
+                else if (s.getPowerRange != null)
+                {
+                    double cur = 0, mn = 0, mx = 0;
+                    if (s.getPowerRange(sess, 0, ref cur) >= 0) hw["measurement_mode"] = "power";
+                    if (s.getPowerRange(sess, 1, ref mn) >= 0) hw["range_unit"] = "W";
+                    if (s.getPowerRange(sess, 2, ref mx) >= 0) hw["range_current"] = cur;
+                    if (s.getPowerRange(sess, 3, ref mn) >= 0) hw["range_min"] = mn;
+                    if (s.getPowerRange(sess, 4, ref mx) >= 0) hw["range_max"] = mx;
+                }
+                if (s.getPowerAutorange != null)
+                {
+                    short autoR = 0;
+                    if (s.getPowerAutorange(sess, ref autoR) >= 0) hw["autorange"] = autoR != 0;
+                    else hw["autorange"] = null;
+                }
+                else hw["autorange"] = null;
+                if (s.getPeakThreshold != null)
+                {
+                    double cur = 0, mn = 0, mx = 0;
+                    if (s.getPeakThreshold(sess, 0, ref cur) >= 0) hw["trigger_threshold"] = cur;
+                    if (s.getPeakThreshold(sess, 1, ref mn) >= 0) hw["trigger_threshold_min"] = mn;
+                    if (s.getPeakThreshold(sess, 2, ref mx) >= 0) hw["trigger_threshold_max"] = mx;
+                }
+            }
+            catch { }
+            hw["sensor_name"] = s.sensorName;
+            hw["sensor_type"] = s.sensorType;
+            hw["is_energy_sensor"] = s.isEnergySensor;
+            return hw;
+        }
+
+        private static string CmdSetParams(SessionState s, string id, Dictionary<string, object> args)
+        {
+            if (!s.sessionOpen) return SessionErr(id, "尚未打开设备，请先 open");
+            var applied = new Dictionary<string, object>();
+            object wlRaw; double wl;
+            if (args != null && args.TryGetValue("wavelength_nm", out wlRaw) && wlRaw != null &&
+                double.TryParse(Convert.ToString(wlRaw, CultureInfo.InvariantCulture), out wl))
+            {
+                if (s.setWavelength == null) return SessionErr(id, "当前 DLL 未导出 setWavelength，无法设置波长");
+                int st = s.setWavelength(s.session, wl);
+                if (st < 0) return SessionErr(id, "设置波长失败（0x" + ((uint)st).ToString("X8") + "）");
+                applied["wavelength_nm"] = wl;
+            }
+            object rangeRaw;
+            if (args != null && args.TryGetValue("range_value", out rangeRaw) && rangeRaw != null)
+            {
+                string rangeStr = Convert.ToString(rangeRaw, CultureInfo.InvariantCulture);
+                double rangeVal;
+                if (rangeStr == "auto")
+                {
+                    if (s.setPowerAutoRange == null) return SessionErr(id, "当前 DLL 未导出 setPowerAutoRange，无法切换自动量程");
+                    int st = s.setPowerAutoRange(s.session, 1);
+                    if (st < 0) return SessionErr(id, "切换自动量程失败（0x" + ((uint)st).ToString("X8") + "）");
+                    applied["range_value"] = "auto";
+                }
+                else if (double.TryParse(rangeStr, NumberStyles.Any, CultureInfo.InvariantCulture, out rangeVal))
+                {
+                    bool energy = s.isEnergySensor;
+                    object modeRaw;
+                    if (args.TryGetValue("mode", out modeRaw) && Convert.ToString(modeRaw, CultureInfo.InvariantCulture) == "power") energy = false;
+                    if (energy)
+                    {
+                        if (s.setEnergyRange == null) return SessionErr(id, "当前 DLL 未导出 setEnergyRange，无法设置能量量程");
+                        int st = s.setEnergyRange(s.session, rangeVal);
+                        if (st < 0) return SessionErr(id, "设置能量量程失败（0x" + ((uint)st).ToString("X8") + "）");
+                    }
+                    else
+                    {
+                        if (s.setPowerRange == null) return SessionErr(id, "当前 DLL 未导出 setPowerRange，无法设置功率量程");
+                        int st = s.setPowerRange(s.session, rangeVal);
+                        if (st < 0) return SessionErr(id, "设置功率量程失败（0x" + ((uint)st).ToString("X8") + "）");
+                    }
+                    applied["range_value"] = rangeVal;
+                }
+                else return SessionErr(id, "range_value 必须为 \"auto\" 或正数");
+            }
+            object thrRaw; double thr;
+            if (args != null && args.TryGetValue("trigger_threshold", out thrRaw) && thrRaw != null &&
+                double.TryParse(Convert.ToString(thrRaw, CultureInfo.InvariantCulture), out thr))
+            {
+                if (s.setPeakThreshold == null) return SessionErr(id, "当前 DLL 未导出 setPeakThreshold，无法设置触发阈值");
+                int st = s.setPeakThreshold(s.session, thr);
+                if (st < 0) return SessionErr(id, "设置触发阈值失败（0x" + ((uint)st).ToString("X8") + "）");
+                applied["trigger_threshold"] = thr;
+            }
+            return SessionOk(id, applied);
+        }
+
+        private static string CmdMeasure(SessionState s, string id, Dictionary<string, object> args)
+        {
+            if (!s.sessionOpen) return SessionErr(id, "尚未打开设备，请先 open");
+            bool energy = true;
+            object modeRaw;
+            if (args != null && args.TryGetValue("mode", out modeRaw) && Convert.ToString(modeRaw, CultureInfo.InvariantCulture) == "power") energy = false;
+            string unit = energy ? "J" : "W";
+            double value = 0;
+            int status;
+            if (energy)
+            {
+                if (s.measEnergy == null) return SessionErr(id, "当前 DLL 未导出 measEnergy，无法测量能量");
+                status = s.measEnergy(s.session, ref value);
+            }
+            else
+            {
+                if (s.measPower == null) return SessionErr(id, "当前 DLL 未导出 measPower，无法测量功率");
+                status = s.measPower(s.session, ref value);
+            }
+            if (status == VIsaTimeout)
+            {
+                return SessionOk(id, new Dictionary<string, object> { { "value", null }, { "unit", unit }, { "timeout", true } });
+            }
+            if (status < 0 || double.IsNaN(value) || double.IsInfinity(value))
+            {
+                return SessionErr(id, "测量失败（0x" + ((uint)status).ToString("X8") + "）");
+            }
+            return SessionOk(id, new Dictionary<string, object> { { "value", value }, { "unit", unit }, { "timeout", false } });
+        }
+
+        private static string CmdClose(SessionState s, string id, Dictionary<string, object> args)
+        {
+            s.Close();
+            return SessionOk(id, new Dictionary<string, object> { { "closed", true } });
+        }
+
+        // ---------------- one-shot probe (unchanged) ----------------
 
         private static int Probe(string dllPath)
         {
@@ -196,13 +661,13 @@ namespace SimLIBS.EnergyMeterBridge
             InitDelegate init = null;
             GetSensorInfoDelegate getSensorInfo = null;
             CloseDelegate close = null;
-            var openSessions = new System.Collections.Generic.List<uint>();
-            var watchdog = new System.Threading.Timer(_ =>
+            var openSessions = new List<uint>();
+            var watchdog = new Timer(_ =>
             {
                 Console.WriteLine("{\"devices\":[],\"error\":\"probe watchdog timeout (6s) - forcing exit\"}");
                 Console.Out.Flush();
                 Environment.Exit(3);
-            }, null, 6000, System.Threading.Timeout.Infinite);
+            }, null, 6000, Timeout.Infinite);
             try
             {
                 string dir = Path.GetDirectoryName(dllPath);
@@ -218,32 +683,26 @@ namespace SimLIBS.EnergyMeterBridge
                     Console.WriteLine("{\"devices\":[],\"error\":\"LoadLibrary failed (Win32 " + err + "): " + JsonEscape(dllPath) + "\"}");
                     return 1;
                 }
-
                 IntPtr pFind = GetProc(hModule, "TLPMX_findRsrc", "_TLPMX_findRsrc@8");
                 if (pFind == IntPtr.Zero) pFind = GetProc(hModule, "TLPM_findRsrc", "_TLPM_findRsrc@8");
                 if (pFind == IntPtr.Zero) throw new InvalidOperationException("findRsrc export not found");
                 findRsrc = (FindRsrcDelegate)Marshal.GetDelegateForFunctionPointer(pFind, typeof(FindRsrcDelegate));
-
                 IntPtr pName = GetProc(hModule, "TLPMX_getRsrcName", "_TLPMX_getRsrcName@12");
                 if (pName == IntPtr.Zero) pName = GetProc(hModule, "TLPM_getRsrcName", "_TLPM_getRsrcName@12");
                 if (pName == IntPtr.Zero) throw new InvalidOperationException("getRsrcName export not found");
                 getRsrcName = (GetRsrcNameDelegate)Marshal.GetDelegateForFunctionPointer(pName, typeof(GetRsrcNameDelegate));
-
                 IntPtr pInfo = GetProc(hModule, "TLPMX_getRsrcInfo", "_TLPMX_getRsrcInfo@24");
                 if (pInfo == IntPtr.Zero) pInfo = GetProc(hModule, "TLPM_getRsrcInfo", "_TLPM_getRsrcInfo@24");
                 if (pInfo == IntPtr.Zero) throw new InvalidOperationException("getRsrcInfo export not found");
                 getRsrcInfo = (GetRsrcInfoDelegate)Marshal.GetDelegateForFunctionPointer(pInfo, typeof(GetRsrcInfoDelegate));
-
                 IntPtr pInit = GetProc(hModule, "TLPMX_init", "_TLPMX_init@16");
                 if (pInit == IntPtr.Zero) pInit = GetProc(hModule, "TLPM_init", "_TLPM_init@16");
                 if (pInit == IntPtr.Zero) throw new InvalidOperationException("init export not found");
                 init = (InitDelegate)Marshal.GetDelegateForFunctionPointer(pInit, typeof(InitDelegate));
-
                 IntPtr pSensor = GetProc(hModule, "TLPMX_getSensorInfo", "_TLPMX_getSensorInfo@28");
                 if (pSensor == IntPtr.Zero) pSensor = GetProc(hModule, "TLPM_getSensorInfo", "_TLPM_getSensorInfo@28");
                 if (pSensor == IntPtr.Zero) throw new InvalidOperationException("getSensorInfo export not found");
                 getSensorInfo = (GetSensorInfoDelegate)Marshal.GetDelegateForFunctionPointer(pSensor, typeof(GetSensorInfoDelegate));
-
                 IntPtr pClose = GetProc(hModule, "TLPMX_close", "_TLPMX_close@4");
                 if (pClose == IntPtr.Zero) pClose = GetProc(hModule, "TLPM_close", "_TLPM_close@4");
                 if (pClose == IntPtr.Zero) throw new InvalidOperationException("close export not found");
@@ -256,7 +715,6 @@ namespace SimLIBS.EnergyMeterBridge
                     Console.WriteLine("{\"devices\":[],\"error\":\"findRsrc returned error code " + status + "\"}");
                     return 1;
                 }
-
                 var devices = new StringBuilder();
                 for (uint i = 0; i < count; i++)
                 {
@@ -265,7 +723,6 @@ namespace SimLIBS.EnergyMeterBridge
                     {
                         getRsrcName(0, i, resourceBuf);
                         string resourceName = PtrToString(resourceBuf, ResourceBufSize);
-
                         IntPtr modelBuf = AllocZeroed(InfoBufSize);
                         IntPtr serialBuf = AllocZeroed(InfoBufSize);
                         IntPtr mfgBuf = AllocZeroed(InfoBufSize);
@@ -277,19 +734,16 @@ namespace SimLIBS.EnergyMeterBridge
                             string serialNumber = PtrToString(serialBuf, InfoBufSize);
                             string manufacturer = PtrToString(mfgBuf, InfoBufSize);
                             bool rsrcInfoAvailable = infoStatus >= 0 && available != 0;
-
-                            string sensorName = null;
-                            string sensorSerial = null;
+                            string sensorName = null, sensorSerial = null;
                             int sensorType = 0;
                             string sensorTypeLabel = null;
                             bool isEnergySensor = false;
-                            System.Collections.Generic.Dictionary<string, object> sensorHw = null;
+                            Dictionary<string, object> sensorHw = null;
                             bool isAvailable = false;
                             bool inUseByOther = true;
                             string statusLabel;
                             int initStatus = -1;
                             string initStatusHex = null;
-
                             uint session = 0;
                             bool sessionOpen = false;
                             initStatus = init(resourceBuf, 0, 0, ref session);
@@ -299,7 +753,7 @@ namespace SimLIBS.EnergyMeterBridge
                                 openSessions.Add(session);
                                 isAvailable = true;
                                 inUseByOther = false;
-                                statusLabel = "\u7a7a\u95f2\u53ef\u7528";
+                                statusLabel = "空闲可用";
                                 try
                                 {
                                     IntPtr nameBuf = AllocZeroed(InfoBufSize);
@@ -315,20 +769,15 @@ namespace SimLIBS.EnergyMeterBridge
                                         sensorTypeLabel = SensorTypeLabel(type, flags, sensorName);
                                         isEnergySensor = IsEnergySensor(type, flags, sensorName);
                                     }
-                                    finally
-                                    {
-                                        Marshal.FreeHGlobal(nameBuf);
-                                        Marshal.FreeHGlobal(serialSBuf);
-                                        Marshal.FreeHGlobal(msgBuf);
-                                    }
+                                    finally { Marshal.FreeHGlobal(nameBuf); Marshal.FreeHGlobal(serialSBuf); Marshal.FreeHGlobal(msgBuf); }
                                 }
                                 finally
                                 {
-                                    var hw = new System.Collections.Generic.Dictionary<string, object>();
+                                    var hw = new Dictionary<string, object>();
                                     try
                                     {
-                                        IntPtr pWl = GetProcOptional(hModule, "TLPMX_getWavelength", "_TLPMX_getWavelength@12");
-                                        if (pWl == IntPtr.Zero) pWl = GetProcOptional(hModule, "TLPM_getWavelength", "_TLPM_getWavelength@12");
+                                        IntPtr pWl = GetProc(hModule, "TLPMX_getWavelength", "_TLPMX_getWavelength@12");
+                                        if (pWl == IntPtr.Zero) pWl = GetProc(hModule, "TLPM_getWavelength", "_TLPM_getWavelength@12");
                                         if (pWl != IntPtr.Zero)
                                         {
                                             var wl = (GetWavelengthDelegate)Marshal.GetDelegateForFunctionPointer(pWl, typeof(GetWavelengthDelegate));
@@ -337,11 +786,10 @@ namespace SimLIBS.EnergyMeterBridge
                                             if (wl(session, 1, ref mn) >= 0) hw["wavelength_min_nm"] = mn;
                                             if (wl(session, 2, ref mx) >= 0) hw["wavelength_max_nm"] = mx;
                                         }
-
-                                        IntPtr pEr = GetProcOptional(hModule, "TLPMX_getEnergyRange", "_TLPMX_getEnergyRange@12");
-                                        if (pEr == IntPtr.Zero) pEr = GetProcOptional(hModule, "TLPM_getEnergyRange", "_TLPM_getEnergyRange@12");
-                                        IntPtr pPr = GetProcOptional(hModule, "TLPMX_getPowerRange", "_TLPMX_getPowerRange@12");
-                                        if (pPr == IntPtr.Zero) pPr = GetProcOptional(hModule, "TLPM_getPowerRange", "_TLPM_getPowerRange@12");
+                                        IntPtr pEr = GetProc(hModule, "TLPMX_getEnergyRange", "_TLPMX_getEnergyRange@12");
+                                        if (pEr == IntPtr.Zero) pEr = GetProc(hModule, "TLPM_getEnergyRange", "_TLPM_getEnergyRange@12");
+                                        IntPtr pPr = GetProc(hModule, "TLPMX_getPowerRange", "_TLPMX_getPowerRange@12");
+                                        if (pPr == IntPtr.Zero) pPr = GetProc(hModule, "TLPM_getPowerRange", "_TLPM_getPowerRange@12");
                                         if (pEr != IntPtr.Zero)
                                         {
                                             var er = (GetEnergyRangeDelegate)Marshal.GetDelegateForFunctionPointer(pEr, typeof(GetEnergyRangeDelegate));
@@ -362,8 +810,8 @@ namespace SimLIBS.EnergyMeterBridge
                                             if (pr(session, 3, ref mn) >= 0) hw["range_min"] = mn;
                                             if (pr(session, 4, ref mx) >= 0) hw["range_max"] = mx;
                                         }
-                                        IntPtr pAr = GetProcOptional(hModule, "TLPMX_getPowerAutorange", "_TLPMX_getPowerAutorange@8");
-                                        if (pAr == IntPtr.Zero) pAr = GetProcOptional(hModule, "TLPM_getPowerAutorange", "_TLPM_getPowerAutorange@8");
+                                        IntPtr pAr = GetProc(hModule, "TLPMX_getPowerAutorange", "_TLPMX_getPowerAutorange@8");
+                                        if (pAr == IntPtr.Zero) pAr = GetProc(hModule, "TLPM_getPowerAutorange", "_TLPM_getPowerAutorange@8");
                                         if (pAr != IntPtr.Zero)
                                         {
                                             var ar = (GetPowerAutorangeDelegate)Marshal.GetDelegateForFunctionPointer(pAr, typeof(GetPowerAutorangeDelegate));
@@ -371,13 +819,9 @@ namespace SimLIBS.EnergyMeterBridge
                                             if (ar(session, ref autoR) >= 0) hw["autorange"] = autoR != 0;
                                             else hw["autorange"] = null;
                                         }
-                                        else
-                                        {
-                                            hw["autorange"] = null;
-                                        }
-
-                                        IntPtr pPt = GetProcOptional(hModule, "TLPMX_getPeakThreshold", "_TLPMX_getPeakThreshold@12");
-                                        if (pPt == IntPtr.Zero) pPt = GetProcOptional(hModule, "TLPM_getPeakThreshold", "_TLPM_getPeakThreshold@12");
+                                        else hw["autorange"] = null;
+                                        IntPtr pPt = GetProc(hModule, "TLPMX_getPeakThreshold", "_TLPMX_getPeakThreshold@12");
+                                        if (pPt == IntPtr.Zero) pPt = GetProc(hModule, "TLPM_getPeakThreshold", "_TLPM_getPeakThreshold@12");
                                         if (pPt != IntPtr.Zero)
                                         {
                                             var pt = (GetPeakThresholdDelegate)Marshal.GetDelegateForFunctionPointer(pPt, typeof(GetPeakThresholdDelegate));
@@ -400,17 +844,10 @@ namespace SimLIBS.EnergyMeterBridge
                                 inUseByOther = !rsrcInfoAvailable || IsVisaBusyCode(initStatus);
                                 initStatusHex = "0x" + ((uint)initStatus).ToString("X8");
                                 statusLabel = inUseByOther
-                                    ? "\u88ab\u5176\u4ed6\u7a0b\u5e8f\u5360\u7528\uff08\u5982 Thorlabs OPM\uff0c" + initStatusHex + "\uff09"
-                                    : "\u521d\u59cb\u5316\u5931\u8d25\uff08" + initStatusHex + "\uff09";
+                                    ? "被其他程序占用（如 Thorlabs OPM，" + initStatusHex + "）"
+                                    : "初始化失败（" + initStatusHex + "）";
                             }
-
-                            if (sessionOpen)
-                            {
-                                try { close(session); } catch { }
-                                sessionOpen = false;
-                                openSessions.Remove(session);
-                            }
-
+                            if (sessionOpen) { try { close(session); } catch { } sessionOpen = false; openSessions.Remove(session); }
                             if (devices.Length > 0) devices.Append(',');
                             devices.Append("{\"resource_name\":\"" + JsonEscape(resourceName) + "\",");
                             devices.Append("\"model_name\":\"" + JsonEscape(modelName) + "\",");
@@ -430,17 +867,9 @@ namespace SimLIBS.EnergyMeterBridge
                             devices.Append("\"init_status_hex\":" + (initStatusHex == null ? "null" : "\"" + JsonEscape(initStatusHex) + "\"") + ",");
                             devices.Append("\"status_label\":\"" + JsonEscape(statusLabel) + "\"}");
                         }
-                        finally
-                        {
-                            Marshal.FreeHGlobal(modelBuf);
-                            Marshal.FreeHGlobal(serialBuf);
-                            Marshal.FreeHGlobal(mfgBuf);
-                        }
+                        finally { Marshal.FreeHGlobal(modelBuf); Marshal.FreeHGlobal(serialBuf); Marshal.FreeHGlobal(mfgBuf); }
                     }
-                    finally
-                    {
-                        Marshal.FreeHGlobal(resourceBuf);
-                    }
+                    finally { Marshal.FreeHGlobal(resourceBuf); }
                 }
                 Console.WriteLine("{\"devices\":[" + devices.ToString() + "],\"error\":null}");
                 return 0;
@@ -453,12 +882,145 @@ namespace SimLIBS.EnergyMeterBridge
             finally
             {
                 watchdog.Dispose();
-                foreach (uint s in openSessions)
-                {
-                    try { close(s); } catch { }
-                }
+                foreach (uint sess in openSessions) { try { close(sess); } catch { } }
                 Console.Out.Flush();
             }
         }
+
+        // ---------------- minimal JSON parser for session requests ----------------
+
+        private static string _src;
+        private static int _pos;
+
+        private static object MiniJsonParse(string text)
+        {
+            _src = text; _pos = 0;
+            SkipWs();
+            object value = ParseValue();
+            SkipWs();
+            if (_pos < _src.Length) throw new FormatException("JSON 尾部有多余字符");
+            return value;
+        }
+
+        private static void SkipWs()
+        {
+            while (_pos < _src.Length)
+            {
+                char c = _src[_pos];
+                if (c == 32 || c == 9 || c == 13 || c == 10) _pos++; else break;
+            }
+        }
+
+        private static object ParseValue()
+        {
+            SkipWs();
+            if (_pos >= _src.Length) throw new FormatException("JSON 不完整");
+            char c = _src[_pos];
+            if (c == 123) { _pos++; return ParseObject(); }
+            if (c == 91) { _pos++; return ParseArray(); }
+            if (c == 34) return ParseString();
+            if (_src.Length - _pos >= 4 && _src.Substring(_pos, 4) == "true") { _pos += 4; return true; }
+            if (_src.Length - _pos >= 5 && _src.Substring(_pos, 5) == "false") { _pos += 5; return false; }
+            if (_src.Length - _pos >= 4 && _src.Substring(_pos, 4) == "null") { _pos += 4; return null; }
+            return ParseNumber();
+        }
+
+        private static Dictionary<string, object> ParseObject()
+        {
+            var dict = new Dictionary<string, object>();
+            SkipWs();
+            if (_pos < _src.Length && _src[_pos] == 125) { _pos++; return dict; }
+            while (true)
+            {
+                SkipWs();
+                if (_pos >= _src.Length || _src[_pos] != 34) throw new FormatException("对象键必须为字符串");
+                string key = ParseString();
+                SkipWs();
+                if (_pos >= _src.Length || _src[_pos] != 58) throw new FormatException("缺少冒号");
+                _pos++;
+                object val = ParseValue();
+                dict[key] = val;
+                SkipWs();
+                if (_pos >= _src.Length) throw new FormatException("对象未闭合");
+                char c = _src[_pos];
+                if (c == 44) { _pos++; continue; }
+                if (c == 125) { _pos++; return dict; }
+                throw new FormatException("对象语法错误");
+            }
+        }
+
+        private static List<object> ParseArray()
+        {
+            var list = new List<object>();
+            SkipWs();
+            if (_pos < _src.Length && _src[_pos] == 93) { _pos++; return list; }
+            while (true)
+            {
+                list.Add(ParseValue());
+                SkipWs();
+                if (_pos >= _src.Length) throw new FormatException("数组未闭合");
+                char c = _src[_pos];
+                if (c == 44) { _pos++; continue; }
+                if (c == 93) { _pos++; return list; }
+                throw new FormatException("数组语法错误");
+            }
+        }
+
+        private static string ParseString()
+        {
+            if (_pos >= _src.Length || _src[_pos] != 34) throw new FormatException("字符串未以引号开始");
+            _pos++;
+            var sb = new StringBuilder();
+            while (_pos < _src.Length)
+            {
+                char c = _src[_pos];
+                if (c == 34) { _pos++; return sb.ToString(); }
+                if (c == 92)
+                {
+                    _pos++;
+                    if (_pos >= _src.Length) throw new FormatException("非法转义");
+                    char e = _src[_pos];
+                    if (e == 34) sb.Append((char)34);
+                    else if (e == 92) sb.Append((char)92);
+                    else if (e == 98) sb.Append((char)8);
+                    else if (e == 102) sb.Append((char)12);
+                    else if (e == 110) sb.Append((char)10);
+                    else if (e == 114) sb.Append((char)13);
+                    else if (e == 116) sb.Append((char)9);
+                    else if (e == 117)
+                    {
+                        if (_pos + 4 >= _src.Length) throw new FormatException("\\u 转义不完整");
+                        int code = Convert.ToInt32(_src.Substring(_pos + 1, 4), 16);
+                        sb.Append((char)code);
+                        _pos += 4;
+                    }
+                    else throw new FormatException("非法转义");
+                    _pos++;
+                    continue;
+                }
+                sb.Append(c);
+                _pos++;
+            }
+            throw new FormatException("字符串未闭合");
+        }
+
+        private static object ParseNumber()
+        {
+            int start = _pos;
+            while (_pos < _src.Length)
+            {
+                char c = _src[_pos];
+                if ((c >= 48 && c <= 57) || c == 45 || c == 43 || c == 46 || c == 69 || c == 101 || c == 65 || c == 97) _pos++;
+                else break;
+            }
+            if (_pos == start) throw new FormatException("JSON 语法错误");
+            string num = _src.Substring(start, _pos - start);
+            double d;
+            if (double.TryParse(num, NumberStyles.Any, CultureInfo.InvariantCulture, out d)) return d;
+            throw new FormatException("数字格式错误");
+        }
+
+        // expose parse for DispatchSession
+        private static object MiniJsonParseEntry(string text) { return MiniJsonParse(text); }
     }
 }

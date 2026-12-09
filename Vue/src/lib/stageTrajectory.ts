@@ -1,6 +1,5 @@
 // 位移平台轨迹屏共用几何模块：轨迹点 → 屏幕视口的纯函数映射。
-// 屏幕坐标系为正向映射：X 向右递增，Y 向下递增，
-// 因此轨迹起点 (0, 0) 严格位于轨迹（或边界框）的左上角。
+// 屏幕坐标系与实验室真机正前方视角一致：起点 (0, 0) 位于右上角，+X 向左递增，+Y 向下递增，(40, 40) 位于左下角。
 
 export type PatternId = 'serpentine' | 'line-x' | 'line-y' | 'rect'
 export type LineMode = 'single' | 'round'
@@ -28,8 +27,8 @@ export const SCREEN_VIEW_BOX = '0 0 300 132'
 // 安全内容区：顶部为 HUD 与边界标注留避让空间，绝不压住左上角起点与 0, 0 标签。
 const PAD_LEFT = 24
 const PAD_RIGHT = 24
-const PAD_TOP = 28
-const PAD_BOTTOM = 20
+const PAD_TOP = 30
+const PAD_BOTTOM = 22
 
 /**
  * 把以 runOrigin 为原点的轨迹点、实时位置与标定边界统一映射进屏幕视口。
@@ -71,9 +70,9 @@ export function computeScreenGeometry(
   const centerY = (minY + maxY) / 2
   const innerCenterX = PAD_LEFT + innerW / 2
   const innerCenterY = PAD_TOP + innerH / 2
-  // 正向屏幕坐标映射：X 向右递增，Y 向下递增（不再取负号）。
+  // 屏幕坐标映射：X 向左递增（真机视角），Y 向下递增。
   const mapPoint = (x: number, y: number): [number, number] => [
-    innerCenterX + (x - centerX) * scale,
+    innerCenterX - (x - centerX) * scale,
     innerCenterY + (y - centerY) * scale,
   ]
   return {

@@ -25,6 +25,7 @@ export const watchState = reactive({
   lastFile: '',
   lastImportedAt: null as number | null,
   lastError: '',
+  latestSpectrum: null as { file: string; wavelengths: number[]; intensities: number[]; importedAt: number } | null,
   mode: 'append' as 'append' | 'replace',
   autoNavigate: true,
   keepView: true,
@@ -131,6 +132,16 @@ export async function importLatestFromWatch() {
 
 function handleIncomingSpectrum(payload: { info: ImportInfo; measurement: Measurement; selection: Selection }) {
   ingestWatchedSpectrum(payload.info, payload.measurement, payload.selection, { mode: watchState.mode, keepView: watchState.keepView })
+  // 从 measurement 提取真实波长/强度数组，供工作台右侧光谱画布实时渲染热目录最新谱图
+  const m = payload.measurement
+  if (m && Array.isArray(m.xs) && Array.isArray(m.curves) && m.curves.length > 0 && Array.isArray(m.curves[0].ys)) {
+    watchState.latestSpectrum = {
+      file: payload.info.name || payload.info.document || '',
+      wavelengths: m.xs,
+      intensities: m.curves[0].ys,
+      importedAt: Date.now(),
+    }
+  }
   if (watchState.autoNavigate) page.value = 'spectrum-browser'
 }
 

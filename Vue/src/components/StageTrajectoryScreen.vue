@@ -87,8 +87,10 @@ const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
     <svg class="screen-art" :viewBox="SCREEN_VIEW_BOX" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
       <g v-if="boundsRect" class="bounds" :class="{ 'is-out-of-range': boundsViolation }">
         <rect :x="boundsRect.x" :y="boundsRect.y" :width="boundsRect.w" :height="boundsRect.h" />
-        <text class="bounds-label" :x="boundsRect.x" :y="boundsRect.y - 3" text-anchor="start">{{ boundsLabelMinText }}</text>
-        <text class="bounds-label" :x="boundsRect.x + boundsRect.w" :y="boundsRect.y + boundsRect.h + 10" text-anchor="end">{{ boundsLabelMax }}</text>
+        <text class="bounds-label" :x="boundsRect.x + boundsRect.w" :y="boundsRect.y - 3" text-anchor="end">{{ boundsLabelMinText }}</text>
+        <text class="bounds-label" :x="boundsRect.x" :y="boundsRect.y + boundsRect.h + 11" text-anchor="start">{{ boundsLabelMax }}</text>
+        <text class="bounds-axis-hint" :x="boundsRect.x + boundsRect.w / 2" :y="boundsRect.y - 8" text-anchor="middle">← +X</text>
+        <text class="bounds-axis-hint" :x="boundsRect.x + boundsRect.w + 16" :y="boundsRect.y + boundsRect.h / 2" text-anchor="start">↓ +Y</text>
       </g>
       <path v-if="screenPath" class="trace" :class="{ 'is-out-of-range': trajectoryViolation }" :d="screenPath" />
       <path v-if="arrowEnd" class="trace-arrow" :d="arrowEnd" />
@@ -109,7 +111,7 @@ const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
       <span>{{ calibrationStage || '正在标定...' }}</span>
     </div>
     <span v-else class="hud hud-tr" :data-tone="runState.tone">{{ runState.text }}</span>
-    <span class="hud hud-bl" :title="patternNote">{{ screenRange }}</span>
+    <span class="hud hud-br" :title="patternNote">{{ screenRange }}</span>
   </div>
 </template>
 
@@ -182,9 +184,10 @@ const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
   background: color-mix(in srgb, var(--muted) 10%, var(--panel));
   color: var(--muted);
 }
-.hud-bl { bottom: 6px; left: 11px; font-family: var(--font-ui); font-variant-numeric: tabular-nums; white-space: nowrap }
+.hud-br { bottom: 6px; right: 11px; font-family: var(--font-ui); font-variant-numeric: tabular-nums; white-space: nowrap }
 .bounds rect { fill: color-mix(in srgb, var(--bad) 5%, transparent); stroke: var(--bad); stroke-width: 1.4; stroke-dasharray: 5 3 }
 .bounds text { fill: var(--bad); font-weight: 600; font-size: 10.5px; font-family: var(--font-ui); font-variant-numeric: tabular-nums }
+.bounds-axis-hint { fill: color-mix(in srgb, var(--bad) 40%, transparent); font-weight: 500; font-size: 9px; font-family: var(--font-ui); font-variant-numeric: tabular-nums }
 .bounds.is-out-of-range rect { fill: color-mix(in srgb, var(--bad) 14%, transparent); stroke: var(--bad); stroke-width: 1.9; stroke-dasharray: none }
 .bounds.is-out-of-range text { fill: var(--bad) }
 .trace.is-out-of-range { stroke: var(--bad); filter: drop-shadow(0 0 3px color-mix(in srgb, var(--bad) 53%, transparent)) }

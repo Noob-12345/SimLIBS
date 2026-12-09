@@ -8,9 +8,15 @@ import sys
 import tempfile
 import threading
 import unittest
+import importlib.util
+import http.client
+import queue
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from http.server import ThreadingHTTPServer
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -655,6 +661,254 @@ class BridgeExeTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         self.assertTrue(payload['pong'])
         self.assertEqual(payload['arch'], 'x86')
+
+
+class RecordingClient(em.MockEnergyMeterClient):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.calls = []
+
+    def request(self, cmd, args=None, timeout=None):
+        self.calls.append((cmd, args))
+        return super().request(cmd, args, timeout)
+
+
+def _wait_for(manager, key, value, timeout=4.0):
+    import time as _time
+    deadline = _time.time() + timeout
+    while _time.time() < deadline:
+        if manager.status().get(key) == value:
+            return True
+        _time.sleep(0.02)
+    return False
+
+
+class EnergyMeterManagerTests(unittest.TestCase):
+    def _manager(self, pulses=None, **info):
+        client = RecordingClient(pulses=pulses, open_info=info)
+        manager = em.EnergyMeterManager(client_factory=lambda dll, arch: client)
+        return manager, client
+
+    def test_start_collects_stats_and_history(self):
+        manager, client = self._manager(pulses=[1.0, 2.0, 4.0])
+        manager.start()
+        self.assertTrue(_wait_for(manager, 'shot_count', 3))
+        manager.pause()
+        status = manager.status()
+        self.assertEqual(status['shot_count'], 3)
+        self.assertAlmostEqual(status['mean'], 7.0 / 3.0)
+        self.assertEqual(status['min_value'], 1.0)
+        self.assertEqual(status['max_value'], 4.0)
+        self.assertEqual(len(status['history']), 3)
+        self.assertAlmostEqual(status['rsd_percent'], 65.4653671, places=3)
+        self.assertEqual(status['mode'], 'energy')
+        self.assertEqual(status['unit'], 'J')
+        manager.stop()
+
+    def test_timeout_is_normal_wait_not_error(self):
+        manager, client = self._manager(pulses=[])
+        manager.start()
+        self.assertTrue(_wait_for(manager, 'waiting_pulse', True))
+        status = manager.status()
+        self.assertEqual(status['shot_count'], 0)
+        self.assertIsNone(status['last_value'])
+        self.assertIsNone(status['last_error'])
+        manager.stop()
+
+    def test_pause_preserves_stats(self):
+        manager, client = self._manager(pulses=[1.0, 2.0, 3.0])
+        manager.start()
+        self.assertTrue(_wait_for(manager, 'shot_count', 3))
+        manager.pause()
+        status = manager.status()
+        self.assertTrue(status['paused'])
+        self.assertFalse(status['monitoring'])
+        self.assertEqual(status['shot_count'], 3)
+        self.assertEqual(status['mean'], 2.0)
+        manager.stop()
+
+    def test_clear_resets_stats(self):
+        manager, client = self._manager(pulses=[1.0, 2.0, 3.0])
+        manager.start()
+        self.assertTrue(_wait_for(manager, 'shot_count', 3))
+        manager.clear()
+        status = manager.status()
+        self.assertEqual(status['shot_count'], 0)
+        self.assertIsNone(status['mean'])
+        self.assertIsNone(status['rsd_percent'])
+        self.assertIsNone(status['last_value'])
+        self.assertEqual(status['history'], [])
+        manager.stop()
+
+    def test_update_params_validation_and_push(self):
+        manager, client = self._manager(pulses=[])
+        manager.start()
+        with self.assertRaises(em.EnergyMeterError):
+            manager.update_params(wavelength_nm=-1)
+        with self.assertRaises(em.EnergyMeterError):
+            manager.update_params(wavelength_nm='abc')
+        with self.assertRaises(em.EnergyMeterError):
+            manager.update_params(range_value=0)
+        with self.assertRaises(em.EnergyMeterError):
+            manager.update_params(range_value='bogus')
+        with self.assertRaises(em.EnergyMeterError):
+            manager.update_params(trigger_threshold=0)
+        with self.assertRaises(em.EnergyMeterError):
+            manager.update_params(trigger_threshold=101)
+        manager.update_params(wavelength_nm=1064, range_value='auto', trigger_threshold=5.0)
+        status = manager.status()
+        self.assertEqual(status['wavelength_nm'], 1064)
+        self.assertEqual(status['range_value'], 'auto')
+        self.assertEqual(status['trigger_threshold'], 5.0)
+        pushed = [args for cmd, args in client.calls if cmd == 'set_params']
+        self.assertTrue(any('wavelength_nm' in a for a in pushed))
+        manager.stop()
+
+    def test_stop_releases_session(self):
+        manager, client = self._manager(pulses=[1.0, 2.0])
+        manager.start()
+        self.assertTrue(_wait_for(manager, 'shot_count', 2))
+        manager.stop()
+        status = manager.status()
+        self.assertFalse(status['connected'])
+        self.assertFalse(status['monitoring'])
+        self.assertFalse(status['paused'])
+        self.assertTrue(any(cmd == 'close' for cmd, _ in client.calls))
+
+    def test_subscribe_sse_and_shutdown_sentinel(self):
+        manager, client = self._manager(pulses=[1.0, 2.0])
+        q = manager.subscribe()
+        manager.start()
+        self.assertTrue(_wait_for(manager, 'shot_count', 2))
+        got = q.get(timeout=3)
+        self.assertIn('connected', got)
+        manager.shutdown()
+        import queue as _q
+        sentinel = None
+        deadline = __import__('time').time() + 3
+        while __import__('time').time() < deadline:
+            try:
+                item = q.get(timeout=0.5)
+            except _q.Empty:
+                continue
+            if item is em.ENERGYMETER_CLOSE_SENTINEL:
+                sentinel = item
+                break
+        self.assertIs(sentinel, em.ENERGYMETER_CLOSE_SENTINEL)
+
+    def test_probe_no_conflict_when_manager_connected(self):
+        manager, client = self._manager(pulses=[1.0, 2.0])
+        manager.start()
+        self.assertTrue(_wait_for(manager, 'shot_count', 2))
+        with patch.object(em, 'ENERGYMETER_MANAGER', manager):
+            with patch.object(em, 'run_thorlabs_probe_subprocess') as run_probe:
+                result = em.probe_thorlabs_energymeter()
+        run_probe.assert_not_called()
+        self.assertEqual(result['state'], 'ok')
+        self.assertTrue(result['ready'])
+        self.assertEqual(len(result['devices']), 1)
+        self.assertIn('presets', result)
+        manager.stop()
+
+
+# ---------------- energymeter HTTP route / SSE integration ----------------
+
+
+class _StubApiError(Exception):
+    def __init__(self, status, message, code):
+        self.status = status
+        self.message = message
+        self.code = code
+
+
+class EnergymeterHttpTests(unittest.TestCase):
+    """能量计 HTTP 路由：status/start/pause/clear/params/stop + SSE 首帧 + 401。"""
+
+    def setUp(self):
+        os.environ['SIMLIBS_SESSION_TOKEN'] = 'energymeter-http-test-token'
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        backend = MagicMock()
+        backend.engine_status.return_value = {'local': {'ready': True, 'elements': [],
+                                                         'csv_count': 0, 'root': 'x',
+                                                         'issues': {}, 'error': None}}
+        backend.get_settings.return_value = {'python': ''}
+        stub_api = MagicMock()
+        stub_real = MagicMock()
+        stub_real.RealBackend.return_value = backend
+        sys.modules['backend_api'] = stub_api
+        sys.modules['real_backend'] = stub_real
+        stub_api.ApiError = _StubApiError
+        self.addCleanup(lambda: sys.modules.pop('backend_api', None))
+        self.addCleanup(lambda: sys.modules.pop('real_backend', None))
+        spec = importlib.util.spec_from_file_location('energymeter_http_server', ROOT / 'web' / 'server.py')
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.mgr = em.EnergyMeterManager(
+            client_factory=lambda dll, arch: em.MockEnergyMeterClient(pulses=[1.0, 2.0]))
+        self._mgr_patch = patch.object(self.module, 'ENERGYMETER_MANAGER', self.mgr)
+        self._mgr_patch.start()
+        self.addCleanup(self._mgr_patch.stop)
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), self.module.Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = f'http://127.0.0.1:{self.server.server_port}'
+
+    def request(self, method, path, payload=None):
+        data = json.dumps(payload).encode('utf-8') if payload is not None else None
+        request = Request(self.url + path, data=data, method=method,
+                          headers={'X-SimLIBS-Token': 'energymeter-http-test-token'})
+        with urlopen(request, timeout=15) as response:
+            return response.status, json.loads(response.read().decode('utf-8'))
+
+    def test_status_start_pause_clear_params_stop(self):
+        status, body = self.request('GET', '/api/experiment/energymeter/status')
+        self.assertEqual(status, 200)
+        self.assertFalse(body['connected'])
+        status, body = self.request('POST', '/api/experiment/energymeter/start', {})
+        self.assertEqual(status, 200)
+        deadline = __import__('time').time() + 5
+        while __import__('time').time() < deadline and self.mgr.status()['shot_count'] < 2:
+            __import__('time').sleep(0.02)
+        status, body = self.request('POST', '/api/experiment/energymeter/pause', {})
+        self.assertEqual(status, 200)
+        self.assertTrue(body['paused'])
+        status, body = self.request('POST', '/api/experiment/energymeter/clear', {})
+        self.assertEqual(status, 200)
+        self.assertEqual(body['shot_count'], 0)
+        status, body = self.request('POST', '/api/experiment/energymeter/params',
+                                    {'wavelength_nm': 1064, 'range_value': 'auto', 'trigger_threshold': 5.0})
+        self.assertEqual(status, 200)
+        self.assertEqual(body['wavelength_nm'], 1064)
+        self.assertEqual(body['range_value'], 'auto')
+        self.assertEqual(body['trigger_threshold'], 5.0)
+        status, body = self.request('POST', '/api/experiment/energymeter/stop', {})
+        self.assertEqual(status, 200)
+        self.assertFalse(body['connected'])
+
+    def test_sse_first_frame_and_401(self):
+        conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=10)
+        conn.request('GET', '/api/experiment/energymeter/stream',
+                     headers={'X-SimLIBS-Token': 'energymeter-http-test-token'})
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertIn('text/event-stream', response.getheader('Content-Type'))
+        buf = b''
+        while b'data:' not in buf and len(buf) < 4096:
+            line = response.readline()
+            if not line:
+                break
+            buf += line
+        self.assertIn(b'data:', buf)
+        self.assertIn(b'"type"', buf)
+        self.assertIn(b'"status"', buf)
+        conn.close()
+        request = Request(self.url + '/api/experiment/energymeter/status')
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(request, timeout=10)
+        self.assertEqual(ctx.exception.code, 401)
 
 
 if __name__ == '__main__':

@@ -23,3 +23,7 @@ __pycache__/
 # ---------- 编辑器 / 系统 ----------
 .DS_Store
 Thumbs.db
+
+# ---------- C# 桥接构建产物 ----------
+Vue/spectrometer-bridge-avantes/bin/
+Vue/spectrometer-bridge-avantes/obj/

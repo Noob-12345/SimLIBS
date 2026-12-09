@@ -356,9 +356,6 @@ onMounted(() => {
         </div>
       </div>
 
-      <p v-if="state.error" class="error-text" role="alert">{{ state.error }}</p>
-      <p v-if="state.notice" class="hint" role="status">{{ state.notice }}</p>
-
         <div
           :ref="(el) => resize.bindColContainer(el as HTMLElement | null)"
           class="workbench-grid"

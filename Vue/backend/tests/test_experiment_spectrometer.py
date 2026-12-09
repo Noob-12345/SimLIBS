@@ -27,6 +27,8 @@ from simlibs_ui import experiment_spectrometer as es
 from simlibs_ui.experiment_spectrometer import (
     AvsIdentityType, SpectrometerConfig, read_pe_machine, resolve_avantes_dll,
     probe_avaspec_dll_inprocess, probe_avantes_spectrometer, run_avantes_probe_subprocess,
+    SpectrometerManager, SpectrometerError, MockSpectrometerClient,
+    AvantesSessionClient, SPECTROMETER_MANAGER, SPECTROMETER_CLOSE_SENTINEL,
 )
 
 
@@ -601,3 +603,378 @@ class ConfigRouteTests(unittest.TestCase):
                     pass
         except Exception:
             raise
+
+
+class _FakeBrowserStore:
+    def __init__(self):
+        self.ingested = []
+
+    def ingest_bytes(self, filename, csv_bytes):
+        self.ingested.append((filename, bytes(csv_bytes)))
+        return {'file': filename, 'size': len(csv_bytes)}
+
+
+class SpectrometerAcquireHttpTests(unittest.TestCase):
+    """光谱采集 HTTP 路由：status/connect/dark/measure/stop/send-to-browser/stream。"""
+
+    def setUp(self):
+        os.environ['SIMLIBS_SESSION_TOKEN'] = 'spectrometer-acquire-test-token'
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        backend = MagicMock()
+        backend.engine_status.return_value = {'local': {'ready': True, 'elements': [],
+                                                         'csv_count': 0, 'root': 'x',
+                                                         'issues': {}, 'error': None}}
+        backend.get_settings.return_value = {'python': ''}
+        stub_api = MagicMock()
+        stub_real = MagicMock()
+        stub_real.RealBackend.return_value = backend
+        sys.modules['backend_api'] = stub_api
+        sys.modules['real_backend'] = stub_real
+        stub_api.ApiError = _StubApiError
+        self.addCleanup(lambda: sys.modules.pop('backend_api', None))
+        self.addCleanup(lambda: sys.modules.pop('real_backend', None))
+        spec = importlib.util.spec_from_file_location('spectrometer_acquire_server', ROOT / 'web' / 'server.py')
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.client = MockSpectrometerClient(num_pixels=16)
+        self.mgr = SpectrometerManager(client_factory=lambda: self.client)
+        self._mgr_patch = patch.object(self.module, 'SPECTROMETER_MANAGER', self.mgr)
+        self._mgr_patch.start()
+        self.addCleanup(self._mgr_patch.stop)
+        self.store = _FakeBrowserStore()
+        self._store_patch = patch.object(self.module, 'SPECTRUM_BROWSER', self.store)
+        self._store_patch.start()
+        self.addCleanup(self._store_patch.stop)
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), self.module.Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = f'http://127.0.0.1:{self.server.server_port}'
+
+    def request(self, method, path, payload=None):
+        data = json.dumps(payload).encode('utf-8') if payload is not None else None
+        request = Request(self.url + path, data=data, method=method,
+                          headers={'X-SimLIBS-Token': 'spectrometer-acquire-test-token'})
+        with urlopen(request, timeout=15) as response:
+            return response.status, json.loads(response.read().decode('utf-8'))
+
+    def test_status_and_connect(self):
+        status, body = self.request('GET', '/api/experiment/spectrometer/status')
+        self.assertEqual(status, 200)
+        self.assertFalse(body['connected'])
+        status, body = self.request('POST', '/api/experiment/spectrometer/connect', {})
+        self.assertEqual(status, 200)
+        self.assertTrue(body['connected'])
+        self.assertEqual(body['num_pixels'], 16)
+        status, body = self.request('GET', '/api/experiment/spectrometer/status')
+        self.assertTrue(body['connected'])
+
+    def test_dark_then_single_measure_and_send_to_browser(self):
+        status, body = self.request('POST', '/api/experiment/spectrometer/dark',
+                                    {'integration_time_ms': 2, 'averages': 1})
+        self.assertEqual(status, 200)
+        self.assertTrue(body['has_dark'])
+        status, body = self.request('POST', '/api/experiment/spectrometer/measure', {
+            'mode': 'single', 'integration_time_ms': 1, 'subtract_dark': True,
+        })
+        self.assertEqual(status, 200)
+        for _ in range(200):
+            if not self.mgr.acquiring:
+                break
+            time.sleep(0.02)
+        status, body = self.request('GET', '/api/experiment/spectrometer/status')
+        self.assertEqual(body['frames_acquired'], 1)
+        self.assertEqual(len(body['intensities']), 16)
+        status, body = self.request('POST', '/api/experiment/spectrometer/send-to-browser',
+                                    {'name': 'spec-http.csv'})
+        self.assertEqual(status, 200)
+        self.assertEqual(body['file'], 'spec-http.csv')
+        self.assertEqual(len(self.store.ingested), 1)
+
+    def test_measure_validation_returns_400(self):
+        request = Request(self.url + '/api/experiment/spectrometer/measure',
+                          data=json.dumps({'mode': 'bogus'}).encode('utf-8'), method='POST',
+                          headers={'X-SimLIBS-Token': 'spectrometer-acquire-test-token'})
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(request, timeout=10)
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_sse_stream_first_frame(self):
+        import http.client
+        conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=10)
+        conn.request('GET', '/api/experiment/spectrometer/stream',
+                     headers={'X-SimLIBS-Token': 'spectrometer-acquire-test-token'})
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertIn('text/event-stream', response.getheader('Content-Type'))
+        buf = b''
+        while b'data:' not in buf and len(buf) < 4096:
+            line = response.readline()
+            if not line:
+                break
+            buf += line
+        self.assertIn(b'data:', buf)
+        self.assertIn(b'"connected"', buf)
+        conn.close()
+
+    def test_disconnect_and_stop_return_full_status(self):
+        status, body = self.request('POST', '/api/experiment/spectrometer/connect', {})
+        self.assertEqual(status, 200)
+        self.assertTrue(body['connected'])
+        status, body = self.request('POST', '/api/experiment/spectrometer/disconnect', {})
+        self.assertEqual(status, 200)
+        self.assertIsInstance(body, dict)
+        self.assertFalse(body['connected'])
+        self.assertIn('num_pixels', body)
+        status, body = self.request('POST', '/api/experiment/spectrometer/stop', {})
+        self.assertEqual(status, 200)
+        self.assertIsInstance(body, dict)
+
+
+class _ScriptedClient(MockSpectrometerClient):
+    """可控帧序列的 Mock 客户端（饱和/自定义计数）。"""
+
+    def __init__(self, frames=None, **kwargs):
+        super().__init__(**kwargs)
+        self._script = list(frames or [])
+        self.calls = []
+
+    def start_scan(self, **kwargs):
+        self.calls.append(('start_scan', kwargs))
+        return super().start_scan(**kwargs)
+
+    def stop_scan(self):
+        self.calls.append(('stop_scan',))
+        return {'stopped': True}
+
+    def poll_scan(self):
+        self.calls.append(('poll_scan',))
+        if not self._script:
+            return {'ready': False}
+        frame = self._script.pop(0)
+        return {'ready': True, 'intensities': frame, 'timestamp_label': len(self.calls)}
+
+
+class BridgeSessionProtocolTests(unittest.TestCase):
+    """桥接 EXE --ping / --session 协议回归（meas_config_bytes==41）。"""
+
+    EXE = ROOT / 'spectrometer_bridge' / 'SimLIBS.AvantesBridge.exe'
+
+    def test_exe_ping_meas_config_41(self):
+        out = subprocess.run([str(self.EXE), '--ping'], capture_output=True, timeout=10)
+        self.assertEqual(out.returncode, 0)
+        payload = json.loads(out.stdout.decode('utf-8'))
+        self.assertTrue(payload['pong'])
+        self.assertEqual(payload['arch'], 'x86')
+        self.assertEqual(payload['meas_config_bytes'], 41)
+
+    def _session_exe(self, dll):
+        proc = subprocess.Popen(
+            [str(self.EXE), '--session', str(dll)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, encoding='utf-8', bufsize=1)
+        return proc
+
+    def test_session_ping_meas_config_41(self):
+        proc = self._session_exe(ROOT / 'missing.dll')
+        try:
+            proc.stdin.write(json.dumps({'id': 's1', 'cmd': 'ping'}) + '\n')
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            payload = json.loads(line)
+            self.assertEqual(payload['id'], 's1')
+            self.assertTrue(payload['ok'])
+            self.assertEqual(payload['data']['meas_config_bytes'], 41)
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+
+    def test_session_stop_scan_unconnected(self):
+        proc = self._session_exe(ROOT / 'missing.dll')
+        try:
+            proc.stdin.write(json.dumps({'id': 's2', 'cmd': 'stop_scan'}) + '\n')
+            proc.stdin.flush()
+            payload = json.loads(proc.stdout.readline())
+            self.assertTrue(payload['ok'])
+            self.assertTrue(payload['data']['stopped'])
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+
+    def test_session_unknown_command(self):
+        proc = self._session_exe(ROOT / 'missing.dll')
+        try:
+            proc.stdin.write(json.dumps({'id': 's3', 'cmd': 'nope'}) + '\n')
+            proc.stdin.flush()
+            payload = json.loads(proc.stdout.readline())
+            self.assertFalse(payload['ok'])
+            self.assertIn('未知命令', payload['error'])
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+
+
+class _FakeBrowserStore:
+    """模拟 BrowserStore.ingest_bytes（记录字节与文件名）。"""
+
+    def __init__(self):
+        self.ingested = []
+
+    def ingest_bytes(self, filename, csv_bytes):
+        self.ingested.append((filename, bytes(csv_bytes)))
+        return {'file': filename, 'size': len(csv_bytes)}
+
+
+class SpectrometerManagerTests(unittest.TestCase):
+    """SpectrometerManager mock 全流程：暗谱/单次/饱和/时序/stop/SSE/浏览器。"""
+
+    def _manager(self, client=None):
+        mgr = SpectrometerManager(client_factory=lambda: client or MockSpectrometerClient())
+        mgr._client = client or MockSpectrometerClient()
+        return mgr
+
+    def test_capture_dark_and_single_frame_subtraction(self):
+        dark_frame = [100.0] * 32
+        signal_frame = [50.0] * 32
+        signal_frame[16] = 250.0
+        client = _ScriptedClient(frames=[dark_frame, signal_frame], num_pixels=32)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        st = mgr.capture_dark()
+        self.assertTrue(st['has_dark'])
+        self.assertIsNotNone(st['dark_captured_at'])
+        st = mgr.start_measure(mode='single', subtract_dark=True)
+        for _ in range(200):
+            if not mgr.acquiring:
+                break
+            time.sleep(0.02)
+        st = mgr.status()
+        self.assertFalse(st['acquiring'])
+        self.assertEqual(st['frames_acquired'], 1)
+        self.assertEqual(len(st['intensities']), 32)
+        # 扣暗背景：250 - 100 = 150
+        self.assertAlmostEqual(st['peak_intensity'], 150.0)
+        self.assertAlmostEqual(st['peak_wavelength_nm'],
+                               200.0 + (1100.0 - 200.0) * 16 / 31)
+        self.assertFalse(st['saturated'])
+
+    def test_saturation_detection(self):
+        frame = [100.0] * 64
+        frame[10] = 70000.0
+        client = _ScriptedClient(frames=[frame])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.start_measure(mode='single')
+        for _ in range(200):
+            if not mgr.acquiring:
+                break
+            time.sleep(0.02)
+        st = mgr.status()
+        self.assertTrue(st['saturated'])
+        self.assertAlmostEqual(st['peak_intensity'], 70000.0)
+
+    def test_time_series_frame_count_and_stop_interrupt(self):
+        frames = [[float(i) * 10 + 50.0] * 8 for i in range(1, 6)]
+        client = _ScriptedClient(frames=frames)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.start_measure(mode='time-series', frame_count=3, interval_ms=10)
+        for _ in range(300):
+            if mgr.status()['frames_acquired'] >= 3:
+                break
+            time.sleep(0.02)
+        st = mgr.status()
+        self.assertEqual(st['frames_acquired'], 3)
+        self.assertFalse(st['acquiring'])
+
+        client2 = _ScriptedClient(frames=[[900.0] * 8 for _ in range(50)])
+        mgr2 = SpectrometerManager(client_factory=lambda: client2)
+        mgr2.start_measure(mode='continuous', interval_ms=30)
+        time.sleep(0.15)
+        self.assertTrue(mgr2.acquiring)
+        mgr2.stop()
+        st = mgr2.status()
+        self.assertFalse(st['acquiring'])
+        self.assertGreaterEqual(st['frames_acquired'], 1)
+        self.assertEqual(client2.calls[0][0], 'start_scan')
+        self.assertIn('stop_scan', [c[0] for c in client2.calls])
+
+    def test_start_measure_validation(self):
+        mgr = self._manager()
+        with self.assertRaises(SpectrometerError):
+            mgr.start_measure(mode='bogus')
+        with self.assertRaises(SpectrometerError):
+            mgr.start_measure(integration_time_ms=0)
+        with self.assertRaises(SpectrometerError):
+            mgr.start_measure(averages=0)
+        with self.assertRaises(SpectrometerError):
+            mgr.start_measure(delay_us=-1)
+        with self.assertRaises(SpectrometerError):
+            mgr.start_measure(frame_count=0)
+        with self.assertRaises(SpectrometerError):
+            mgr.start_measure(interval_ms=-5)
+
+    def test_send_to_browser_ingests_csv(self):
+        client = MockSpectrometerClient(num_pixels=16)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.start_measure(mode='single')
+        for _ in range(200):
+            if not mgr.acquiring:
+                break
+            time.sleep(0.02)
+        store = _FakeBrowserStore()
+        result = mgr.send_to_browser(store, name='spec-test.csv')
+        self.assertEqual(result['file'], 'spec-test.csv')
+        self.assertEqual(len(store.ingested), 1)
+        filename, csv_bytes = store.ingested[0]
+        text = csv_bytes.decode('utf-8')
+        self.assertIn('Wavelength (nm),Intensity (counts)', text)
+        self.assertEqual(len(text.strip().splitlines()), 17)
+
+    def test_send_to_browser_requires_data(self):
+        mgr = self._manager()
+        with self.assertRaises(SpectrometerError):
+            mgr.send_to_browser(_FakeBrowserStore())
+
+    def test_sse_broadcast_and_shutdown_sentinel(self):
+        client = MockSpectrometerClient(num_pixels=8)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        q = mgr.subscribe()
+        mgr.capture_dark()
+        for _ in range(100):
+            if q.qsize() > 0:
+                break
+            time.sleep(0.02)
+        first = q.get(timeout=2)
+        self.assertIn('connected', first)
+        mgr.shutdown()
+        sentinel = None
+        for _ in range(10):
+            item = q.get(timeout=2)
+            if item is SPECTROMETER_CLOSE_SENTINEL:
+                sentinel = item
+                break
+        self.assertIs(sentinel, SPECTROMETER_CLOSE_SENTINEL)
+        mgr.unsubscribe(q)
+
+    def test_probe_avantes_with_active_session_no_self_occupy(self):
+        client = MockSpectrometerClient(serial_number='ACTIVE-SESSION-01')
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        self.assertTrue(mgr.is_connected())
+
+        def _no_subprocess(*a, **k):
+            raise AssertionError('不应拉起子进程')
+
+        with patch.object(es, 'SPECTROMETER_MANAGER', mgr):
+            result = probe_avantes_spectrometer(
+                config={'dll_path': str(ROOT / 'spectrometer_bridge' / 'SimLIBS.AvantesBridge.exe')},
+                runner=_no_subprocess,
+            )
+        self.assertEqual(result['state'], 'ok')
+        self.assertTrue(result['ready'])
+        self.assertEqual(result['devices'][0]['serial_number'], 'ACTIVE-SESSION-01')
+        mgr.shutdown()
+
+
+if __name__ == '__main__':
+    unittest.main()

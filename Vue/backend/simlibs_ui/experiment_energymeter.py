@@ -24,6 +24,9 @@ import subprocess
 import sys
 import math
 import threading
+import queue
+import time
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -584,6 +587,27 @@ def probe_thorlabs_energymeter(config=None, runner=subprocess.run, bridge_exe=No
     """Thorlabs 能量计统一诊断入口（只读，子进程隔离）。"""
     cfg = config if config is not None else ENERGYMETER_CONFIG.get_config()
     resolved = resolve_thorlabs_dll(cfg.get('dll_path'))
+    if config is None and ENERGYMETER_MANAGER.is_connected():
+        status = ENERGYMETER_MANAGER.status()
+        device = {
+            'resource_name': status.get('driver'), 'model_name': status.get('model_name'),
+            'serial_number': status.get('serial_number'), 'manufacturer': 'Thorlabs',
+            'available': True, 'in_use_by_other': False, 'sensor_name': status.get('sensor_name'),
+            'sensor_serial': None,
+            'sensor_type': 3 if status.get('mode') == 'energy' else 1,
+            'sensor_type_label': '热释电脉冲能量探头' if status.get('mode') == 'energy' else '光电二极管功率探头',
+            'is_energy_sensor': status.get('mode') == 'energy', 'status_label': '空闲可用',
+        }
+        return {
+            'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'ok', 'arch': 'x86',
+            'ready': True, 'configured': bool(cfg.get('dll_path')), 'driver': status.get('driver'),
+            'dll_path': cfg.get('dll_path'), 'dll_found': True, 'devices': [device],
+            'summary': '能量计已连接并采集：%s（序列号 %s）' % (status.get('model_name') or 'PM100USB',
+                                                          status.get('serial_number') or '未知'),
+            'guidance': '能量计会话已建立；实时采集由 EnergyMeterManager 维护。',
+            'evidence': ['EnergyMeterManager 已连接，跳过重复 --probe 枚举以避免争抢 VISA 句柄'],
+            'presets': build_device_presets(device),
+        }
     dll_path = resolved.get('dll_path')
     arch = resolved.get('arch')
     evidence = [
@@ -679,6 +703,664 @@ def probe_thorlabs_energymeter(config=None, runner=subprocess.run, bridge_exe=No
     }
 
 
+# ---------------- realtime acquisition manager ----------------
+
+class EnergyMeterError(RuntimeError):
+
+    """能量计会话/采集错误。"""
+
+ENERGYMETER_CLOSE_SENTINEL = object()
+
+
+class _EnergyQueue:
+    """有界 SSE 广播队列（maxsize=16），供 subscribe() 返回。"""
+
+    def __init__(self, maxsize=16):
+        self._q = queue.Queue(maxsize=maxsize)
+
+    def put(self, item):
+        try:
+            self._q.put(item, block=False)
+        except queue.Full:
+            pass
+
+    def get(self, timeout=None):
+        return self._q.get(timeout=timeout)
+
+    def empty(self):
+        return self._q.empty()
+
+
+class EnergyMeterSessionClient:
+    """管理 SimLIBS.EnergyMeterBridge.exe --session <dll_path>（x86）
+    或 64 位 --session-self 会话进程；stdin 写锁串行化，带超时与进程回收。"""
+
+    def __init__(self, exe_path=None, dll_path=None, arch=None, timeout=5.0):
+        self.exe_path = exe_path or _DEFAULT_ENERGYMETER_BRIDGE_EXE
+        self.dll_path = dll_path
+        self.arch = arch
+        self.timeout = timeout
+        self._proc = None
+        self._stdin = None
+        self._lines = queue.Queue()
+        self._write_lock = threading.Lock()
+        self._id = 0
+        self._reader = None
+
+    def start(self):
+        resolved = resolve_thorlabs_dll(self.dll_path)
+        dll = resolved.get('dll_path')
+        arch = resolved.get('arch') or self.arch or 'x64'
+        if not resolved.get('found'):
+            raise EnergyMeterError('未找到 Thorlabs OPM DLL：%s' % (self.dll_path or ''))
+        if arch == 'x86':
+            exe = Path(self.exe_path)
+            if not exe.is_file():
+                raise EnergyMeterError('缺少 32 位桥接程序 %s' % exe)
+            command = [str(exe), '--session', str(dll)]
+        else:
+            command = [sys.executable, '-B', str(Path(__file__).resolve()), '--session-self', str(dll)]
+        cwd = str(Path(dll).parent) if Path(dll).parent.is_dir() else None
+        try:
+            self._proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, cwd=cwd,
+                                         creationflags=subprocess.CREATE_NO_WINDOW)
+        except OSError as error:
+            raise EnergyMeterError('会话进程启动失败：%s' % error)
+        self._stdin = self._proc.stdin
+        self._reader = threading.Thread(target=self._pump, daemon=True)
+        self._reader.start()
+        return self
+
+    def _pump(self):
+        try:
+            for raw in iter(self._proc.stdout.readline, b''):
+                if not raw:
+                    break
+                self._lines.put(raw)
+        except Exception:
+            pass
+        self._lines.put(None)
+
+    def request(self, cmd, args=None, timeout=None):
+        timeout = timeout if timeout is not None else self.timeout
+        with self._write_lock:
+            self._id += 1
+            rid = str(self._id)
+            payload = {'id': rid, 'cmd': cmd, 'args': args or {}}
+            try:
+                self._stdin.write((json.dumps(payload, ensure_ascii=False) + '\n').encode('utf-8'))
+                self._stdin.flush()
+            except (OSError, ValueError) as error:
+                raise EnergyMeterError('会话写入失败：%s' % error)
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise EnergyMeterError('会话响应超时（%ss）' % timeout)
+            try:
+                raw = self._lines.get(timeout=remaining)
+            except queue.Empty:
+                raise EnergyMeterError('会话响应超时（%ss）' % timeout)
+            if raw is None:
+                raise EnergyMeterError('会话进程已退出')
+            try:
+                resp = json.loads(raw.decode('utf-8', 'replace'))
+            except ValueError:
+                continue
+            if isinstance(resp, dict) and resp.get('id') == rid:
+                if resp.get('ok'):
+                    return resp.get('data') or {}
+                raise EnergyMeterError(resp.get('error') or '未知会话错误')
+
+    def close(self):
+        try:
+            if self._stdin is not None:
+                self._stdin.close()
+        except Exception:
+            pass
+        if self._proc is not None:
+            try:
+                self._proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+
+
+class MockEnergyMeterClient:
+    """纯单测用：可配置 mock 能量脉冲序列或超时。"""
+
+    def __init__(self, pulses=None, open_info=None, unit='J', mode='energy'):
+        self.pulses = list(pulses or [])
+        self.open_info = open_info or {
+            'resource_name': 'USB0::PM100USB', 'model_name': 'PM100USB',
+            'serial_number': 'MOCK-SN', 'sensor_name': 'ES220C',
+            'sensor_type': 3, 'sensor_type_label': '热释电脉冲能量探头',
+            'is_energy_sensor': True, 'hardware': {},
+        }
+        self.unit = unit
+        self.mode = mode
+        self._idx = 0
+        self._closed = False
+
+    def start(self):
+        return self
+
+    def request(self, cmd, args=None, timeout=None):
+        if cmd == 'ping':
+            return {'pong': True, 'arch': 'mock'}
+        if cmd == 'open':
+            return dict(self.open_info)
+        if cmd == 'set_params':
+            return {'applied': True}
+        if cmd == 'measure':
+            if self._idx < len(self.pulses):
+                value = self.pulses[self._idx]
+                self._idx += 1
+                return {'value': value, 'unit': self.unit, 'timeout': False}
+            return {'value': None, 'unit': self.unit, 'timeout': True}
+        if cmd == 'close':
+            self._closed = True
+            return {'closed': True}
+        return {}
+
+    def close(self):
+        self._closed = True
+
+
+class EnergyMeterManager:
+    """能量计实时采集管理器：会话生命周期 + 统计 + SSE 广播。"""
+
+    def __init__(self, client_factory=None, interval=0.12):
+        self._lock = threading.RLock()
+        self._client_factory = client_factory
+        self._interval = interval
+        self._client = None
+        self._thread = None
+        self._stop_event = threading.Event()
+        self._subscribers = set()
+        self._values = []
+        self.connected = False
+        self.monitoring = False
+        self.paused = False
+        self.driver = None
+        self.mode = 'energy'
+        self.unit = 'J'
+        self.display_unit = 'mJ'
+        self.model_name = None
+        self.serial_number = None
+        self.sensor_name = None
+        self.wavelength_nm = None
+        self.range_value = 'auto'
+        self.trigger_threshold = None
+        self.last_value = None
+        self.last_timestamp = None
+        self.shot_count = 0
+        self.mean = None
+        self.rsd_percent = None
+        self.min_value = None
+        self.max_value = None
+        self.history = []
+        self.waiting_pulse = False
+        self.last_error = None
+
+    def _reset_stats(self):
+        self._values = []
+        self.shot_count = 0
+        self.mean = None
+        self.rsd_percent = None
+        self.min_value = None
+        self.max_value = None
+        self.last_value = None
+        self.last_timestamp = None
+        self.history = []
+
+    def _broadcast(self):
+        status = self.status()
+        dead = []
+        for q in list(self._subscribers):
+            try:
+                q.put(status)
+            except Exception:
+                dead.append(q)
+        for q in dead:
+            self._subscribers.discard(q)
+
+    def status(self):
+        with self._lock:
+            return {
+                'connected': self.connected, 'monitoring': self.monitoring, 'paused': self.paused,
+                'driver': self.driver, 'mode': self.mode, 'unit': self.unit, 'display_unit': self.display_unit,
+                'model_name': self.model_name, 'serial_number': self.serial_number, 'sensor_name': self.sensor_name,
+                'wavelength_nm': self.wavelength_nm, 'range_value': self.range_value, 'trigger_threshold': self.trigger_threshold,
+                'last_value': self.last_value, 'last_timestamp': self.last_timestamp, 'shot_count': self.shot_count,
+                'mean': self.mean, 'rsd_percent': self.rsd_percent, 'min_value': self.min_value, 'max_value': self.max_value,
+                'history': list(self.history), 'waiting_pulse': self.waiting_pulse, 'last_error': self.last_error,
+            }
+
+    def subscribe(self):
+        q = _EnergyQueue()
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self._lock:
+            self._subscribers.discard(q)
+
+    def is_connected(self):
+        with self._lock:
+            return self.connected
+
+    def _open_client(self):
+        if self._client_factory is not None:
+            client = self._client_factory(None, None)
+        else:
+            cfg = ENERGYMETER_CONFIG.get_config()
+            resolved = resolve_thorlabs_dll(cfg.get('dll_path'))
+            dll = resolved.get('dll_path')
+            arch = resolved.get('arch')
+            if not resolved.get('found'):
+                raise EnergyMeterError('未找到 Thorlabs OPM DLL')
+            if arch == 'x86':
+                client = EnergyMeterSessionClient(dll_path=dll, arch='x86')
+            else:
+                client = EnergyMeterSessionClient(dll_path=dll, arch='x64')
+        client.start()
+        info = client.request('open')
+        return client, info
+
+    def start(self, wavelength_nm=None, range_value=None, trigger_threshold=None, mode=None):
+        with self._lock:
+            if not self.connected:
+                try:
+                    client, info = self._open_client()
+                except Exception as error:
+                    self.last_error = str(error)
+                    self._broadcast()
+                    raise EnergyMeterError(self.last_error)
+                self._client = client
+                self.connected = True
+                self.driver = info.get('resource_name') or 'thorlabs'
+                self.model_name = info.get('model_name')
+                self.serial_number = info.get('serial_number')
+                self.sensor_name = info.get('sensor_name')
+                if info.get('is_energy_sensor'):
+                    self.mode = 'energy'
+                    self.unit = 'J'
+                    self.display_unit = 'mJ'
+                else:
+                    self.mode = 'power'
+                    self.unit = 'W'
+                    self.display_unit = 'mW'
+                hw = info.get('hardware') or {}
+                self.wavelength_nm = hw.get('wavelength_nm') or wavelength_nm
+                self.range_value = hw.get('range_current') or range_value or 'auto'
+                self.trigger_threshold = hw.get('trigger_threshold') or trigger_threshold
+            if self.paused:
+                self.paused = False
+            params = {}
+            if wavelength_nm is not None:
+                params['wavelength_nm'] = wavelength_nm
+            if range_value is not None:
+                params['range_value'] = range_value
+            if trigger_threshold is not None:
+                params['trigger_threshold'] = trigger_threshold
+            if mode is not None:
+                params['mode'] = mode
+            if params and self.connected and self._client is not None:
+                try:
+                    self._client.request('set_params', params)
+                except Exception as error:
+                    self.last_error = str(error)
+            if not self.monitoring and self.connected:
+                self._stop_event.clear()
+                self.monitoring = True
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+            self._broadcast()
+
+    def _run(self):
+        while not self._stop_event.is_set() and self.monitoring:
+            try:
+                data = self._client.request('measure', {'mode': self.mode})
+            except Exception as error:
+                self.last_error = str(error)
+                self.monitoring = False
+                self._broadcast()
+                break
+            if data.get('timeout'):
+                self.waiting_pulse = True
+                self._broadcast()
+            else:
+                value = data.get('value')
+                if value is not None and isinstance(value, (int, float)) and math.isfinite(value):
+                    self.waiting_pulse = False
+                    with self._lock:
+                        self._values.append(float(value))
+                        self.shot_count = len(self._values)
+                        self.last_value = float(value)
+                        self.last_timestamp = datetime.now().isoformat()
+                        self.min_value = min(self._values)
+                        self.max_value = max(self._values)
+                        if self._values:
+                            self.mean = sum(self._values) / len(self._values)
+                            if self.shot_count >= 2 and self.mean != 0:
+                                var = sum((v - self.mean) ** 2 for v in self._values) / (len(self._values) - 1)
+                                std = math.sqrt(var)
+                                self.rsd_percent = abs(std / self.mean) * 100.0
+                        self.history.append({'value': float(value), 'timestamp': self.last_timestamp})
+                        if len(self.history) > 500:
+                            self.history = self.history[-500:]
+                    self._broadcast()
+            time.sleep(self._interval)
+
+    def pause(self):
+        with self._lock:
+            self.paused = True
+            self.monitoring = False
+            self._broadcast()
+
+    def stop(self):
+        with self._lock:
+            self.monitoring = False
+            self.paused = False
+            self._stop_event.set()
+            client = self._client
+            self._client = None
+            self.connected = False
+        if client is not None:
+            try:
+                client.request('close')
+            except Exception:
+                pass
+            try:
+                client.close()
+            except Exception:
+                pass
+        with self._lock:
+            self._broadcast()
+
+    def clear(self):
+        with self._lock:
+            self._reset_stats()
+            self.waiting_pulse = False
+            self._broadcast()
+
+    def update_params(self, wavelength_nm=None, range_value=None, trigger_threshold=None):
+        if wavelength_nm is not None:
+            try:
+                w = float(wavelength_nm)
+            except (TypeError, ValueError):
+                raise EnergyMeterError('波长必须为数字')
+            if w <= 0:
+                raise EnergyMeterError('波长必须 > 0')
+            wavelength_nm = w
+        if range_value is not None:
+            if isinstance(range_value, str):
+                if range_value != 'auto':
+                    raise EnergyMeterError('量程必须为 "auto" 或正数')
+            else:
+                try:
+                    r = float(range_value)
+                except (TypeError, ValueError):
+                    raise EnergyMeterError('量程必须为 "auto" 或正数')
+                if r <= 0:
+                    raise EnergyMeterError('量程必须 > 0')
+                range_value = r
+        if trigger_threshold is not None:
+            try:
+                t = float(trigger_threshold)
+            except (TypeError, ValueError):
+                raise EnergyMeterError('阈值必须为数字')
+            if not (0 < t <= 100):
+                raise EnergyMeterError('阈值必须 0 < v <= 100')
+            trigger_threshold = t
+        with self._lock:
+            if wavelength_nm is not None:
+                self.wavelength_nm = wavelength_nm
+            if range_value is not None:
+                self.range_value = range_value
+            if trigger_threshold is not None:
+                self.trigger_threshold = trigger_threshold
+            params = {}
+            if wavelength_nm is not None:
+                params['wavelength_nm'] = wavelength_nm
+            if range_value is not None:
+                params['range_value'] = range_value
+            if trigger_threshold is not None:
+                params['trigger_threshold'] = trigger_threshold
+            if params and self.connected and self._client is not None:
+                try:
+                    self._client.request('set_params', params)
+                except Exception as error:
+                    self.last_error = str(error)
+            self._broadcast()
+
+    def shutdown(self):
+        self.stop()
+        with self._lock:
+            for q in list(self._subscribers):
+                try:
+                    q.put(ENERGYMETER_CLOSE_SENTINEL)
+                except Exception:
+                    pass
+            self._subscribers.clear()
+
+
+ENERGYMETER_MANAGER = EnergyMeterManager()
+
+
+# ---------------- 64 位直连会话进程（--session-self） ----------------
+
+def _session_resolve_funcs(lib, prefix):
+    def g(name):
+        return getattr(lib, prefix + name)
+    find_rsrc = g('findRsrc'); get_rsrc_name = g('getRsrcName'); get_rsrc_info = g('getRsrcInfo')
+    init = g('init'); get_sensor_info = g('getSensorInfo'); close = g('close')
+    find_rsrc.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]; find_rsrc.restype = ctypes.c_int32
+    get_rsrc_name.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]; get_rsrc_name.restype = ctypes.c_int32
+    get_rsrc_info.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                              ctypes.POINTER(ctypes.c_int16)]; get_rsrc_info.restype = ctypes.c_int32
+    init.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16, ctypes.POINTER(ctypes.c_uint32)]; init.restype = ctypes.c_int32
+    get_sensor_info.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                ctypes.POINTER(ctypes.c_int16), ctypes.POINTER(ctypes.c_int16), ctypes.POINTER(ctypes.c_int16)]
+    get_sensor_info.restype = ctypes.c_int32
+    close.argtypes = [ctypes.c_uint32]; close.restype = ctypes.c_int32
+    optional = {}
+    for base, names in (('getWavelength', ('getWavelength',)), ('getEnergyRange', ('getEnergyRange',)),
+                        ('getPowerRange', ('getPowerRange',)), ('getPowerAutorange', ('getPowerAutorange', 'getPowerAutoRange')),
+                        ('getPeakThreshold', ('getPeakThreshold',)), ('setWavelength', ('setWavelength',)),
+                        ('setEnergyRange', ('setEnergyRange',)), ('setPowerRange', ('setPowerRange',)),
+                        ('setPowerAutoRange', ('setPowerAutoRange', 'setPowerAutorange')), ('setPeakThreshold', ('setPeakThreshold',)),
+                        ('measEnergy', ('measEnergy',)), ('measPower', ('measPower',)), ('setTimeoutValue', ('setTimeoutValue',))):
+        func = None
+        for nm in names:
+            try:
+                f = getattr(lib, prefix + nm)
+                f.restype = ctypes.c_int32
+                if nm in ('setWavelength', 'setEnergyRange', 'setPowerRange', 'setPeakThreshold'):
+                    f.argtypes = [ctypes.c_uint32, ctypes.c_double]
+                elif nm in ('setPowerAutoRange', 'setPowerAutorange'):
+                    f.argtypes = [ctypes.c_uint32, ctypes.c_int16]
+                elif nm == 'setTimeoutValue':
+                    f.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+                elif nm in ('measEnergy', 'measPower'):
+                    f.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_double)]
+                elif nm in ('getWavelength', 'getEnergyRange', 'getPowerRange', 'getPeakThreshold'):
+                    f.argtypes = [ctypes.c_uint32, ctypes.c_uint16, ctypes.POINTER(ctypes.c_double)]
+                elif nm == 'getPowerAutorange':
+                    f.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_int16)]
+                func = f
+                break
+            except AttributeError:
+                continue
+        optional[base] = func
+    return dict(find_rsrc=find_rsrc, get_rsrc_name=get_rsrc_name, get_rsrc_info=get_rsrc_info, init=init,
+                get_sensor_info=get_sensor_info, close=close, **optional)
+
+
+def run_session_self(dll_path):
+    """64 位直连会话进程：stdin JSON-Lines 驱动 ctypes 会话（与 C# --session 等价）。"""
+    parent = Path(dll_path).parent
+    added = None
+    try:
+        added = os.add_dll_directory(str(parent))
+    except (AttributeError, OSError):
+        added = None
+    lib = ctypes.WinDLL(str(dll_path)) if sys.platform == 'win32' else ctypes.CDLL(str(dll_path))
+    prefix = 'TLPMX_' if hasattr(lib, 'TLPMX_findRsrc') else 'TLPM_'
+    funcs = _session_resolve_funcs(lib, prefix)
+    session = ctypes.c_uint32(0)
+    session_open = False
+    out = sys.stdout
+    try:
+        for line in iter(sys.stdin.readline, ''):
+            line = line.strip()
+            if not line:
+                continue
+            rid = None
+            cmd = None
+            args = {}
+            resp = None
+            try:
+                req = json.loads(line)
+                if isinstance(req, dict):
+                    rid = req.get('id')
+                    cmd = req.get('cmd')
+                    raw_args = req.get('args')
+                    if isinstance(raw_args, dict):
+                        args = raw_args
+                if cmd == 'ping':
+                    resp = {'id': rid, 'ok': True, 'data': {'pong': True, 'arch': 'x64'}}
+                elif cmd == 'open':
+                    resp, opened = _session_open(funcs, args, session)
+                    if opened:
+                        session_open = True
+                elif cmd == 'set_params':
+                    resp = _session_set_params(funcs, session, args)
+                elif cmd == 'measure':
+                    resp = _session_measure(funcs, session, args)
+                elif cmd == 'close':
+                    if session_open:
+                        try:
+                            funcs['close'](session)
+                        except Exception:
+                            pass
+                        session_open = False
+                    resp = {'id': rid, 'ok': True, 'data': {'closed': True}}
+                else:
+                    resp = {'id': rid, 'ok': False, 'error': '未知命令：%s' % cmd}
+            except Exception as error:
+                resp = {'id': rid, 'ok': False, 'error': '%s: %s' % (type(error).__name__, error)}
+            out.write(json.dumps(resp, ensure_ascii=False) + '\n')
+            out.flush()
+    finally:
+        if session_open:
+            try:
+                funcs['close'](session)
+            except Exception:
+                pass
+        if added is not None and hasattr(added, 'close'):
+            try:
+                added.close()
+            except Exception:
+                pass
+
+
+def _session_open(funcs, args, session):
+    count = ctypes.c_uint32(0)
+    if funcs['find_rsrc'](ctypes.c_uint32(0), ctypes.byref(count)) < 0:
+        return {'id': None, 'ok': False, 'error': 'findRsrc 返回错误'}, False
+    chosen = None
+    for index in range(count.value):
+        resource_buf = ctypes.create_string_buffer(512)
+        funcs['get_rsrc_name'](ctypes.c_uint32(0), ctypes.c_uint32(index), resource_buf)
+        resource_name = _text(resource_buf.value)
+        test_session = ctypes.c_uint32(0)
+        if funcs['init'](resource_buf, ctypes.c_uint16(0), ctypes.c_uint16(0), ctypes.byref(test_session)) >= 0:
+            try:
+                funcs['close'](test_session)
+            except Exception:
+                pass
+            chosen = resource_name
+            break
+    if chosen is None:
+        return {'id': None, 'ok': False, 'error': '未找到可用设备'}, False
+    open_buf = ctypes.create_string_buffer(512)
+    open_buf.value = chosen.encode('utf-8')
+    if funcs['init'](open_buf, ctypes.c_uint16(0), ctypes.c_uint16(0), ctypes.byref(session)) < 0:
+        return {'id': None, 'ok': False, 'error': '打开设备失败'}, False
+    if funcs.get('setTimeoutValue') is not None:
+        try:
+            funcs['setTimeoutValue'](session, ctypes.c_uint32(500))
+        except Exception:
+            pass
+    sensor_name_buf = ctypes.create_string_buffer(256)
+    serial_buf = ctypes.create_string_buffer(256)
+    msg_buf = ctypes.create_string_buffer(256)
+    sensor_type = ctypes.c_int16(0); subtype = ctypes.c_int16(0); flags = ctypes.c_int16(0)
+    try:
+        funcs['get_sensor_info'](session, sensor_name_buf, serial_buf, msg_buf, ctypes.byref(sensor_type),
+                               ctypes.byref(subtype), ctypes.byref(flags))
+    except Exception:
+        pass
+    sensor_name = _text(sensor_name_buf.value)
+    sensor_serial = _text(serial_buf.value)
+    type_value, type_name, type_label, is_energy = _sensor_type_fields(sensor_type.value, flags.value, sensor_name)
+    return {'id': None, 'ok': True, 'data': {
+        'resource_name': chosen, 'model_name': chosen, 'serial_number': sensor_serial,
+        'sensor_name': sensor_name, 'sensor_type': type_value, 'sensor_type_label': type_label,
+        'is_energy_sensor': is_energy, 'hardware': {}, 'available': True, 'in_use_by_other': False,
+    }}, True
+
+
+def _session_set_params(funcs, session, args):
+    applied = {}
+    if 'wavelength_nm' in args and funcs.get('setWavelength') is not None:
+        funcs['setWavelength'](session, ctypes.c_double(float(args['wavelength_nm'])))
+        applied['wavelength_nm'] = args['wavelength_nm']
+    if 'range_value' in args:
+        rv = args['range_value']
+        if rv == 'auto' and funcs.get('setPowerAutoRange') is not None:
+            funcs['setPowerAutoRange'](session, ctypes.c_int16(1))
+            applied['range_value'] = 'auto'
+        elif isinstance(rv, (int, float)) and rv > 0:
+            energy = True
+            if args.get('mode') == 'power':
+                energy = False
+            if energy and funcs.get('setEnergyRange') is not None:
+                funcs['setEnergyRange'](session, ctypes.c_double(float(rv)))
+            elif not energy and funcs.get('setPowerRange') is not None:
+                funcs['setPowerRange'](session, ctypes.c_double(float(rv)))
+            applied['range_value'] = rv
+    if 'trigger_threshold' in args and funcs.get('setPeakThreshold') is not None:
+        funcs['setPeakThreshold'](session, ctypes.c_double(float(args['trigger_threshold'])))
+        applied['trigger_threshold'] = args['trigger_threshold']
+    return {'id': None, 'ok': True, 'data': applied}
+
+
+def _session_measure(funcs, session, args):
+    energy = args.get('mode') != 'power'
+    unit = 'J' if energy else 'W'
+    value = ctypes.c_double(0)
+    if energy:
+        if funcs.get('measEnergy') is None:
+            return {'id': None, 'ok': False, 'error': '未导出 measEnergy'}
+        status = funcs['measEnergy'](session, ctypes.byref(value))
+    else:
+        if funcs.get('measPower') is None:
+            return {'id': None, 'ok': False, 'error': '未导出 measPower'}
+        status = funcs['measPower'](session, ctypes.byref(value))
+    if status == -1073807339:
+        return {'id': None, 'ok': True, 'data': {'value': None, 'unit': unit, 'timeout': True}}
+    if status < 0 or not math.isfinite(value.value):
+        return {'id': None, 'ok': False, 'error': '测量失败（0x%08X）' % (status & 0xFFFFFFFF)}
+    return {'id': None, 'ok': True, 'data': {'value': value.value, 'unit': unit, 'timeout': False}}
+
+
 if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] == '--probe':
     sys.stdout.reconfigure(encoding='utf-8')
     dll = Path(sys.argv[2])
@@ -688,3 +1370,8 @@ if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] == '--probe':
         print(json.dumps({'error': f'{type(error).__name__}: {error}', 'devices': []}, ensure_ascii=False))
         sys.exit(1)
     print(json.dumps(payload, ensure_ascii=False))
+
+
+if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] == '--session-self':
+    sys.stdout.reconfigure(encoding='utf-8')
+    run_session_self(sys.argv[2])
