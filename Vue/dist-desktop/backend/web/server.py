@@ -51,8 +51,12 @@ SPECTRUM_BROWSER = BrowserStore()
 from simlibs_ui.experiment_stage import CLOSE_SENTINEL, STAGE_MANAGER, StageError
 from simlibs_ui.experiment_watch import HotFolderWatcher, WatchError, WATCH_CLOSE_SENTINEL
 HOT_FOLDER_WATCHER = HotFolderWatcher(SPECTRUM_BROWSER)
-from simlibs_ui.experiment_spectrometer import SPECTROMETER_CONFIG
-from simlibs_ui.experiment_energymeter import ENERGYMETER_CONFIG
+from simlibs_ui.experiment_spectrometer import (
+    SPECTROMETER_CONFIG, SPECTROMETER_MANAGER, SPECTROMETER_CLOSE_SENTINEL, SpectrometerError,
+)
+from simlibs_ui.experiment_energymeter import (
+    ENERGYMETER_CONFIG, ENERGYMETER_MANAGER, ENERGYMETER_CLOSE_SENTINEL, EnergyMeterError,
+)
 from simlibs_ui.experiment_device_configs import DEVICE_SETTINGS, scan_device_configs, read_device_config_file
 
 CONTENT_TYPES = {
@@ -160,8 +164,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(STAGE_MANAGER.read_status())
             elif parts == ['api', 'experiment', 'spectrometer', 'config']:
                 self._json(SPECTROMETER_CONFIG.get_config())
+            elif parts == ['api', 'experiment', 'spectrometer', 'status']:
+                self._json(SPECTROMETER_MANAGER.status())
+            elif parts == ['api', 'experiment', 'spectrometer', 'stream']:
+                self._spectrometer_stream()
             elif parts == ['api', 'experiment', 'energymeter', 'config']:
                 self._json(ENERGYMETER_CONFIG.get_config())
+            elif parts == ['api', 'experiment', 'energymeter', 'status']:
+                self._json(ENERGYMETER_MANAGER.status())
+            elif parts == ['api', 'experiment', 'energymeter', 'stream']:
+                self._energymeter_stream()
             elif parts == ['api', 'experiment', 'device-configs']:
                 self._json(scan_device_configs())
             elif parts == ['api', 'experiment', 'device-configs', 'preview']:
@@ -271,7 +283,8 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ['api', 'shutdown']:
                 self._json({'stopping': True})
                 def stop():
-                    BACKEND.shutdown(); STAGE_MANAGER.shutdown(); HOT_FOLDER_WATCHER.shutdown(); self.server.shutdown()
+                    BACKEND.shutdown(); STAGE_MANAGER.shutdown(); HOT_FOLDER_WATCHER.shutdown()
+                    ENERGYMETER_MANAGER.shutdown(); SPECTROMETER_MANAGER.shutdown(); self.server.shutdown()
                 threading.Thread(target=stop, daemon=True).start()
             elif parts == ['api', 'simulate', 'advanced']:
                 self._json({'job_id': BACKEND.start_advanced(body)})
@@ -388,11 +401,79 @@ class Handler(BaseHTTPRequestHandler):
             if dll_path is not None and not isinstance(dll_path, str):
                 raise ApiError(400, 'dll_path 必须为字符串或 null', 'validation')
             self._json(SPECTROMETER_CONFIG.set_dll_path(dll_path))
+        elif parts == ['api', 'experiment', 'spectrometer', 'connect']:
+            try:
+                self._json(SPECTROMETER_MANAGER.connect())
+            except SpectrometerError as exc:
+                raise ApiError(400, str(exc), 'validation')
+        elif parts == ['api', 'experiment', 'spectrometer', 'measure']:
+            try:
+                self._json(SPECTROMETER_MANAGER.start_measure(
+                    mode=body.get('mode', 'single'),
+                    integration_time_ms=body.get('integration_time_ms', 1.05),
+                    averages=body.get('averages', 1),
+                    trigger_mode=body.get('trigger_mode', 'software'),
+                    trigger_edge=body.get('trigger_edge', 'rising'),
+                    delay_us=body.get('delay_us', 1.0),
+                    frame_count=body.get('frame_count', 50),
+                    interval_ms=body.get('interval_ms', 100.0),
+                    subtract_dark=body.get('subtract_dark', False),
+                ))
+            except SpectrometerError as exc:
+                raise ApiError(400, str(exc), 'validation')
+        elif parts == ['api', 'experiment', 'spectrometer', 'stop']:
+            self._json(SPECTROMETER_MANAGER.stop())
+        elif parts == ['api', 'experiment', 'spectrometer', 'dark']:
+            integration_time_ms = body.get('integration_time_ms', 1.05)
+            averages = body.get('averages', 1)
+            try:
+                self._json(SPECTROMETER_MANAGER.capture_dark(
+                    integration_time_ms=integration_time_ms, averages=averages))
+            except SpectrometerError as exc:
+                raise ApiError(400, str(exc), 'validation')
+        elif parts == ['api', 'experiment', 'spectrometer', 'disconnect']:
+            SPECTROMETER_MANAGER.disconnect()
+            self._json(SPECTROMETER_MANAGER.status())
+        elif parts == ['api', 'experiment', 'spectrometer', 'send-to-browser']:
+            try:
+                self._json(SPECTROMETER_MANAGER.send_to_browser(
+                    SPECTRUM_BROWSER, name=body.get('name')))
+            except SpectrometerError as exc:
+                raise ApiError(400, str(exc), 'validation')
         elif parts == ['api', 'experiment', 'energymeter', 'config']:
             dll_path = body.get('dll_path')
             if dll_path is not None and not isinstance(dll_path, str):
                 raise ApiError(400, 'dll_path 必须为字符串或 null', 'validation')
             self._json(ENERGYMETER_CONFIG.set_dll_path(dll_path))
+        elif parts == ['api', 'experiment', 'energymeter', 'start']:
+            try:
+                self._json(ENERGYMETER_MANAGER.start(
+                    wavelength_nm=body.get('wavelength_nm'),
+                    range_value=body.get('range_value'),
+                    trigger_threshold=body.get('trigger_threshold'),
+                    mode=body.get('mode'),
+                ))
+            except EnergyMeterError as exc:
+                raise ApiError(400, str(exc), 'energymeter_error')
+        elif parts == ['api', 'experiment', 'energymeter', 'pause']:
+            ENERGYMETER_MANAGER.pause()
+            self._json(ENERGYMETER_MANAGER.status())
+        elif parts == ['api', 'experiment', 'energymeter', 'stop']:
+            ENERGYMETER_MANAGER.stop()
+            self._json(ENERGYMETER_MANAGER.status())
+        elif parts == ['api', 'experiment', 'energymeter', 'clear']:
+            ENERGYMETER_MANAGER.clear()
+            self._json(ENERGYMETER_MANAGER.status())
+        elif parts == ['api', 'experiment', 'energymeter', 'params']:
+            try:
+                ENERGYMETER_MANAGER.update_params(
+                    wavelength_nm=body.get('wavelength_nm'),
+                    range_value=body.get('range_value'),
+                    trigger_threshold=body.get('trigger_threshold'),
+                )
+                self._json(ENERGYMETER_MANAGER.status())
+            except EnergyMeterError as exc:
+                raise ApiError(400, str(exc), 'energymeter_error')
         elif parts == ['api', 'experiment', 'device-configs']:
             avantes_ini_dir = body.get('avantes_ini_dir')
             thorlabs_config_dir = body.get('thorlabs_config_dir')
@@ -549,6 +630,59 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             HOT_FOLDER_WATCHER.unsubscribe(q)
 
+    def _spectrometer_stream(self) -> None:
+        """GET /api/experiment/spectrometer/stream：SSE 光谱采集流。连接即推当前快照，
+        之后每帧采集广播状态，心跳 : ping\\n\\n，遇 CLOSE_SENTINEL 退出。"""
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        q = SPECTROMETER_MANAGER.subscribe()
+        try:
+            if not self._write_sse({'type': 'status', 'status': SPECTROMETER_MANAGER.status()}):
+                return
+            while True:
+                item = q.get(timeout=12)
+                if item is None:
+                    if not self._write_sse(None):
+                        return
+                    continue
+                if item is SPECTROMETER_CLOSE_SENTINEL:
+                    return
+                if not self._write_sse({'type': 'status', 'status': item}):
+                    return
+        finally:
+            SPECTROMETER_MANAGER.unsubscribe(q)
+
+    def _energymeter_stream(self) -> None:
+        """GET /api/experiment/energymeter/stream：SSE 能量计状态流。
+        连接即推 {'type':'status','status':...}，之后每条广播同格式，心跳 : ping\n\n，
+        遇 ENERGYMETER_CLOSE_SENTINEL 退出，finally 必 unsubscribe。"""
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        q = ENERGYMETER_MANAGER.subscribe()
+        try:
+            if not self._write_sse({'type': 'status', 'status': ENERGYMETER_MANAGER.status()}):
+                return
+            while True:
+                item = q.get(timeout=12)
+                if item is None:
+                    if not self._write_sse(None):
+                        return
+                    continue
+                if item is ENERGYMETER_CLOSE_SENTINEL:
+                    return
+                if not self._write_sse({'type': 'status', 'status': item}):
+                    return
+        finally:
+            ENERGYMETER_MANAGER.unsubscribe(q)
+
 
 def _num(value: str) -> Any:
     try:
@@ -588,6 +722,8 @@ def main() -> int:
         BACKEND.shutdown()
         STAGE_MANAGER.shutdown()
         HOT_FOLDER_WATCHER.shutdown()
+        ENERGYMETER_MANAGER.shutdown()
+        SPECTROMETER_MANAGER.shutdown()
         server.server_close()
     return 0
 

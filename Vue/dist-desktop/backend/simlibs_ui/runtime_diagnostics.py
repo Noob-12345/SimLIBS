@@ -173,6 +173,7 @@ def energymeter_evidence(probe=None):
         guidance=str(result.get('guidance') or ''),
         arch=result.get('arch'),
         evidence=[str(item) for item in (result.get('evidence') or [])],
+        presets=result.get('presets'),
     )
 
 

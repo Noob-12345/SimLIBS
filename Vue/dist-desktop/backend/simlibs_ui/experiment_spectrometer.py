@@ -20,6 +20,9 @@ import os
 import subprocess
 import sys
 import threading
+import time
+import itertools
+import math
 from pathlib import Path
 
 from simlibs_ui.experiment_stage import default_data_dir
@@ -399,6 +402,23 @@ def _device_lines(devices):
 def probe_avantes_spectrometer(config=None, runner=subprocess.run, bridge_exe=None):
     """Avantes 光谱仪统一诊断入口（只读，子进程隔离）。"""
     cfg = config if config is not None else SPECTROMETER_CONFIG.get_config()
+    # 活跃采集会话已占用设备：直接复用，避免拉起第二个 --probe 误报占用
+    if SPECTROMETER_MANAGER.is_connected():
+        st = SPECTROMETER_MANAGER.status()
+        return {
+            'id': 'spectrometer', 'name': '光谱仪（Avantes AvaSpec）', 'state': 'ok',
+            'ready': True, 'configured': bool(cfg.get('dll_path')),
+            'driver': st.get('driver') or 'active-session', 'dll_path': None,
+            'dll_found': True,
+            'devices': [{
+                'serial_number': st.get('serial_number') or '未知序列号',
+                'user_friendly_name': st.get('user_friendly_name') or 'AvaSpec（活跃会话）',
+                'available': True, 'in_use_by_other': False,
+            }],
+            'summary': f'采集会话已占用光谱仪（序列号 {st.get("serial_number") or "未知"}），检测直接复用',
+            'guidance': '光谱仪正被实时采集会话占用；本检测不重复打开设备。',
+            'evidence': ['活跃采集会话已连接，直接返回设备信息（检测不重复打开设备）'],
+        }
     resolved = resolve_avantes_dll(cfg.get('dll_path'))
     dll_path = resolved.get('dll_path')
     arch = resolved.get('arch')
@@ -472,6 +492,499 @@ def probe_avantes_spectrometer(config=None, runner=subprocess.run, bridge_exe=No
         'guidance': '请关闭占用光谱仪的其他程序（如 AvaSoft 8）后重新检测；本次检测为只读。',
         'evidence': evidence + _device_lines(result_devices),
     }
+
+
+# ---------------------------------------------------------------------------
+# 实时采集管理器（32 位桥接会话 + Mock 客户端）
+# ---------------------------------------------------------------------------
+
+class SpectrometerError(RuntimeError):
+    """光谱仪采集相关错误。"""
+
+
+SPECTROMETER_CLOSE_SENTINEL = object()
+
+
+class _SpecQueue:
+    """有界 SSE 广播队列（maxsize=8），满时丢弃最旧。"""
+
+    def __init__(self, maxsize=8):
+        import queue as _queue
+        self._queue = _queue.Queue(maxsize=maxsize)
+
+    def put(self, item):
+        try:
+            self._queue.put_nowait(item)
+        except Exception:
+            try:
+                self._queue.get_nowait()
+            except Exception:
+                pass
+            try:
+                self._queue.put_nowait(item)
+            except Exception:
+                pass
+
+    def get(self, timeout=None):
+        try:
+            return self._queue.get(timeout=timeout)
+        except Exception:
+            return None
+
+    def qsize(self):
+        return self._queue.qsize()
+
+
+class AvantesSessionClient:
+    """管理 SimLIBS.AvantesBridge.exe --session <dll> 的 JSON-Lines 采集会话。
+
+    非阻塞三命令模式：start_scan / poll_scan / stop_scan，
+    Python 端轮询 poll_scan 时随时可插入 stop_scan，绝不死锁。
+    """
+
+    def __init__(self, exe_path=None, dll_path=None, timeout=15.0):
+        self._exe = Path(exe_path) if exe_path else _DEFAULT_AVANTES_BRIDGE_EXE
+        self._dll = str(dll_path) if dll_path else None
+        self._dll_resolved = None
+        self._timeout = timeout
+        self._proc = None
+        self._lock = threading.Lock()
+        self._counter = itertools.count(1)
+
+    @property
+    def dll_path(self):
+        return self._dll_resolved or self._dll
+
+    def _ensure(self):
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        dll = self._dll
+        if not dll:
+            resolved = resolve_avantes_dll(SPECTROMETER_CONFIG.get_config().get('dll_path'))
+            if not resolved.get('found'):
+                raise SpectrometerError('未找到 Avantes 驱动，请先在实验页配置 avaspec.dll 路径')
+            dll = resolved['dll_path']
+            self._dll = dll
+        self._dll_resolved = dll
+        if not self._exe.exists():
+            raise SpectrometerError(f'桥接程序不存在：{self._exe}')
+        self._proc = subprocess.Popen(
+            [str(self._exe), '--session', dll],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, encoding='utf-8', bufsize=1)
+
+    def _readline(self, cmd, timeout):
+        import selectors
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(self._proc.stdout, selectors.EVENT_READ)
+            ready = sel.select(timeout)
+        finally:
+            sel.close()
+        if not ready:
+            raise SpectrometerError(f'桥接响应超时（{timeout:.0f}s）：{cmd}')
+        line = self._proc.stdout.readline()
+        if not line:
+            raise SpectrometerError(f'桥接会话意外退出：{cmd}')
+        return line
+
+    def _request(self, cmd, args=None):
+        self._ensure()
+        req_id = f'spec-{next(self._counter)}-{int(time.time() * 1000)}'
+        payload = json.dumps({'id': req_id, 'cmd': cmd, 'args': args or {}}, ensure_ascii=False)
+        with self._lock:
+            self._proc.stdin.write(payload + '\n')
+            self._proc.stdin.flush()
+            line = self._readline(cmd, self._timeout)
+        try:
+            resp = json.loads(line)
+        except Exception as exc:
+            raise SpectrometerError(f'桥接响应解析失败：{line!r}（{exc}）')
+        if not resp.get('ok'):
+            raise SpectrometerError(resp.get('error') or f'桥接命令 {cmd} 失败')
+        return resp.get('data') or {}
+
+    def connect(self, serial_number=None):
+        args = {'serial_number': serial_number} if serial_number else {}
+        return self._request('connect', args)
+
+    def start_scan(self, integration_time_ms=1.05, averages=1, trigger_mode='software',
+                   trigger_edge='rising', delay_us=0.0, timeout_ms=15000):
+        return self._request('start_scan', {
+            'integration_time_ms': integration_time_ms, 'averages': averages,
+            'trigger_mode': trigger_mode, 'trigger_edge': trigger_edge, 'delay_us': delay_us,
+        })
+
+    def poll_scan(self):
+        return self._request('poll_scan')
+
+    def stop_scan(self):
+        return self._request('stop_scan')
+
+    def disconnect(self):
+        try:
+            return self._request('disconnect')
+        finally:
+            self.close()
+
+    def close(self):
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.stdin.close()
+                    proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def is_alive(self):
+        return self._proc is not None and self._proc.poll() is None
+
+
+class MockSpectrometerClient:
+    """确定性 Mock 客户端（仅单测）：固定波长轴与可复现计数谱。"""
+
+    def __init__(self, num_pixels=64, wavelength_min=200.0, wavelength_max=1100.0,
+                 serial_number='MOCK-2048CL-EVO'):
+        self.num_pixels = num_pixels
+        self.wavelengths = [
+            wavelength_min + (wavelength_max - wavelength_min) * i / (num_pixels - 1)
+            for i in range(num_pixels)
+        ]
+        self._serial = serial_number
+        self._frames = 0
+        self._started = False
+        self._stopped = False
+
+    def connect(self, serial_number=None):
+        return {
+            'serial_number': self._serial,
+            'user_friendly_name': 'AvaSpec-ULS2048CL-EVO-RS (Mock)',
+            'num_pixels': self.num_pixels,
+            'wavelengths': list(self.wavelengths),
+        }
+
+    def start_scan(self, integration_time_ms=1.05, averages=1, trigger_mode='software',
+                   trigger_edge='rising', delay_us=0.0, timeout_ms=15000):
+        self._started = True
+        self._stopped = False
+        return {'started': True}
+
+    def poll_scan(self):
+        if not self._started or self._stopped or self._frames >= 50:
+            return {'ready': False}
+        self._frames += 1
+        peak = 300.0 + 20.0 * (self._frames % 7)
+        intensities = [
+            max(0.0, peak * math.exp(-((w - 632.8) / 40.0) ** 2)) + 50.0
+            for w in self.wavelengths
+        ]
+        return {'ready': True, 'intensities': intensities, 'timestamp_label': self._frames}
+
+    def stop_scan(self):
+        self._stopped = True
+        return {'stopped': True}
+
+    def disconnect(self):
+        self._stopped = True
+        return {'disconnected': True}
+
+    def close(self):
+        pass
+
+    def is_alive(self):
+        return self._started
+
+
+class SpectrometerManager:
+    """实时采集管理器：暗谱、单次/连续/LIBS/时序采集、扣暗背景、饱和判定与 SSE 广播。"""
+
+    def __init__(self, client_factory=None):
+        self._client_factory = client_factory
+        self._client = None
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._subscribers = set()
+        self._counter = itertools.count(1)
+
+        self.connected = False
+        self.acquiring = False
+        self.mode = None
+        self.integration_time_ms = 1.05
+        self.averages = 1
+        self.trigger_mode = 'software'
+        self.trigger_edge = 'rising'
+        self.delay_us = 1.0
+        self.frame_count = 50
+        self.interval_ms = 100.0
+        self.subtract_dark = False
+        self.frames_acquired = 0
+        self.peak_intensity = None
+        self.peak_wavelength_nm = None
+        self.saturated = False
+        self.wavelengths = []
+        self.intensities = []
+        self.last_acquired_at = None
+        self.last_error = None
+        self.serial_number = ''
+        self.user_friendly_name = ''
+        self.num_pixels = 0
+        self.driver = ''
+        self._dark_intensities = None
+        self.has_dark = False
+        self.dark_captured_at = None
+
+    # ---- 客户端 ----
+
+    def _ensure_client(self):
+        with self._lock:
+            if self._client is None:
+                factory = self._client_factory or (lambda: AvantesSessionClient())
+                self._client = factory()
+            return self._client
+
+    def connect(self):
+        client = self._ensure_client()
+        data = client.connect()
+        with self._lock:
+            self.connected = True
+            self.serial_number = str(data.get('serial_number') or '')
+            self.user_friendly_name = str(data.get('user_friendly_name') or '')
+            self.num_pixels = int(data.get('num_pixels') or 0)
+            self.wavelengths = list(data.get('wavelengths') or [])
+            self.driver = str(getattr(client, 'dll_path', '') or '')
+        self._broadcast()
+        return self.status()
+
+    def is_connected(self):
+        return bool(self.connected)
+
+    # ---- 暗谱 ----
+
+    def capture_dark(self, integration_time_ms=1.05, averages=1):
+        if not self.connected:
+            self.connect()
+        client = self._client
+        client.start_scan(integration_time_ms=integration_time_ms, averages=averages,
+                          trigger_mode='software')
+        data = client.poll_scan()
+        if not data.get('ready'):
+            raise SpectrometerError('暗谱采集失败：设备未在超时内返回数据')
+        self._dark_intensities = list(data.get('intensities') or [])
+        with self._lock:
+            self.has_dark = True
+            self.dark_captured_at = time.time()
+        self._broadcast()
+        return self.status()
+
+    # ---- 采集 ----
+
+    def start_measure(self, mode='single', integration_time_ms=1.05, averages=1,
+                      trigger_mode='software', trigger_edge='rising', delay_us=1.0,
+                      frame_count=50, interval_ms=100.0, subtract_dark=False):
+        if mode not in ('single', 'continuous', 'libs', 'time-series'):
+            raise SpectrometerError(f'mode 必须为 single/continuous/libs/time-series，收到 {mode!r}')
+        if not (isinstance(integration_time_ms, (int, float)) and integration_time_ms > 0):
+            raise SpectrometerError('integration_time_ms 必须为正数')
+        if not (isinstance(averages, int) and averages >= 1):
+            raise SpectrometerError('averages 必须 >= 1')
+        if not (isinstance(delay_us, (int, float)) and delay_us >= 0):
+            raise SpectrometerError('delay_us 不能为负')
+        if not (isinstance(frame_count, int) and frame_count >= 1):
+            raise SpectrometerError('frame_count 必须 >= 1')
+        if not (isinstance(interval_ms, (int, float)) and interval_ms >= 0):
+            raise SpectrometerError('interval_ms 不能为负')
+        if not self.connected:
+            self.connect()
+        with self._lock:
+            if self.acquiring:
+                self.acquiring = False
+        self._stop_event.clear()
+        if mode == 'libs':
+            trigger_mode = 'hardware'
+        with self._lock:
+            self.mode = mode
+            self.integration_time_ms = float(integration_time_ms)
+            self.averages = int(averages)
+            self.trigger_mode = trigger_mode
+            self.trigger_edge = trigger_edge
+            self.delay_us = float(delay_us)
+            self.frame_count = int(frame_count)
+            self.interval_ms = float(interval_ms)
+            self.subtract_dark = bool(subtract_dark)
+            self.acquiring = True
+            self.frames_acquired = 0
+            self.last_error = None
+        self._thread = threading.Thread(target=self._acquire_loop, daemon=True,
+                                       name='spec-acquire')
+        self._thread.start()
+        self._broadcast()
+        return self.status()
+
+    def _acquire_loop(self):
+        client = self._client
+        try:
+            client.start_scan(
+                integration_time_ms=self.integration_time_ms, averages=self.averages,
+                trigger_mode=self.trigger_mode, trigger_edge=self.trigger_edge,
+                delay_us=self.delay_us)
+            while not self._stop_event.is_set():
+                data = client.poll_scan()
+                if data.get('ready'):
+                    self._on_frame(data.get('intensities'))
+                    if self.mode == 'single':
+                        break
+                    if self.mode == 'time-series' and self.frames_acquired >= self.frame_count:
+                        break
+                if self.interval_ms > 0 and self.mode in ('time-series', 'continuous', 'libs'):
+                    self._sleep_interruptible(self.interval_ms)
+        except Exception as exc:
+            with self._lock:
+                self.last_error = f'{type(exc).__name__}: {exc}'
+        finally:
+            with self._lock:
+                self.acquiring = False
+            self._broadcast()
+
+    def _sleep_interruptible(self, ms):
+        deadline = time.time() + ms / 1000.0
+        while not self._stop_event.is_set() and time.time() < deadline:
+            time.sleep(min(0.02, max(0.0, deadline - time.time())))
+
+    def _on_frame(self, intensities):
+        if not intensities:
+            return
+        with self._lock:
+            raw = [float(v) for v in intensities]
+            if self.subtract_dark and self._dark_intensities is not None \
+                    and len(self._dark_intensities) == len(raw):
+                displayed = [max(0.0, a - b) for a, b in zip(raw, self._dark_intensities)]
+            else:
+                displayed = raw
+            self.intensities = displayed
+            self.frames_acquired += 1
+            self.peak_intensity = max(displayed)
+            if self.wavelengths and len(self.wavelengths) == len(displayed):
+                self.peak_wavelength_nm = self.wavelengths[displayed.index(self.peak_intensity)]
+            else:
+                self.peak_wavelength_nm = None
+            self.saturated = bool(max(raw) >= 65000.0)
+            self.last_acquired_at = time.time()
+        self._broadcast()
+
+    def stop(self):
+        self._stop_event.set()
+        client = self._client
+        if client is not None:
+            try:
+                client.stop_scan()
+            except Exception:
+                pass
+        with self._lock:
+            self.acquiring = False
+        self._broadcast()
+        return self.status()
+
+    def disconnect(self):
+        try:
+            self.stop()
+        finally:
+            client = self._client
+            self._client = None
+            if client is not None:
+                try:
+                    client.disconnect()
+                except Exception:
+                    pass
+            with self._lock:
+                self.connected = False
+            self._broadcast()
+
+    # ---- 送入浏览器 ----
+
+    def send_to_browser(self, browser_store, name=None):
+        with self._lock:
+            wavelengths = list(self.wavelengths)
+            intensities = list(self.intensities)
+        if not wavelengths or not intensities:
+            raise SpectrometerError('当前尚未采集到光谱数据')
+        if name is None:
+            stamp = time.strftime('%Y%m%d-%H%M%S')
+            name = f'avantes_{stamp}.csv'
+        lines = ['Wavelength (nm),Intensity (counts)']
+        lines.extend(f'{w:.2f},{i:.4f}' for w, i in zip(wavelengths, intensities))
+        csv_bytes = ('\n'.join(lines) + '\n').encode('utf-8')
+        ingested = browser_store.ingest_bytes(name, csv_bytes)
+        return {'file': name, 'payload': ingested}
+
+    # ---- 状态与 SSE ----
+
+    def status(self):
+        with self._lock:
+            return {
+                'connected': self.connected,
+                'acquiring': self.acquiring,
+                'driver': self.driver,
+                'serial_number': self.serial_number,
+                'user_friendly_name': self.user_friendly_name,
+                'num_pixels': self.num_pixels,
+                'wavelength_min_nm': self.wavelengths[0] if self.wavelengths else None,
+                'wavelength_max_nm': self.wavelengths[-1] if self.wavelengths else None,
+                'has_dark': self.has_dark,
+                'dark_captured_at': self.dark_captured_at,
+                'mode': self.mode,
+                'integration_time_ms': self.integration_time_ms,
+                'averages': self.averages,
+                'trigger_mode': self.trigger_mode,
+                'trigger_edge': self.trigger_edge,
+                'delay_us': self.delay_us,
+                'frame_count': self.frame_count,
+                'interval_ms': self.interval_ms,
+                'subtract_dark': self.subtract_dark,
+                'frames_acquired': self.frames_acquired,
+                'peak_intensity': self.peak_intensity,
+                'peak_wavelength_nm': self.peak_wavelength_nm,
+                'saturated': self.saturated,
+                'wavelengths': list(self.wavelengths),
+                'intensities': list(self.intensities),
+                'last_acquired_at': self.last_acquired_at,
+                'last_error': self.last_error,
+            }
+
+    def subscribe(self):
+        q = _SpecQueue(maxsize=8)
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self._lock:
+            self._subscribers.discard(q)
+
+    def _broadcast(self):
+        snapshot = self.status()
+        with self._lock:
+            subs = list(self._subscribers)
+        for q in subs:
+            q.put(snapshot)
+
+    def shutdown(self):
+        try:
+            self.disconnect()
+        finally:
+            with self._lock:
+                subs = list(self._subscribers)
+                self._subscribers.clear()
+            for q in subs:
+                q.put(SPECTROMETER_CLOSE_SENTINEL)
+
+
+SPECTROMETER_MANAGER = SpectrometerManager()
 
 
 if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] == '--probe':
