@@ -58,6 +58,16 @@ from simlibs_ui.experiment_energymeter import (
     ENERGYMETER_CONFIG, ENERGYMETER_MANAGER, ENERGYMETER_CLOSE_SENTINEL, EnergyMeterError,
 )
 from simlibs_ui.experiment_device_configs import DEVICE_SETTINGS, scan_device_configs, read_device_config_file
+from simlibs_ui.experiment_coordinator import (
+    COORDINATOR_CLOSE_SENTINEL, CoordinatorError, ExperimentCoordinator,
+)
+
+EXPERIMENT_COORDINATOR = ExperimentCoordinator(
+    stage_manager=STAGE_MANAGER,
+    spectrometer_manager=SPECTROMETER_MANAGER,
+    energymeter_manager=ENERGYMETER_MANAGER,
+    watch_manager=HOT_FOLDER_WATCHER,
+)
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -174,6 +184,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(ENERGYMETER_MANAGER.status())
             elif parts == ['api', 'experiment', 'energymeter', 'stream']:
                 self._energymeter_stream()
+            elif parts == ['api', 'experiment', 'one-click', 'status']:
+                self._json(EXPERIMENT_COORDINATOR.status())
+            elif parts == ['api', 'experiment', 'one-click', 'stream']:
+                self._one_click_stream()
             elif parts == ['api', 'experiment', 'device-configs']:
                 self._json(scan_device_configs())
             elif parts == ['api', 'experiment', 'device-configs', 'preview']:
@@ -283,6 +297,7 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ['api', 'shutdown']:
                 self._json({'stopping': True})
                 def stop():
+                    EXPERIMENT_COORDINATOR.shutdown()
                     BACKEND.shutdown(); STAGE_MANAGER.shutdown(); HOT_FOLDER_WATCHER.shutdown()
                     ENERGYMETER_MANAGER.shutdown(); SPECTROMETER_MANAGER.shutdown(); self.server.shutdown()
                 threading.Thread(target=stop, daemon=True).start()
@@ -452,6 +467,8 @@ class Handler(BaseHTTPRequestHandler):
                     range_value=body.get('range_value'),
                     trigger_threshold=body.get('trigger_threshold'),
                     mode=body.get('mode'),
+                    avg_time_ms=body.get('avg_time_ms'),
+                    avg_count=body.get('avg_count'),
                 ))
             except EnergyMeterError as exc:
                 raise ApiError(400, str(exc), 'energymeter_error')
@@ -470,10 +487,26 @@ class Handler(BaseHTTPRequestHandler):
                     wavelength_nm=body.get('wavelength_nm'),
                     range_value=body.get('range_value'),
                     trigger_threshold=body.get('trigger_threshold'),
+                    avg_time_ms=body.get('avg_time_ms'),
+                    avg_count=body.get('avg_count'),
                 )
                 self._json(ENERGYMETER_MANAGER.status())
             except EnergyMeterError as exc:
                 raise ApiError(400, str(exc), 'energymeter_error')
+        elif parts == ['api', 'experiment', 'one-click', 'start']:
+            try:
+                EXPERIMENT_COORDINATOR.start(
+                    stage_script=body.get('stage_script'),
+                    spec_params=body.get('spec_params'),
+                    energy_params=body.get('energy_params'),
+                    use_energymeter=body.get('use_energymeter', True),
+                    use_spectrometer=body.get('use_spectrometer', True),
+                )
+                self._json(EXPERIMENT_COORDINATOR.status())
+            except CoordinatorError as exc:
+                raise ApiError(400, str(exc), 'coordinator_error')
+        elif parts == ['api', 'experiment', 'one-click', 'stop']:
+            self._json(EXPERIMENT_COORDINATOR.stop())
         elif parts == ['api', 'experiment', 'device-configs']:
             avantes_ini_dir = body.get('avantes_ini_dir')
             thorlabs_config_dir = body.get('thorlabs_config_dir')
@@ -656,6 +689,32 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             SPECTROMETER_MANAGER.unsubscribe(q)
 
+    def _one_click_stream(self) -> None:
+        """GET /api/experiment/one-click/stream：SSE 一键联合采集状态流。
+        首帧 {'type':'status','status':...}，心跳 : ping\n\n，遇 COORDINATOR_CLOSE_SENTINEL 退出。"""
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        q = EXPERIMENT_COORDINATOR.subscribe()
+        try:
+            if not self._write_sse({'type': 'status', 'status': EXPERIMENT_COORDINATOR.status()}):
+                return
+            while True:
+                item = q.get(timeout=12)
+                if item is None:
+                    if not self._write_sse(None):
+                        return
+                    continue
+                if item is COORDINATOR_CLOSE_SENTINEL:
+                    return
+                if not self._write_sse({'type': 'status', 'status': item}):
+                    return
+        finally:
+            EXPERIMENT_COORDINATOR.unsubscribe(q)
+
     def _energymeter_stream(self) -> None:
         """GET /api/experiment/energymeter/stream：SSE 能量计状态流。
         连接即推 {'type':'status','status':...}，之后每条广播同格式，心跳 : ping\n\n，
@@ -719,6 +778,7 @@ def main() -> int:
     except KeyboardInterrupt:
         print("\n已停止")
     finally:
+        EXPERIMENT_COORDINATOR.shutdown()
         BACKEND.shutdown()
         STAGE_MANAGER.shutdown()
         HOT_FOLDER_WATCHER.shutdown()
