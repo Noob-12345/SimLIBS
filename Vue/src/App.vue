@@ -6,7 +6,7 @@ import AppIcon from './components/AppIcon.vue'
 import ThemeMenu from './components/ThemeMenu.vue'
 import RuntimeStatus from './components/RuntimeStatus.vue'
 import EnvironmentSetup from './components/EnvironmentSetup.vue'
-import { installEnvironmentSetup, uninstallEnvironmentSetup } from './lib/environment'
+import { envSetup, installEnvironmentSetup, uninstallEnvironmentSetup } from './lib/environment'
 import SinglePage from './pages/SinglePage.vue'
 import ExperimentPage from './pages/ExperimentPage.vue'
 import SpectrumBrowserPage from './pages/SpectrumBrowserPage.vue'
@@ -88,8 +88,18 @@ async function openRepository() {
   catch { repositoryError.value = '无法打开系统浏览器，请重试' }
   finally { repositoryOpening.value = false }
 }
-onMounted(async () => { maybeStartOnboardingOnFirstLaunch(); try { await connectBackend(false, savedPreferences.value.pythonPath); await refreshTasks() } catch { /* concrete connection error is visible below */ } })
-onUnmounted(() => { disposeTimers(); disposePreferences() })
+onMounted(async () => { try { await connectBackend(false, savedPreferences.value.pythonPath); await refreshTasks() } catch { /* concrete connection error is visible below */ } })
+let autoOnboardingScheduled = false
+let autoOnboardingTimer: ReturnType<typeof setTimeout> | undefined
+watch(() => service.connected && !envSetup.active, (ready) => {
+  if (!ready || autoOnboardingScheduled || onboarding.completed) return
+  autoOnboardingScheduled = true
+  autoOnboardingTimer = setTimeout(() => {
+    autoOnboardingTimer = undefined
+    if (service.connected && !envSetup.active && !onboarding.completed) maybeStartOnboardingOnFirstLaunch()
+  }, 500)
+})
+onUnmounted(() => { if (autoOnboardingTimer) clearTimeout(autoOnboardingTimer); disposeTimers(); disposePreferences() })
 </script>
 <template>
   <div class="app-shell">

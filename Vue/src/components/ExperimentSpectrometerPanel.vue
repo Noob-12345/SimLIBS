@@ -224,6 +224,9 @@ function onStart() {
   specState.frameCount = Number(frameCount.value)
   specState.intervalMs = Number(intervalMs.value)
   specState.subtractDark = darkBackground.value
+  specState.mode = (acquisitionMode.value || 'single') as SpectrometerMode
+  specState.triggerMode = triggerModeValue.value
+  specState.triggerEdge = triggerEdgeValue.value
   void startSpecMeasure()
 }
 function onSendToBrowser() {

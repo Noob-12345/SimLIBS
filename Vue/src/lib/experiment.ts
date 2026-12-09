@@ -76,7 +76,30 @@ export const state = reactive({
   scriptText: 'G,30,2,5',
   // 本次脚本执行起点（全局保留，切页不丢暂停断点；空闲态 UI 以实时硬件位置为准）。
   runOrigin: { x: 0, y: 0 },
+  // 已走过的绝对物理坐标轨迹（mm），全局保留切页不丢，用于示意图红化已走路程。
+  traveledTrail: [] as Array<[number, number]>,
 })
+
+// 已走轨迹追加：运动中按 0.05 mm 阈值采样；脚本结束/停止时补录终点接到实时十字准星。
+const TRAIL_MAX_POINTS = 2000
+function appendTraveledTrail(x: number, y: number, moving: boolean, finalize: boolean) {
+  const trail = state.traveledTrail
+  const last = trail.length ? trail[trail.length - 1] : null
+  const dist = last ? Math.hypot(x - last[0], y - last[1]) : Infinity
+  if (moving) {
+    if (!trail.length || dist >= 0.05) {
+      if (trail.length >= TRAIL_MAX_POINTS) trail.shift()
+      trail.push([x, y])
+    }
+  } else if (finalize && trail.length && dist >= 0.01) {
+    trail.push([x, y])
+  }
+}
+
+// 重置已走轨迹；传 start 时以该点为起点画一条红线（执行新程序前调用）。
+export function resetTraveledTrail(start?: [number, number]) {
+  state.traveledTrail = start ? [[start[0], start[1]]] : []
+}
 
 function applyStatus(status: StageStatus) {
   state.initialized = status.initialized
@@ -94,6 +117,7 @@ function applyStatus(status: StageStatus) {
     state.ioBits16 = padded
   }
   state.ioBits = state.ioBits16.slice(0, 6)
+  const prevRunning = state.scriptRunning
   state.scriptRunning = status.script_running
   state.scriptPaused = Boolean(status.script_paused)
   state.limitsEnabled = status.limits_enabled
@@ -103,6 +127,13 @@ function applyStatus(status: StageStatus) {
   state.calibrationError = status.calibration_error ?? null
   if (status.soft_limit_message) state.error = String(status.soft_limit_message)
   if (status.last_error) state.error = String(status.last_error)
+  // 已走轨迹：运动中采样，脚本刚结束/刚被停止时补录终点。
+  appendTraveledTrail(
+    status.x_pos,
+    status.y_pos,
+    Boolean(status.script_running || status.x_state === 1 || status.y_state === 1),
+    prevRunning && !status.script_running,
+  )
 }
 
 // 首次拉取 /api/experiment/status 时同步后端持久化的 params 与 dll_path。

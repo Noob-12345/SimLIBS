@@ -12,6 +12,8 @@ import {
   execStageScript,
   resumeStageScript,
   resetStageTravelLimits,
+  refreshExperimentStatus,
+  resetTraveledTrail,
 } from '../lib/experiment'
 
 import { STAGE_PATTERNS, type PatternId, type LineMode } from '../lib/stageTrajectory'
@@ -57,20 +59,99 @@ const manualViolation = computed<string | null>(() => {
   return outOfRangeText('x', x) ?? outOfRangeText('y', y)
 })
 
-// 有效轨迹起点：脚本运行/暂停时用锁定的 runOrigin；空闲设参态始终用实时硬件位置。
-const effectiveOrigin = computed(() =>
+// 展示原点：脚本运行/暂停时用锁定的 runOrigin（保留已中断轨迹与红色已走路径对齐）；
+// 空闲态用实时硬件位置。新程序校验起点始终取实时硬件位置，与展示原点分开。
+const displayOrigin = computed(() =>
   (state.scriptRunning || state.scriptPaused) ? state.runOrigin : { x: state.xPos, y: state.yPos }
 )
 
-// 计划轨迹（相对 effectiveOrigin 展开）超界提示（执行程序按钮据此禁用）
-const trajectoryViolation = computed<string | null>(() => {
-  for (const point of trajectory.value.points) {
-    const wx = effectiveOrigin.value.x + point[0]
-    const wy = effectiveOrigin.value.y + point[1]
-    const text = outOfRangeText('x', wx) ?? outOfRangeText('y', wy)
-    if (text) return text
+// 目标坐标越界文案（不含轴名前缀），用于组合「当前位置 + 将到达」提示。
+function axisRangeText(axis: 'x' | 'y', value: number): string {
+  const range = axis === 'x' ? limitRanges.value.x : limitRanges.value.y
+  if (!range) return ''
+  return axis.toUpperCase() + ' ' + formatNumber(value) + ' mm，超出安全限位 ['
+    + formatNumber(range[0]) + ', ' + formatNumber(range[1]) + '] mm'
+}
+
+// 纯函数：从 (startX, startY) 出发按顺序逐条模拟脚本，任一步超界即返回中文报错。
+// G 完整展开全部 cycles 次往返（不截断），X/Y 绝对坐标，XI/YI 累计增量，HOMEX/HOMEY 归零。
+function checkScriptBounds(scriptText: string, startX: number, startY: number): string | null {
+  const lines = scriptText.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  let curX = startX
+  let curY = startY
+  for (const raw of lines) {
+    const parts = raw.split(',').map(part => part.trim())
+    const cmd = (parts[0] ?? '').toUpperCase()
+    try {
+      if (cmd === 'G') {
+        const xSpan = parseFloat(parts[1])
+        const yStep = parseFloat(parts[2])
+        const cycles = parseInt(parts[3], 10)
+        if (!Number.isFinite(xSpan) || !Number.isFinite(yStep)
+          || !Number.isInteger(cycles) || cycles < 1) {
+          return '脚本指令格式错误：G,xSpan,yStep,cycles'
+        }
+        for (let i = 0; i < cycles; i++) {
+          const xTarget = curX + xSpan
+          if (outOfRangeText('x', xTarget)) {
+            return scriptViolationMessage(curX, curY, axisRangeText('x', xTarget))
+          }
+          const yTarget1 = curY + yStep
+          if (outOfRangeText('y', yTarget1)) {
+            return scriptViolationMessage(curX, curY, axisRangeText('y', yTarget1))
+          }
+          if (outOfRangeText('x', curX)) {
+            return scriptViolationMessage(curX, curY, axisRangeText('x', curX))
+          }
+          const yTarget2 = curY + 2 * yStep
+          if (outOfRangeText('y', yTarget2)) {
+            return scriptViolationMessage(curX, curY, axisRangeText('y', yTarget2))
+          }
+          curY = yTarget2
+        }
+      } else if (cmd === 'X' || cmd === 'Y') {
+        const value = parseFloat(parts[1])
+        if (!Number.isFinite(value)) return '脚本指令格式错误'
+        if (cmd === 'X') {
+          if (outOfRangeText('x', value)) return scriptViolationMessage(curX, curY, axisRangeText('x', value))
+          curX = value
+        } else {
+          if (outOfRangeText('y', value)) return scriptViolationMessage(curX, curY, axisRangeText('y', value))
+          curY = value
+        }
+      } else if (cmd === 'XI' || cmd === 'YI') {
+        const delta = parseFloat(parts[1])
+        if (!Number.isFinite(delta)) return '脚本指令格式错误'
+        if (cmd === 'XI') {
+          const next = curX + delta
+          if (outOfRangeText('x', next)) return scriptViolationMessage(curX, curY, axisRangeText('x', next))
+          curX = next
+        } else {
+          const next = curY + delta
+          if (outOfRangeText('y', next)) return scriptViolationMessage(curX, curY, axisRangeText('y', next))
+          curY = next
+        }
+      } else if (cmd === 'HOMEX') {
+        curX = 0
+      } else if (cmd === 'HOMEY') {
+        curY = 0
+      }
+    } catch {
+      return '脚本指令格式错误'
+    }
   }
   return null
+}
+
+function scriptViolationMessage(curX: number, curY: number, targetText: string): string {
+  return '当前位置 (X ' + formatNumber(curX) + ', Y ' + formatNumber(curY)
+    + ') mm，执行本程序将到达 ' + targetText + '，请先双轴回零或调小行程'
+}
+
+// 计划/自定义脚本从当前实时硬件位置执行的超界提示（无论空闲还是暂停态都校验）。
+const trajectoryViolation = computed<string | null>(() => {
+  if (!customScript.value && patternScript.value.error) return patternScript.value.error
+  return checkScriptBounds(state.scriptText, state.xPos, state.yPos)
 })
 
 // 实时位置超界（屏幕亮点转红提示）
@@ -422,15 +503,24 @@ function onMoveXY() {
 function onHomeBoth() {
   state.runOrigin.x = 0
   state.runOrigin.y = 0
+  resetTraveledTrail()
   void runAction('双轴已回零', () => homeStage('both'))
 }
 function onSetLimits() { void runAction('限位已设置', () => setStageLimits(true)) }
 function onCancelLimits() { void runAction('限位已取消', () => setStageLimits(false)) }
 function onSaveParams() { void runAction('参数已应用', () => saveStageParams()) }
-// 示意图模式先校验参数；自定义脚本直接下发用户内容。
-function onExec() {
-  if (trajectoryViolation.value) {
-    state.error = trajectoryViolation.value
+// 执行程序：先拉取硬件最新实时位置，再从当前真实位置校验超限；
+// 超限直接写入 state.error 拒绝下发，通过后锁定 runOrigin 并重置已走红色轨迹。
+async function onExec() {
+  if (state.busy || state.scriptRunning) return
+  try {
+    await refreshExperimentStatus()
+  } catch {
+    // 沿用最新 SSE 坐标
+  }
+  const violation = checkScriptBounds(state.scriptText, state.xPos, state.yPos)
+  if (violation) {
+    state.error = violation
     state.notice = ''
     return
   }
@@ -440,11 +530,14 @@ function onExec() {
     return
   }
   // 执行时把当下硬件位置记为轨迹起点，屏幕亮点随之对齐。
-  state.runOrigin.x = state.xPos
-  state.runOrigin.y = state.yPos
+  state.runOrigin = { x: state.xPos, y: state.yPos }
+  resetTraveledTrail([state.xPos, state.yPos])
   void runAction(undefined, () => execStageScript())
 }
-function onResume() { void runAction('已继续运行', () => resumeStageScript()) }
+function onResume() {
+  // 继续运行走原网格剩余步骤，保留已走红色轨迹以便无缝续画。
+  void runAction('已继续运行', () => resumeStageScript())
+}
 function onReconnect() { void runAction('已重新连接', () => initStage()) }
 function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 </script>
@@ -475,7 +568,8 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
     <!-- 第 1 层：实时轨迹屏（集成 Wave 1 StageTrajectoryScreen） -->
     <StageTrajectoryScreen
       :points="trajectory.points"
-      :run-origin="effectiveOrigin"
+    :run-origin="displayOrigin"
+    :traveled-trail="state.traveledTrail"
       :live-pos="{ x: state.xPos, y: state.yPos }"
       :boundary-corners="boundaryCorners"
       :bounds-label-max="boundsLabelMax"

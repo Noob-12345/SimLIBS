@@ -891,6 +891,10 @@ class EnergymeterHttpTests(unittest.TestCase):
         self.assertFalse(body['connected'])
         status, body = self.request('POST', '/api/experiment/energymeter/start', {})
         self.assertEqual(status, 200)
+        self.assertIsInstance(body, dict)
+        self.assertIsNotNone(body)
+        self.assertTrue(body['connected'])
+        self.assertTrue(body['monitoring'])
         deadline = __import__('time').time() + 5
         while __import__('time').time() < deadline and self.mgr.status()['shot_count'] < 2:
             __import__('time').sleep(0.02)

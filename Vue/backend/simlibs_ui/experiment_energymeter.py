@@ -725,7 +725,10 @@ class _EnergyQueue:
             pass
 
     def get(self, timeout=None):
-        return self._q.get(timeout=timeout)
+        try:
+            return self._q.get(timeout=timeout)
+        except queue.Empty:
+            return None
 
     def empty(self):
         return self._q.empty()
@@ -1038,6 +1041,8 @@ class EnergyMeterManager:
                 self._thread.start()
             self._broadcast()
 
+        return self.status()
+
     def _run(self):
         while not self._stop_event.is_set() and self.monitoring:
             try:
@@ -1080,6 +1085,8 @@ class EnergyMeterManager:
             self.monitoring = False
             self._broadcast()
 
+        return self.status()
+
     def stop(self):
         with self._lock:
             self.monitoring = False
@@ -1100,11 +1107,15 @@ class EnergyMeterManager:
         with self._lock:
             self._broadcast()
 
+        return self.status()
+
     def clear(self):
         with self._lock:
             self._reset_stats()
             self.waiting_pulse = False
             self._broadcast()
+
+        return self.status()
 
     def update_params(self, wavelength_nm=None, range_value=None, trigger_threshold=None,
                       avg_time_ms=None, avg_count=None):
@@ -1180,6 +1191,8 @@ class EnergyMeterManager:
                 except Exception as error:
                     self.last_error = str(error)
             self._broadcast()
+
+        return self.status()
 
     def shutdown(self):
         self.stop()

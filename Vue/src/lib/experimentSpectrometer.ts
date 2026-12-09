@@ -70,7 +70,8 @@ export const specState = reactive({
   error: '',
 })
 
-function applyStatus(status: SpectrometerStatus) {
+function applyStatus(status: SpectrometerStatus | null | undefined) {
+  if (!status || typeof status !== 'object') return
   specState.connected = status.connected
   specState.acquiring = status.acquiring
   specState.driver = status.driver
@@ -81,21 +82,21 @@ function applyStatus(status: SpectrometerStatus) {
   specState.wavelengthMaxNm = status.wavelength_max_nm
   specState.hasDark = status.has_dark
   specState.darkCapturedAt = status.dark_captured_at
-  specState.mode = status.mode
-  specState.integrationTimeMs = status.integration_time_ms
-  specState.averages = status.averages
-  specState.triggerMode = status.trigger_mode
-  specState.triggerEdge = status.trigger_edge
-  specState.delayUs = status.delay_us
-  specState.frameCount = status.frame_count
-  specState.intervalMs = status.interval_ms
-  specState.subtractDark = status.subtract_dark
+  if (status.mode) specState.mode = status.mode
+  if (status.averages != null) specState.averages = status.averages
+  if (status.trigger_mode) specState.triggerMode = status.trigger_mode
+  if (status.trigger_edge) specState.triggerEdge = status.trigger_edge
+  if (status.integration_time_ms != null) specState.integrationTimeMs = status.integration_time_ms
+  if (status.delay_us != null) specState.delayUs = status.delay_us
+  if (status.frame_count != null) specState.frameCount = status.frame_count
+  if (status.interval_ms != null) specState.intervalMs = status.interval_ms
+  if (status.subtract_dark != null) specState.subtractDark = status.subtract_dark
   specState.framesAcquired = status.frames_acquired
   specState.peakIntensity = status.peak_intensity
   specState.peakWavelengthNm = status.peak_wavelength_nm
   specState.saturated = status.saturated
-  specState.wavelengths = status.wavelengths
-  specState.intensities = status.intensities
+  if (Array.isArray(status.wavelengths)) specState.wavelengths = status.wavelengths
+  if (Array.isArray(status.intensities)) specState.intensities = status.intensities
   specState.lastAcquiredAt = status.last_acquired_at
   specState.lastError = status.last_error
 }
@@ -134,11 +135,11 @@ export async function startSpecMeasure() {
   specState.busy = true; specState.error = ''; specState.notice = ''
   try {
     const status = await request<SpectrometerStatus>('/experiment/spectrometer/measure', {
-      mode: specState.mode,
+      mode: specState.mode || 'single',
       integration_time_ms: specState.integrationTimeMs,
       averages: specState.averages,
-      trigger_mode: specState.triggerMode,
-      trigger_edge: specState.triggerEdge,
+      trigger_mode: specState.triggerMode || 'software',
+      trigger_edge: specState.triggerEdge || 'rising',
       delay_us: specState.delayUs,
       frame_count: specState.frameCount,
       interval_ms: specState.intervalMs,

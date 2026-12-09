@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, watch } from 'vue'
+import { envSetup } from '../lib/environment'
 import {
   onboarding,
   ONBOARDING_STEPS,
@@ -190,7 +191,7 @@ onUnmounted(() => {
 <template>
   <Teleport to="body">
     <Transition name="onboarding">
-      <div v-if="onboarding.open" class="onboarding-root" role="dialog" aria-modal="true" :aria-label="currentStep?.title">
+      <div v-if="onboarding.open && !envSetup.active" class="onboarding-root" role="dialog" aria-modal="true" :aria-label="currentStep?.title">
         <!-- Click interceptor -->
         <div class="onboarding-interceptor" @click="skipOnboarding" />
         <!-- Spotlight -->

@@ -756,17 +756,17 @@ onMounted(() => {
 .spectrometer-tag.error { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, var(--border)); background: color-mix(in srgb, var(--bad) 10%, var(--panel)) }
 
 /* 封面总览页 */
-/* 封面总览页：3 列等宽对称 */
-.experiment-cover { min-height: calc(100dvh - 128px); display: flex; flex-direction: column; justify-content: center; align-items: center; width: min(1180px, 100%); margin: 0 auto; padding: 36px 28px; box-sizing: border-box; gap: 32px }
+/* 封面总览页：2 列横向图文卡 */
+.experiment-cover { min-height: calc(100dvh - 128px); display: flex; flex-direction: column; justify-content: center; align-items: center; width: min(1000px, 100%); margin: 0 auto; padding: 32px 24px; box-sizing: border-box; gap: 28px }
 .cover-hero { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center }
 .cover-hero h2 { margin: 0 }
 .cover-subtitle { margin: 0; color: var(--muted) }
 .cover-actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; margin-top: 6px }
-.module-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; width: 100% }
-.module-card { display: flex; flex-direction: column; gap: 12px; text-align: left; padding: 18px; border-radius: 14px; border: 1px solid var(--border); background: var(--panel); cursor: pointer; font: inherit; color: inherit; transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease; overflow: hidden }
-.module-card-main { display: flex; flex-direction: column; gap: 7px }
-.module-art { flex: none; align-self: center; transition: transform .18s ease; margin-top: auto }
-.module-card:hover .module-art { transform: translateY(-2px) }
+.module-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; width: 100% }
+.module-card { display: flex; flex-direction: row; align-items: stretch; gap: 14px; text-align: left; padding: 18px; border-radius: 14px; border: 1px solid var(--border); background: var(--panel); cursor: pointer; font: inherit; color: inherit; transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease; overflow: hidden }
+.module-card-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 7px }
+.module-art { flex: none; align-self: center; transition: transform .18s ease }
+.module-card:hover .module-art { transform: translateY(-1px) }
 .module-card:hover { transform: translateY(-2px); box-shadow: 0 8px 22px color-mix(in srgb, var(--text) 10%, transparent) }
 .module-card.is-ok { border-color: color-mix(in srgb, var(--good) 45%, var(--border)) }
 .module-card.is-warning { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 7%, var(--panel)) }
@@ -911,8 +911,7 @@ onMounted(() => {
 .workbench-alert.is-error { border-color: color-mix(in srgb, var(--bad) 55%, var(--border)); background: color-mix(in srgb, var(--bad) 8%, var(--panel)); color: var(--bad) }
 .workbench-alert.is-warning { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 8%, var(--panel)); color: var(--runtime-warning) }
 
-@media (max-width: 1020px) { .module-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) } }
-@media (max-width: 680px) { .module-grid { grid-template-columns: minmax(0, 1fr) } }
+@media (max-width: 720px) { .module-grid { grid-template-columns: 1fr } }
 @media (max-width: 520px) { .module-card { gap: 10px; padding: 15px } }
 @media (max-width: 1120px) {
   .workbench-grid { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 0; gap: 16px }

@@ -10,6 +10,7 @@ export interface TrajectoryScreenGeom {
   mapped: Array<[number, number]>
   livePoint: [number, number]
   boundsMapped: Array<[number, number]> | null
+  trailMapped: Array<[number, number]>
 }
 
 // label 用于 1 行 4 列的微型按键，full 用于屏幕 HUD。
@@ -37,23 +38,26 @@ const PAD_BOTTOM = 22
  * - runOrigin：执行程序时锁定的硬件位置；
  * - live：实时物理坐标（与边界角点同属绝对坐标系）；
  * - boundaryCorners：真实工作台安全边界角点（物理坐标），未标定时为 null。
+ * - trail：已走过的绝对物理坐标轨迹（mm），与计划轨迹、实时亮点同一映射。
  */
 export function computeScreenGeometry(
   points: Array<[number, number]>,
   runOrigin: { x: number; y: number },
   live: [number, number],
   boundaryCorners: Array<[number, number]> | null,
+  trail?: Array<[number, number]>,
 ): TrajectoryScreenGeom {
   const originX = runOrigin.x
   const originY = runOrigin.y
   const world = points.map(point => [originX + point[0], originY + point[1]] as [number, number])
   // 真实工作台安全边界一并纳入取景，保证边界框始终可见。
   const boundsWorld = boundaryCorners ?? []
+  const trailWorld = trail ?? []
   let minX = Infinity
   let maxX = -Infinity
   let minY = Infinity
   let maxY = -Infinity
-  for (const point of world.concat([live]).concat(boundsWorld)) {
+  for (const point of world.concat([live]).concat(boundsWorld).concat(trailWorld)) {
     if (point[0] < minX) minX = point[0]
     if (point[0] > maxX) maxX = point[0]
     if (point[1] < minY) minY = point[1]
@@ -79,6 +83,7 @@ export function computeScreenGeometry(
     mapped: world.map(point => mapPoint(point[0], point[1])),
     livePoint: mapPoint(live[0], live[1]),
     boundsMapped: boundsWorld.length ? boundsWorld.map(point => mapPoint(point[0], point[1])) : null,
+    trailMapped: trailWorld.map(point => mapPoint(point[0], point[1])),
   }
 }
 

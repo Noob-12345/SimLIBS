@@ -810,6 +810,11 @@ class StageManager:
                             self._travel_limits[key] = float(value) if value is not None else None
                         else:
                             self._travel_limits[key] = value
+                # 旧版本遗留未设限配置：calibrated=False 且两轴上限均为 None 且未显式清除，
+                # 自动沿用安全的 40 × 40 mm 默认限位，防止实机老配置静默关闭软限位。
+                if (not limits.get('calibrated') and limits.get('x_max') is None
+                        and limits.get('y_max') is None and not limits.get('user_cleared')):
+                    self._travel_limits = dict(DEFAULT_TRAVEL_LIMITS)
                 if data.get('dll_path'):
                     self._dll_path = str(data['dll_path'])
         except (OSError, ValueError, TypeError):
@@ -1231,6 +1236,7 @@ class StageManager:
                 limits['calibrated'] = True
                 limits['calibrated_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
                 self._travel_limits = limits
+                limits.pop('user_cleared', None)
             self._save_params()
         finally:
             self._sync_soft_limits()
@@ -1257,6 +1263,7 @@ class StageManager:
                 limits['y_max'] = float(y_max)
             limits['calibrated'] = True
             limits['calibrated_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+            limits.pop('user_cleared', None)
             self._travel_limits = limits
         self._save_params()
         self._sync_soft_limits()
@@ -1273,6 +1280,7 @@ class StageManager:
                     'x_min': 0.0, 'x_max': None,
                     'y_min': 0.0, 'y_max': None,
                     'calibrated_at': None,
+                    'user_cleared': True,
                 }
         self._save_params()
         self._sync_soft_limits()

@@ -83,7 +83,8 @@ function persistDisplayDigits(digits: 3 | 4 | 5) {
 }
 energyState.displayDigits = loadDisplayDigits()
 
-function applyStatus(status: EnergyMeterStatus) {
+function applyStatus(status: EnergyMeterStatus | null | undefined) {
+  if (!status || typeof status !== 'object') return
   energyState.connected = status.connected
   energyState.monitoring = status.monitoring
   energyState.paused = status.paused

@@ -23,6 +23,7 @@ import threading
 import time
 import itertools
 import math
+import queue
 from pathlib import Path
 
 from simlibs_ui.experiment_stage import default_data_dir
@@ -535,7 +536,7 @@ class _SpecQueue:
         return self._queue.qsize()
 
 
-class AvantesSessionClient:
+class SpectrometerSessionClient:
     """管理 SimLIBS.AvantesBridge.exe --session <dll> 的 JSON-Lines 采集会话。
 
     非阻塞三命令模式：start_scan / poll_scan / stop_scan，
@@ -550,6 +551,8 @@ class AvantesSessionClient:
         self._proc = None
         self._lock = threading.Lock()
         self._counter = itertools.count(1)
+        self._line_queue = None
+        self._reader = None
 
     @property
     def dll_path(self):
@@ -568,23 +571,32 @@ class AvantesSessionClient:
         self._dll_resolved = dll
         if not self._exe.exists():
             raise SpectrometerError(f'桥接程序不存在：{self._exe}')
+        creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
         self._proc = subprocess.Popen(
             [str(self._exe), '--session', dll],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, encoding='utf-8', bufsize=1)
+            stderr=subprocess.DEVNULL, text=True, encoding='utf-8', bufsize=1,
+            creationflags=creationflags)
+        self._line_queue = queue.Queue()
+        self._reader = threading.Thread(target=self._reader_loop, daemon=True)
+        self._reader.start()
+
+    def _reader_loop(self):
+        proc = self._proc
+        q = self._line_queue
+        try:
+            for line in proc.stdout:
+                q.put(line)
+        except Exception:
+            pass
+        q.put(None)
 
     def _readline(self, cmd, timeout):
-        import selectors
-        sel = selectors.DefaultSelector()
         try:
-            sel.register(self._proc.stdout, selectors.EVENT_READ)
-            ready = sel.select(timeout)
-        finally:
-            sel.close()
-        if not ready:
+            line = self._line_queue.get(timeout=timeout)
+        except queue.Empty:
             raise SpectrometerError(f'桥接响应超时（{timeout:.0f}s）：{cmd}')
-        line = self._proc.stdout.readline()
-        if not line:
+        if line is None or not line:
             raise SpectrometerError(f'桥接会话意外退出：{cmd}')
         return line
 
@@ -593,8 +605,12 @@ class AvantesSessionClient:
         req_id = f'spec-{next(self._counter)}-{int(time.time() * 1000)}'
         payload = json.dumps({'id': req_id, 'cmd': cmd, 'args': args or {}}, ensure_ascii=False)
         with self._lock:
-            self._proc.stdin.write(payload + '\n')
-            self._proc.stdin.flush()
+            try:
+                self._proc.stdin.write(payload + '\n')
+                self._proc.stdin.flush()
+            except (OSError, BrokenPipeError, ValueError) as error:
+                self._reap()
+                raise SpectrometerError(f'桥接会话写入失败：{error}')
             line = self._readline(cmd, self._timeout)
         try:
             resp = json.loads(line)
@@ -630,16 +646,44 @@ class AvantesSessionClient:
     def close(self):
         proc = self._proc
         self._proc = None
+        self._reader = None
         if proc is not None:
             try:
-                if proc.poll() is None:
+                try:
                     proc.stdin.close()
-                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
             except Exception:
                 try:
                     proc.kill()
                 except Exception:
                     pass
+
+    def _reap(self):
+        proc = self._proc
+        self._proc = None
+        self._reader = None
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
 
     def is_alive(self):
         return self._proc is not None and self._proc.poll() is None
@@ -744,7 +788,7 @@ class SpectrometerManager:
     def _ensure_client(self):
         with self._lock:
             if self._client is None:
-                factory = self._client_factory or (lambda: AvantesSessionClient())
+                factory = self._client_factory or (lambda: SpectrometerSessionClient())
                 self._client = factory()
             return self._client
 

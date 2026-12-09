@@ -22,6 +22,7 @@ const props = defineProps<{
   boundsViolation: boolean
   trajectoryViolation: boolean
   liveOutOfRange: boolean
+  traveledTrail?: Array<[number, number]>
   compact?: boolean
 }>()
 
@@ -30,6 +31,7 @@ const geom = computed(() => computeScreenGeometry(
   props.runOrigin,
   [props.livePos.x, props.livePos.y],
   props.boundaryCorners,
+  props.traveledTrail,
 ))
 
 const screenPath = computed(() => {
@@ -67,6 +69,12 @@ const liveCross = computed(() => {
     + ' M ' + point[0].toFixed(2) + ' ' + (point[1] - half).toFixed(2) + ' V ' + (point[1] + half).toFixed(2)
 })
 
+const traveledPath = computed(() => {
+  const pts = geom.value.trailMapped
+  if (pts.length < 2) return ''
+  return 'M ' + pts.map(point => point[0].toFixed(2) + ' ' + point[1].toFixed(2)).join(' L ')
+})
+
 const boundsRect = computed(() => {
   const corners = geom.value.boundsMapped
   if (!corners || corners.length < 2) return null
@@ -93,6 +101,7 @@ const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
         <text class="bounds-axis-hint" :x="boundsRect.x + boundsRect.w + 16" :y="boundsRect.y + boundsRect.h / 2" text-anchor="start">↓ +Y</text>
       </g>
       <path v-if="screenPath" class="trace" :class="{ 'is-out-of-range': trajectoryViolation }" :d="screenPath" />
+      <path v-if="traveledPath" class="trace-traveled" :d="traveledPath" />
       <path v-if="arrowEnd" class="trace-arrow" :d="arrowEnd" />
       <path v-if="arrowStart" class="trace-arrow" :d="arrowStart" />
       <circle v-if="hasTrajectory" class="trace-start" :cx="startPoint.cx" :cy="startPoint.cy" r="2.6" />
@@ -112,6 +121,10 @@ const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
     </div>
     <span v-else class="hud hud-tr" :data-tone="runState.tone">{{ runState.text }}</span>
     <span class="hud hud-br" :title="patternNote">{{ screenRange }}</span>
+    <div class="trail-legend" aria-hidden="true">
+      <span class="legend-item"><i class="legend-dot legend-plan"></i>计划</span>
+      <span class="legend-item"><i class="legend-dot legend-traveled"></i>已走</span>
+    </div>
   </div>
 </template>
 
@@ -139,11 +152,20 @@ const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
 .screen-art { position: relative; z-index: 1; display: block; width: 100%; height: 100% }
 .trace {
   fill: none;
-  stroke: var(--accent-text);
+  stroke: #d97706;
   stroke-width: 1.5;
   stroke-linecap: round;
   stroke-linejoin: round;
   filter: drop-shadow(0 0 3px color-mix(in srgb, var(--accent) 40%, transparent));
+}
+:global(:root[data-theme='dark']) .stage-trajectory-screen .trace { stroke: #facc15 }
+.trace-traveled {
+  fill: none;
+  stroke: var(--bad);
+  stroke-width: 2.3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, #ef4444 55%, transparent));
 }
 .trace-arrow { fill: var(--accent); opacity: .9 }
 .trace-start { fill: var(--panel); stroke: var(--accent-text); stroke-width: 1.4 }
@@ -185,7 +207,7 @@ const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
   color: var(--muted);
 }
 .hud-br { bottom: 6px; right: 11px; font-family: var(--font-ui); font-variant-numeric: tabular-nums; white-space: nowrap }
-.bounds rect { fill: color-mix(in srgb, var(--bad) 5%, transparent); stroke: var(--bad); stroke-width: 1.4; stroke-dasharray: 5 3 }
+.bounds rect { fill: color-mix(in srgb, var(--bad) 5%, transparent); stroke: var(--bad); stroke-width: 1.2; stroke-dasharray: 5 3; opacity: .72 }
 .bounds text { fill: var(--bad); font-weight: 600; font-size: 10.5px; font-family: var(--font-ui); font-variant-numeric: tabular-nums }
 .bounds-axis-hint { fill: color-mix(in srgb, var(--bad) 40%, transparent); font-weight: 500; font-size: 9px; font-family: var(--font-ui); font-variant-numeric: tabular-nums }
 .bounds.is-out-of-range rect { fill: color-mix(in srgb, var(--bad) 14%, transparent); stroke: var(--bad); stroke-width: 1.9; stroke-dasharray: none }
@@ -193,6 +215,13 @@ const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
 .trace.is-out-of-range { stroke: var(--bad); filter: drop-shadow(0 0 3px color-mix(in srgb, var(--bad) 53%, transparent)) }
 .live.is-out-of-range .live-core { fill: var(--bad); stroke: var(--panel); filter: drop-shadow(0 0 5px var(--bad)) }
 .live.is-out-of-range .live-cross { stroke: var(--bad) }
+/* 已走路程图例：黄点计划 / 红点已走 */
+.trail-legend { position: absolute; right: 11px; bottom: 24px; z-index: 2; display: inline-flex; gap: 10px; font-size: var(--text-meta); color: var(--muted); font-family: var(--font-ui) }
+.legend-item { display: inline-flex; align-items: center; gap: 4px }
+.legend-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block }
+.legend-plan { background: #d97706 }
+:global(:root[data-theme='dark']) .stage-trajectory-screen .legend-plan { background: #facc15 }
+.legend-traveled { background: var(--bad) }
 .hud-tr.calibrating-hud {
   display: flex;
   flex-direction: column;

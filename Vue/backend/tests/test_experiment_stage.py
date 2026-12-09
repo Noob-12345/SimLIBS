@@ -814,6 +814,44 @@ class StageManagerMockTests(unittest.TestCase):
         mgr.exec(['XI,20'])
         self.assertTrue(_wait_script_done(mgr))
 
+    def test_legacy_unset_limits_upgrade_to_default_40x40(self):
+        """旧版 stage_params.json（未设限且无 user_cleared）启动自动升级为 40 × 40 mm 保护。"""
+        td = tempfile.mkdtemp()
+        self.addCleanup(self._cleanup_dir, td)
+        params_path = Path(td) / 'stage_params.json'
+        params_path.write_text(json.dumps({
+            'x_speed': 2.0, 'y_speed': 1.0, 'x_acc': 10.0, 'y_acc': 10.0,
+            'travel_limits': {'calibrated': False, 'x_min': 0.0, 'x_max': None,
+                              'y_min': 0.0, 'y_max': None, 'calibrated_at': None},
+        }), encoding='utf-8')
+        mgr = StageManager(mock=True, data_dir=td)
+        self.assertTrue(mgr._travel_limits['calibrated'])
+        self.assertEqual(mgr._travel_limits['x_max'], 40.0)
+        self.assertEqual(mgr._travel_limits['y_max'], 40.0)
+
+    def test_reset_travel_limits_marks_user_cleared_and_keeps_uncalibrated(self):
+        """显式 reset 持久化 user_cleared=True，重载后保持未标定态不被升级。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.reset_travel_limits()
+        self.assertFalse(mgr._travel_limits['calibrated'])
+        self.assertIsNone(mgr._travel_limits['x_max'])
+        reloaded = StageManager(mock=True, data_dir=mgr._data_dir)
+        self.assertFalse(reloaded._travel_limits['calibrated'])
+        self.assertIsNone(reloaded._travel_limits['x_max'])
+        on_disk = json.loads((mgr._data_dir / 'stage_params.json').read_text(encoding='utf-8'))
+        self.assertTrue(on_disk['travel_limits'].get('user_cleared'))
+
+    def test_exec_blocked_when_paused_at_current_position_plus_travel(self):
+        """平台停在 x=10.5 mm（中途 stop 后 script_paused=True），再跑 G,30,2,1 累计 40.5 被拦截。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        self._place_mgr_at(mgr, x=10.5)
+        mgr._client._script_paused = True
+        with self.assertRaises(StageError) as ctx:
+            mgr.exec(['G,30,2,1'])
+        self.assertIn('超出标定行程', str(ctx.exception))
+
 
 class BridgeCalibrationTests(unittest.TestCase):
     """桥接 EXE 标定协议：calibrate_limits 启动、stop 取消、状态字段完整。"""

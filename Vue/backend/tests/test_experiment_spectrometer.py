@@ -7,6 +7,7 @@ import os
 import struct
 import subprocess
 import sys
+import queue
 import tempfile
 import threading
 import time
@@ -28,7 +29,8 @@ from simlibs_ui.experiment_spectrometer import (
     AvsIdentityType, SpectrometerConfig, read_pe_machine, resolve_avantes_dll,
     probe_avaspec_dll_inprocess, probe_avantes_spectrometer, run_avantes_probe_subprocess,
     SpectrometerManager, SpectrometerError, MockSpectrometerClient,
-    AvantesSessionClient, SPECTROMETER_MANAGER, SPECTROMETER_CLOSE_SENTINEL,
+    SPECTROMETER_MANAGER, SPECTROMETER_CLOSE_SENTINEL,
+    SpectrometerSessionClient,
 )
 
 
@@ -978,3 +980,52 @@ class SpectrometerManagerTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SpectrometerSessionClientRegressionTests(unittest.TestCase):
+    """真实子进程回归：Windows 管道不得触发 OSError [WinError 10038]。
+
+    旧实现用 selectors.select() 监听子进程管道，Windows 的 select() 仅支持
+    socket，必然抛 WinError 10038。修复后改为后台守护读线程 + queue.Queue。
+    """
+
+    EXE = ROOT / 'spectrometer_bridge' / 'SimLIBS.AvantesBridge.exe'
+
+    def setUp(self):
+        if not self.EXE.is_file():
+            self.skipTest(f'桥接 EXE 缺失：{self.EXE}')
+
+    def test_real_subprocess_ping_no_winerror_10038(self):
+        client = SpectrometerSessionClient(
+            exe_path=str(self.EXE), dll_path='nonexistent.dll', timeout=10.0)
+        try:
+            data = client._request('ping')
+            self.assertTrue(data.get('pong'))
+            self.assertEqual(data.get('meas_config_bytes'), 41)
+        finally:
+            client.close()
+
+    def test_close_leaves_no_residual_process(self):
+        client = SpectrometerSessionClient(
+            exe_path=str(self.EXE), dll_path='nonexistent.dll', timeout=10.0)
+        client._request('ping')
+        client.close()
+        self.assertIsNone(client._proc)
+        self.assertFalse(client.is_alive())
+
+    def test_queue_timeout_raises_spectrometer_error(self):
+        client = SpectrometerSessionClient(
+            exe_path=str(self.EXE), dll_path='nonexistent.dll', timeout=0.3)
+        client._line_queue = queue.Queue()
+        with self.assertRaises(SpectrometerError) as ctx:
+            client._readline('ping', 0.2)
+        self.assertIn('超时', str(ctx.exception))
+
+    def test_eof_sentinel_raises_spectrometer_error(self):
+        client = SpectrometerSessionClient(
+            exe_path=str(self.EXE), dll_path='nonexistent.dll', timeout=5.0)
+        client._line_queue = queue.Queue()
+        client._line_queue.put(None)
+        with self.assertRaises(SpectrometerError) as ctx:
+            client._readline('ping', 1.0)
+        self.assertIn('意外退出', str(ctx.exception))
