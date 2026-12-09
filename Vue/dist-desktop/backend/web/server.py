@@ -476,10 +476,21 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'resumed': True})
         elif parts == ['api', 'experiment', 'calibrate_limits']:
             # 触发低速行程与限位标定；成功后 travel_limits 自动写入并持久化
-            self._json(STAGE_MANAGER.calibrate_limits())
+            axes = body.get('axes', 'both')
+            if not isinstance(axes, str):
+                raise ApiError(400, 'axes 必须为 x、y 或 both', 'validation')
+            if axes not in ('x', 'y', 'both'):
+                raise ApiError(400, 'axes 必须为 x、y 或 both', 'validation')
+            seek = body.get('max_seek_mm', 45.0)
+            if isinstance(seek, bool) or not isinstance(seek, (int, float)):
+                raise ApiError(400, 'max_seek_mm 必须为数字', 'validation')
+            self._json(STAGE_MANAGER.calibrate_limits(axes=axes, max_seek_mm=float(seek)))
         elif parts == ['api', 'experiment', 'travel_limits']:
             if body.get('reset'):
                 self._json(STAGE_MANAGER.reset_travel_limits())
+                return
+            if body.get('default'):
+                self._json(STAGE_MANAGER.reset_travel_limits(default=True))
                 return
             self._json(STAGE_MANAGER.set_travel_limits(
                 x_max=body.get('x_max'), y_max=body.get('y_max')))

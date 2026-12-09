@@ -23,7 +23,6 @@ import struct
 import subprocess
 import sys
 import math
-import math
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -274,61 +273,74 @@ def probe_thorlabs_dll_inprocess(dll_path, loader=None):
             manufacturer_buf = ctypes.create_string_buffer(256)
             get_rsrc_name(ctypes.c_uint32(0), ctypes.c_uint32(index), resource_buf)
             available_flag = ctypes.c_int16(0)
-            get_rsrc_info(ctypes.c_uint32(0), ctypes.c_uint32(index), model_buf, serial_buf,
-                          manufacturer_buf, ctypes.byref(available_flag))
-
-            available = available_flag.value != 0
-            in_use_by_other = not available
+            info_status = get_rsrc_info(ctypes.c_uint32(0), ctypes.c_uint32(index), model_buf,
+                                       serial_buf, manufacturer_buf, ctypes.byref(available_flag))
+            rsrc_info_available = info_status >= 0 and available_flag.value != 0
             device = {
                 'resource_name': _text(resource_buf.value),
                 'model_name': _text(model_buf.value),
                 'serial_number': _text(serial_buf.value),
                 'manufacturer': _text(manufacturer_buf.value),
-                'available': available,
-                'in_use_by_other': in_use_by_other,
+                'available': False,
+                'in_use_by_other': True,
                 'sensor_name': None,
                 'sensor_serial': None,
                 'sensor_type': None,
                 'sensor_type_label': None,
                 'is_energy_sensor': False,
-                'status_label': '被其他程序占用（如 Thorlabs OPM）' if in_use_by_other else '空闲可用',
+                'rsrc_info_status': info_status,
+                'rsrc_info_available': rsrc_info_available,
+                'init_status': None,
+                'init_status_hex': None,
+                'status_label': '被其他程序占用（如 Thorlabs OPM）',
             }
 
-            if available:
-                init_status = -1
-                session = ctypes.c_uint32(0)
+            session = ctypes.c_uint32(0)
+            session_open = False
+            init_status = init(resource_buf, ctypes.c_uint16(0), ctypes.c_uint16(0),
+                              ctypes.byref(session))
+            if init_status >= 0:
+                session_open = True
+                device['available'] = True
+                device['in_use_by_other'] = False
+                device['init_status'] = init_status
+                device['status_label'] = '空闲可用'
                 try:
-                    init_status = init(resource_buf, ctypes.c_uint16(0), ctypes.c_uint16(0),
-                                      ctypes.byref(session))
-                    if init_status < 0:
-                        device['status_label'] = f'初始化失败（{init_status}）'
-                    else:
-                        sensor_name_buf = ctypes.create_string_buffer(256)
-                        sensor_serial_buf = ctypes.create_string_buffer(256)
-                        sensor_message_buf = ctypes.create_string_buffer(256)
-                        sensor_type = ctypes.c_int16(0)
-                        sensor_subtype = ctypes.c_int16(0)
-                        sensor_flags = ctypes.c_int16(0)
-                        get_sensor_info(session, sensor_name_buf, sensor_serial_buf,
-                                        sensor_message_buf, ctypes.byref(sensor_type),
-                                        ctypes.byref(sensor_subtype), ctypes.byref(sensor_flags))
-                        sensor_name = _text(sensor_name_buf.value)
-                        sensor_serial = _text(sensor_serial_buf.value)
-                        type_value, type_name, type_label, is_energy = _sensor_type_fields(
-                            sensor_type.value, sensor_flags.value, sensor_name)
-                        device.update({
-                            'sensor_name': sensor_name,
-                            'sensor_serial': sensor_serial,
-                            'sensor_type': type_value,
-                            'sensor_type_label': type_label,
-                            'is_energy_sensor': is_energy,
-                            'status_label': '空闲可用',
-                        })
+                    sensor_name_buf = ctypes.create_string_buffer(256)
+                    sensor_serial_buf = ctypes.create_string_buffer(256)
+                    sensor_message_buf = ctypes.create_string_buffer(256)
+                    sensor_type = ctypes.c_int16(0)
+                    sensor_subtype = ctypes.c_int16(0)
+                    sensor_flags = ctypes.c_int16(0)
+                    get_sensor_info(session, sensor_name_buf, sensor_serial_buf,
+                                    sensor_message_buf, ctypes.byref(sensor_type),
+                                    ctypes.byref(sensor_subtype), ctypes.byref(sensor_flags))
+                    sensor_name = _text(sensor_name_buf.value)
+                    sensor_serial = _text(sensor_serial_buf.value)
+                    type_value, type_name, type_label, is_energy = _sensor_type_fields(
+                        sensor_type.value, sensor_flags.value, sensor_name)
+                    device.update({
+                        'sensor_name': sensor_name,
+                        'sensor_serial': sensor_serial,
+                        'sensor_type': type_value,
+                        'sensor_type_label': type_label,
+                        'is_energy_sensor': is_energy,
+                    })
                 except Exception as error:
                     device['status_label'] = f'探头信息读取异常：{type(error).__name__}'
                 finally:
-                    if init_status >= 0:
+                    if session_open:
                         close(session)
+                        session_open = False
+            else:
+                device['init_status'] = init_status
+                device['init_status_hex'] = '0x%08X' % (init_status & 0xFFFFFFFF)
+                busy_code = init_status & 0xFFFFFFFF
+                in_use_by_other = (not rsrc_info_available) or busy_code in (0xBFFF0072, 0xBFFF000F, 0xBFFF0011)
+                device['in_use_by_other'] = in_use_by_other
+                device['status_label'] = (
+                    f'被其他程序占用（如 Thorlabs OPM，{device["init_status_hex"]}）' if in_use_by_other
+                    else f'初始化失败（{device["init_status_hex"]}）')
             devices.append(device)
 
         return {'devices': devices, 'error': None}
@@ -648,13 +660,22 @@ def probe_thorlabs_energymeter(config=None, runner=subprocess.run, bridge_exe=No
         }
 
     serials = '、'.join(item.get('serial_number') or '未知序列号' for item in result_devices)
+    detail_lines = ['检测到设备 %d 台，但均不可用' % len(result_devices)]
+    for item in result_devices:
+        hex_code = item.get('init_status_hex')
+        hex_part = (', init_status_hex=' + str(hex_code)) if hex_code else ''
+        detail_lines.append('%s: rsrc_info_available=%s%s' % (
+            item.get('serial_number') or '未知序列号',
+            item.get('rsrc_info_available'),
+            hex_part))
     return {
         'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'warning', 'arch': arch,
         'ready': False, 'configured': bool(cfg.get('dll_path')), 'driver': str(dll_path),
         'dll_path': str(dll_path), 'dll_found': True, 'devices': result_devices,
         'summary': f'已检测到 {model}（序列号 {serials}），当前被其他程序占用（如 Thorlabs OPM）',
-        'guidance': '请关闭占用能量计的其他程序（如 Thorlabs OPM）后重新检测；本次检测为只读。',
-        'evidence': evidence + [f'检测到设备 {len(result_devices)} 台，但均不可用'],
+        'guidance': '请关闭占用能量计的其他程序（如 Thorlabs OPM）后重新检测；本次检测为只读。'
+                    '也可检查系统托盘中的 Thorlabs OPM / NI MAX，或重新插拔 PM100USB 以释放残留 VISA 句柄。',
+        'evidence': evidence + detail_lines,
     }
 
 

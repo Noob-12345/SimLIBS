@@ -35,15 +35,19 @@ DEFAULT_STAGE_PARAMS = {
     'y_acc': 10.0,       # Y 轴加速度
 }
 
-# 已标定安全行程默认值：未标定时不拦截（x_max/y_max 为 None）。
+# 默认安全行程：实测导轨 45 mm，预置 40 × 40 mm 开箱即保护（留 5 mm 余量）。
+# reset_travel_limits() 可显式清除为未标定态供放开调试；default=True 可一键恢复本默认值。
 DEFAULT_TRAVEL_LIMITS = {
-    'calibrated': False,
+    'calibrated': True,
     'x_min': 0.0,
-    'x_max': None,
+    'x_max': 40.0,
     'y_min': 0.0,
-    'y_max': None,
+    'y_max': 40.0,
     'calibrated_at': None,
 }
+
+# 默认最大单侧探测距离（mm）：与实测 45 mm 导轨匹配，范围 5~200。
+DEFAULT_MAX_SEEK_MM = 45.0
 
 
 class StageError(RuntimeError):
@@ -245,9 +249,21 @@ class Bridge9030Client:
         """继续执行上次被 stop() 中断的脚本剩余步骤。"""
         return self._request('resume')
 
-    def calibrate_limits(self):
+    def calibrate_limits(self, axes='both', max_seek_mm=DEFAULT_MAX_SEEK_MM):
         """手动触发低速行程与限位标定（后台执行，可被 stop() 取消）。"""
-        return self._request('calibrate_limits')
+        return self._request(
+            'calibrate_limits', {'axes': axes, 'max_seek_mm': float(max_seek_mm)})
+
+    def set_soft_limits(self, enabled, x_min=0.0, x_max=None, y_min=0.0, y_max=None):
+        """下发软限位到桥接（到达 x_max/y_max 即停）。旧桥接不认识该命令时优雅忽略。"""
+        try:
+            return self._request('set_soft_limits', {
+                'enabled': bool(enabled),
+                'x_min': float(x_min), 'x_max': None if x_max is None else float(x_max),
+                'y_min': float(y_min), 'y_max': None if y_max is None else float(y_max),
+            })
+        except StageError:
+            return {'ok': False, 'ignored': True}
 
     def read_status(self):
         return self._request('status')
@@ -280,7 +296,11 @@ class MockStageClient:
         self._y_target = 0.0
         self._x_state = 0    # 0 = 到位/空闲，1 = 运动中
         self._y_state = 0
-        self._io_bits = [0, 0, 0, 0, 0, 0, 0]   # 下标 1~6 对应 IO1~IO6
+        self._io_bits = [0] * 17   # 下标 1~16 对应 IO1~IO16
+        # 软限位（set_soft_limits 下发；到达 x_max/y_max 且正向运动即停机）
+        self._soft_limits = {'enabled': True, 'x_min': 0.0, 'x_max': 40.0, 'y_min': 0.0, 'y_max': 40.0}
+        self._soft_tripped = False
+        self._soft_msg = ''
         self._limits = True
         self._params = dict(DEFAULT_STAGE_PARAMS)
         self._script_running = False
@@ -321,10 +341,24 @@ class MockStageClient:
                                 self._y_state = 0
                     else:
                         step = max(speed * 0.05, 0.02)
-                        if tgt > cur:
+                        moving_positive = tgt > cur
+                        if moving_positive:
                             new = min(cur + step, tgt)
                         else:
                             new = max(cur - step, tgt)
+                        # 软限位：正向到达/超过 x_max/y_max 立即停机
+                        if self._soft_limits['enabled']:
+                            limit = (self._soft_limits['x_max'] if name == 'x'
+                                     else self._soft_limits['y_max'])
+                            if moving_positive and limit is not None and new >= limit:
+                                new = limit
+                                if name == 'x':
+                                    self._x_pos, self._x_target, self._x_state = new, new, 0
+                                else:
+                                    self._y_pos, self._y_target, self._y_state = new, new, 0
+                                self._soft_tripped = True
+                                self._soft_msg = '%s 轴到达软限位 %.1f mm，已自动停止' % (name.upper(), limit)
+                                break
                         if name == 'x':
                             self._x_pos, self._x_state = new, 1
                         else:
@@ -571,8 +605,16 @@ class MockStageClient:
             self._script_thread = threading.Thread(target=self._run_script, daemon=True)
             self._script_thread.start()
 
-    def calibrate_limits(self):
+    def calibrate_limits(self, axes='both', max_seek_mm=DEFAULT_MAX_SEEK_MM):
         """模拟低速行程与限位标定：后台线程执行，可被 stop() 取消。"""
+        if axes not in ('x', 'y', 'both'):
+            raise StageError('axes 必须为 x、y 或 both')
+        try:
+            seek = float(max_seek_mm)
+        except (TypeError, ValueError):
+            raise StageError('max_seek_mm 必须为数字')
+        if not math.isfinite(seek) or not (5.0 <= seek <= 200.0):
+            raise StageError('max_seek_mm 必须为 5~200 mm 之间的数字')
         with self._lock:
             if self._calibrating or (self._cal_thread is not None and self._cal_thread.is_alive()):
                 raise StageError('限位标定正在执行，请稍候再试')
@@ -583,10 +625,11 @@ class MockStageClient:
             self._calibration_stage = '正在开启硬件限位并切换低速...'
             self._calibrated_limits = None
             self._cal_stop = threading.Event()
-            self._cal_thread = threading.Thread(target=self._calibration_worker, daemon=True)
+            self._cal_thread = threading.Thread(
+                target=self._calibration_worker, args=(axes, seek), daemon=True)
             self._cal_thread.start()
 
-    def _calibration_worker(self):
+    def _calibration_worker(self, axes='both', max_seek_mm=60.0):
         def stage(text):
             with self._lock:
                 self._calibration_stage = text
@@ -600,9 +643,10 @@ class MockStageClient:
         try:
             stage('正在开启硬件限位并切换低速...')
             wait(300)
-            for name, hit in (('x', 60), ('y', 60)):
+            axis_names = ('x', 'y') if axes == 'both' else (axes,)
+            for name in axis_names:
                 stage('正在低速寻找 ' + name.upper() + ' 轴负限位 (0 mm)...')
-                self._set_target(name, -hit)
+                self._set_target(name, -max_seek_mm)
                 self._cal_stop.wait(0.35)
                 if self._cal_stop.is_set():
                     raise StageError('标定已被停止')
@@ -623,10 +667,11 @@ class MockStageClient:
                 self._set_target(name, 49)
                 self._cal_stop.wait(0.35)
             with self._lock:
-                self._calibrated_limits = {
-                    'x_min': 0.0, 'x_max': 50.0, 'y_min': 0.0, 'y_max': 50.0,
-                    'calibrated': True,
-                }
+                result = {'calibrated': True}
+                for name in axis_names:
+                    result[name + '_min'] = 0.0
+                    result[name + '_max'] = min(50.0, float(max_seek_mm))
+                self._calibrated_limits = result
                 self._calibration_stage = '标定完成'
         except StageError as exc:
             with self._lock:
@@ -639,6 +684,21 @@ class MockStageClient:
         finally:
             with self._lock:
                 self._calibrating = False
+
+    def set_soft_limits(self, enabled, x_min=0.0, x_max=None, y_min=0.0, y_max=None):
+        """设置软限位：enabled=False 完全放开；x_max/y_max 为 None 表示该轴不限制。"""
+        with self._lock:
+            self._soft_limits = {
+                'enabled': bool(enabled),
+                'x_min': float(x_min),
+                'x_max': None if x_max is None else float(x_max),
+                'y_min': float(y_min),
+                'y_max': None if y_max is None else float(y_max),
+            }
+            if enabled:
+                self._soft_tripped = False
+                self._soft_msg = ''
+        return {'ok': True, 'ignored': False}
 
     def close(self):
         with self._lock:
@@ -654,6 +714,9 @@ class MockStageClient:
                 'x_state': self._x_state,
                 'y_state': self._y_state,
                 'io_bits': list(self._io_bits[1:7]),
+                'io_bits_16': list(self._io_bits[1:17]),
+                'soft_limit_tripped': self._soft_tripped,
+                'soft_limit_message': self._soft_msg,
                 'script_running': self._script_running,
                 'script_paused': self._script_paused,
                 'script_step': self._resume_index,
@@ -764,6 +827,65 @@ class StageManager:
         except OSError as exc:
             self._last_error = f'参数保存失败：{exc}'
 
+    def _io_bits_16(self, data):
+        """16 位 IO 透传：底层未返回 io_bits_16 时以 io_bits 补零至 16 位。"""
+        raw = data.get('io_bits_16')
+        if isinstance(raw, (list, tuple)) and len(raw) >= 16:
+            return [int(bit) & 1 for bit in raw[:16]]
+        base = data.get('io_bits') or [0, 0, 0, 0, 0, 0]
+        out = [int(bit) & 1 for bit in base[:16]]
+        while len(out) < 16:
+            out.append(0)
+        return out
+
+    def _sync_soft_limits(self, enabled=None):
+        """把当前 travel_limits 同步下发给客户端（软限位双保险之一）。"""
+        if not self._initialized or self._client is None:
+            return
+        with self._lock:
+            limits = dict(self._travel_limits)
+        if enabled is None:
+            enabled = bool(limits.get('calibrated'))
+        try:
+            self._client.set_soft_limits(
+                enabled,
+                x_min=float(limits.get('x_min') or 0.0),
+                x_max=limits.get('x_max'),
+                y_min=float(limits.get('y_min') or 0.0),
+                y_max=limits.get('y_max'))
+        except StageError:
+            pass   # 客户端不支持时静默忽略
+
+    def _check_soft_limit_watchdog(self, status):
+        """Python 轮询层第二道看门狗：标定态下正向越过 x_max/y_max 立即急停。"""
+        data = getattr(status, '_mock_status', status)
+        if not isinstance(data, dict):
+            return
+        if data.get('calibrating'):
+            return
+        limits = data.get('travel_limits') or {}
+        if not limits.get('calibrated'):
+            return
+        with self._lock:
+            if self._client is None:
+                return
+            client = self._client
+        tripped = []
+        x_max = limits.get('x_max')
+        y_max = limits.get('y_max')
+        if data.get('x_state') == 1 and x_max is not None and float(data.get('x_pos', 0.0)) >= float(x_max):
+            tripped.append('X')
+        if data.get('y_state') == 1 and y_max is not None and float(data.get('y_pos', 0.0)) >= float(y_max):
+            tripped.append('Y')
+        if not tripped:
+            return
+        try:
+            client.stop()
+        except StageError:
+            pass
+        with self._lock:
+            self._last_error = '触发安全软限位（%s 已到达 %.1f mm），已自动立即停止' % (
+                '、'.join(tripped), float(x_max if 'X' in tripped else y_max))
     # ---- 生命周期 ----
 
     def init(self, dll_path=None, mock=None):
@@ -796,6 +918,7 @@ class StageManager:
             self._user_exited = False
             self._auto_init_attempted = False
             self._save_params()
+            self._sync_soft_limits()
             self._start_polling()
             return self.read_status()
 
@@ -856,6 +979,8 @@ class StageManager:
             except Exception:
                 status = None
             if status is not None:
+                self._check_soft_limit_watchdog(status)
+            if status is not None:
                 with self._lock:
                     subscribers = list(self._subscribers)
                 for q in subscribers:
@@ -885,14 +1010,18 @@ class StageManager:
         if axis not in ('x', 'y'):
             raise StageError('axis 必须为 x 或 y')
         self._require_initialized()
-        self._assert_axis_within_limits(axis, float(pos))
+        cur = self._current_pos()
+        self._assert_axis_within_limits(
+            axis, float(pos),
+            cur=(cur[0] if axis == 'x' else cur[1]) if cur else None)
         self._client.move(axis, float(pos))
 
     def move_xy(self, x, y):
         """双轴同时定位：一次请求同时下发 X、Y 目标。"""
         self._require_initialized()
-        self._assert_axis_within_limits('x', float(x))
-        self._assert_axis_within_limits('y', float(y))
+        cur = self._current_pos()
+        self._assert_axis_within_limits('x', float(x), cur=(cur[0] if cur else None))
+        self._assert_axis_within_limits('y', float(y), cur=(cur[1] if cur else None))
         self._client.move_xy(float(x), float(y))
 
     def stop(self):
@@ -962,13 +1091,25 @@ class StageManager:
     exec_script = exec
 
     def resume_script(self):
-        """继续执行上次 stop() 中断的脚本剩余步骤。"""
+        """继续执行上次 stop() 中断的脚本剩余步骤（先做累计越界校验）。"""
         self._require_initialized()
+        steps = getattr(self._client, '_script_steps', None)
+        index = getattr(self._client, '_resume_index', 0)
+        if steps is not None:
+            self._validate_script_within_limits(list(steps[index:]))
         return self._client.resume_script()
 
     # ---- 行程限位（标定 / 手动设定 / 清除）与软限位硬拦截 ----
 
-    def _assert_axis_within_limits(self, axis, pos):
+    def _current_pos(self):
+        """读取当前实时位置（读失败返回 None，仅影响报错文案，不影响拦截本身）。"""
+        try:
+            data = self._client.read_status()
+        except StageError:
+            return None
+        return (float(data.get('x_pos', 0.0) or 0.0), float(data.get('y_pos', 0.0) or 0.0))
+
+    def _assert_axis_within_limits(self, axis, pos, cur=None):
         """已标定时软限位硬拦截：超界直接抛 StageError，不下发硬件。"""
         with self._lock:
             limits = dict(self._travel_limits)
@@ -982,24 +1123,26 @@ class StageManager:
             return
         if pos < lo or pos > float(hi):
             raise StageError(
-                '%s 轴目标 %.3f mm 超出标定行程 [%.3f, %.3f] mm，已拦截'
-                % (name, pos, lo, float(hi)))
+                '%s 轴目标 %.3f mm（当前 %.3f mm）超出标定行程 [%.3f, %.3f] mm，已拦截'
+                % (name, pos, cur if cur is not None else float('nan'), lo, float(hi)))
 
     def _validate_script_within_limits(self, lines):
-        """已标定时对脚本做静态越界校验：以当前位置为起点展开 G/X/XI/Y/YI，Home 不校验。"""
+        """已标定时对脚本做累计坐标静态越界校验：以硬件实时位置为起点，
+        逐条累计虚拟当前位置 (cur_x, cur_y)，任一步超出行程即拦截
+        （防“当前 10 mm + 跑 40 mm”漏检）。"""
         with self._lock:
             limits = dict(self._travel_limits)
         if not limits.get('calibrated'):
             return
         try:
             data = self._client.read_status()
-        except StageError:
-            return   # 读不到当前位置时不拦截，交由硬件限位保护
-        x = float(data.get('x_pos', 0.0) or 0.0)
-        y = float(data.get('y_pos', 0.0) or 0.0)
+        except StageError as exc:
+            raise StageError('无法读取当前实时位置，已拦截程序执行以防超限') from exc
+        cur_x = float(data.get('x_pos', 0.0) or 0.0)
+        cur_y = float(data.get('y_pos', 0.0) or 0.0)
 
-        def check(axis, pos):
-            self._assert_axis_within_limits(axis, pos)
+        def check(axis, pos, cur):
+            self._assert_axis_within_limits(axis, pos, cur=cur)
 
         for raw in lines:
             parts = [p.strip() for p in str(raw).split(',')]
@@ -1011,58 +1154,92 @@ class StageManager:
                     x_target = float(parts[1])
                     y_step = float(parts[2])
                     count = int(parts[3])
-                    xstart, cur = x, y
+                    xstart = cur_x
                     for _ in range(count):
-                        check('x', xstart + x_target)
-                        cur += y_step
-                        check('y', cur)
-                        check('x', xstart)
-                        cur += y_step
-                        check('y', cur)
+                        check('x', cur_x + x_target, cur_x)
+                        check('y', cur_y + y_step, cur_y)
+                        check('x', cur_x, cur_x)
+                        check('y', cur_y + 2 * y_step, cur_y)
+                        cur_y += 2 * y_step
                 elif cmd in ('X', 'Y'):
-                    check(cmd.lower(), float(parts[1]))
+                    val = float(parts[1])
+                    if cmd == 'X':
+                        check('x', val, cur_x)
+                        cur_x = val
+                    else:
+                        check('y', val, cur_y)
+                        cur_y = val
                 elif cmd in ('XI', 'YI'):
-                    check(cmd[0].lower(), (x if cmd[0] == 'X' else y) + float(parts[1]))
-                # HomeX/HomeY：先向负限位寻零再重新设零，行程内安全，不校验
+                    delta = float(parts[1])
+                    if cmd == 'XI':
+                        nxt = cur_x + delta
+                        check('x', nxt, cur_x)
+                        cur_x = nxt
+                    else:
+                        nxt = cur_y + delta
+                        check('y', nxt, cur_y)
+                        cur_y = nxt
+                elif cmd == 'HOMEX':
+                    cur_x = 0.0
+                elif cmd == 'HOMEY':
+                    cur_y = 0.0
+                # 其他格式错误交由 exec 自身的解析校验报错
             except (ValueError, IndexError):
                 continue   # 格式错误交由 exec 自身的解析校验报错
 
-    def calibrate_limits(self):
-        """手动触发低速行程与限位标定；完成后自动写入并持久化 travel_limits。"""
+    def calibrate_limits(self, axes='both', max_seek_mm=DEFAULT_MAX_SEEK_MM):
+        """低速行程与限位标定；完成后按轴合并写入并持久化 travel_limits。"""
+        if axes not in ('x', 'y', 'both'):
+            raise StageError('axes 必须为 x、y 或 both')
+        try:
+            seek = float(max_seek_mm)
+        except (TypeError, ValueError):
+            raise StageError('max_seek_mm 必须为数字')
+        if not math.isfinite(seek) or not (5.0 <= seek <= 200.0):
+            raise StageError('max_seek_mm 必须为 5~200 mm 之间的数字')
         self._require_initialized()
-        self._client.calibrate_limits()
-        # 轮询等待标定结束（桥接后台线程 / Mock 后台线程均在此期间可被 stop() 取消）
-        deadline = time.monotonic() + 300.0
-        while time.monotonic() < deadline:
+        # 标定期间放开软限位，避免寻零/测程动作被看门狗误拦
+        self._sync_soft_limits(False)
+        try:
+            self._client.calibrate_limits(axes=axes, max_seek_mm=seek)
+            # 轮询等待标定结束（桥接后台线程 / Mock 后台线程均在此期间可被 stop() 取消）
+            deadline = time.monotonic() + 300.0
+            while time.monotonic() < deadline:
+                data = self._client.read_status()
+                if not data.get('calibrating'):
+                    break
+                time.sleep(0.1)
             data = self._client.read_status()
-            if not data.get('calibrating'):
-                break
-            time.sleep(0.1)
-        data = self._client.read_status()
-        error = data.get('calibration_error')
-        if error:
-            raise StageError(str(error))
-        limits = data.get('calibrated_limits')
-        if not isinstance(limits, dict) or not limits.get('calibrated'):
-            raise StageError('限位标定未返回有效结果')
-        x_max = limits.get('x_max')
-        y_max = limits.get('y_max')
-        if x_max is None or y_max is None:
-            raise StageError('限位标定结果缺少 x_max/y_max')
-        with self._lock:
-            self._travel_limits = {
-                'calibrated': True,
-                'x_min': float(limits.get('x_min') or 0.0),
-                'x_max': float(x_max),
-                'y_min': float(limits.get('y_min') or 0.0),
-                'y_max': float(y_max),
-                'calibrated_at': time.strftime('%Y-%m-%d %H:%M:%S'),
-            }
-        self._save_params()
+            error = data.get('calibration_error')
+            if error:
+                raise StageError(str(error))
+            result = data.get('calibrated_limits')
+            if not isinstance(result, dict) or not result.get('calibrated'):
+                raise StageError('限位标定未返回有效结果')
+            with self._lock:
+                limits = dict(self._travel_limits)
+                if axes in ('x', 'both'):
+                    if result.get('x_max') is None:
+                        raise StageError('限位标定结果缺少 x_max')
+                    limits['x_min'] = float(result.get('x_min') or 0.0)
+                    limits['x_max'] = float(result['x_max'])
+                if axes in ('y', 'both'):
+                    if result.get('y_max') is None:
+                        raise StageError('限位标定结果缺少 y_max')
+                    limits['y_min'] = float(result.get('y_min') or 0.0)
+                    limits['y_max'] = float(result['y_max'])
+                limits['calibrated'] = True
+                limits['calibrated_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+                self._travel_limits = limits
+            self._save_params()
+        finally:
+            self._sync_soft_limits()
         return self.read_status()
 
     def set_travel_limits(self, x_max=None, y_max=None):
         """手动设定行程并持久化（标定开关打开，x_max/y_max 必须为正数）。"""
+        if x_max is None and y_max is None:
+            raise StageError('请至少设置 X 或 Y 轴最大行程（mm）')
         for name, value in (('x_max', x_max), ('y_max', y_max)):
             if value is None:
                 continue
@@ -1082,13 +1259,23 @@ class StageManager:
             limits['calibrated_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
             self._travel_limits = limits
         self._save_params()
+        self._sync_soft_limits()
         return self.read_status()
 
-    def reset_travel_limits(self):
-        """清除标定：恢复默认未标定状态并持久化。"""
+    def reset_travel_limits(self, default=False):
+        """清除标定（恢复未标定态供放开调试）；default=True 一键恢复 40×40 默认安全限位。"""
         with self._lock:
-            self._travel_limits = dict(DEFAULT_TRAVEL_LIMITS)
+            if default:
+                self._travel_limits = dict(DEFAULT_TRAVEL_LIMITS)
+            else:
+                self._travel_limits = {
+                    'calibrated': False,
+                    'x_min': 0.0, 'x_max': None,
+                    'y_min': 0.0, 'y_max': None,
+                    'calibrated_at': None,
+                }
         self._save_params()
+        self._sync_soft_limits()
         return self.read_status()
 
     def _require_initialized(self):
@@ -1124,6 +1311,9 @@ class StageManager:
             'x_state': data.get('x_state', 0),
             'y_state': data.get('y_state', 0),
             'io_bits': data.get('io_bits', [0, 0, 0, 0, 0, 0]),
+            'io_bits_16': self._io_bits_16(data),
+            'soft_limit_tripped': bool(data.get('soft_limit_tripped', False)),
+            'soft_limit_message': data.get('soft_limit_message') or '',
             'script_running': data.get('script_running', False),
             'script_paused': data.get('script_paused', False),
             'script_step': data.get('script_step', 0),
@@ -1154,6 +1344,9 @@ class StageManager:
             'x_state': 0,
             'y_state': 0,
             'io_bits': [0, 0, 0, 0, 0, 0],
+            'io_bits_16': [0] * 16,
+            'soft_limit_tripped': False,
+            'soft_limit_message': '',
             'script_running': False,
             'script_paused': False,
             'script_step': 0,
