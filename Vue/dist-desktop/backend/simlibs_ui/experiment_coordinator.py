@@ -410,7 +410,11 @@ class _CoordinatorQueue:
         self._q.put(item)
 
     def get(self, timeout=None):
-        return self._q.get(timeout=timeout)
+        import queue
+        try:
+            return self._q.get(timeout=timeout)
+        except queue.Empty:
+            return None
 
 
 # server.py 传入实例；测试可注入

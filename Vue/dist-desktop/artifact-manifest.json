@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-09T13:03:12.972Z",
+  "collectedAt": "2026-12-09T15:39:19.348Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -11,15 +11,15 @@
       "kind": "windows-x64-application",
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
-      "bytes": 5286400,
-      "sha256": "732711aa684638727169a804c51a43f1e2b8184d032a4f1684a7375cf6dd2aef"
+      "bytes": 5287424,
+      "sha256": "05879dacc6007d4ba1806042e16289eb0edb1360a3f8389ecd10ad78baffbbeb"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6187634,
-      "sha256": "5e8669d048f80b1628237145faacdcd5c61b074c57787a881b7a0ffcf7d6899a"
+      "bytes": 6188875,
+      "sha256": "fa8e4f2c9c70aa3d61742a700be9fc6d5b2c15a5d081794e9d4bf11f81cf3261"
     },
     {
       "kind": "python-backend-resource",
@@ -84,8 +84,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_coordinator.py",
-      "bytes": 17209,
-      "sha256": "2dc6800518a13fc6816afef4592b9b106150bed8a6c7d321ec63d900fb3ec064"
+      "bytes": 17303,
+      "sha256": "575b768d2284c03cdf818aa1e321e9bbc0381472faadc170e1a240584da7f85a"
     },
     {
       "kind": "python-backend-resource",
@@ -96,20 +96,20 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_energymeter.py",
-      "bytes": 65965,
-      "sha256": "56257bbf31c9bcf24318242cfa77abc7723b6b1d988e02c9cf9414bfa82daa7a"
+      "bytes": 66199,
+      "sha256": "04d81471542412b4026ee5314689005dbe4e56bf6ef2c3c6d88d3f6eca8160ec"
     },
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_spectrometer.py",
-      "bytes": 42286,
-      "sha256": "8d226b0a9a05f854d5d74509b143da1907e79accf350563d7e22bed0832447aa"
+      "bytes": 43688,
+      "sha256": "dc8fe15ddd612c42ad3360cb719ea1af1e2b5ef9f0ad43e396a8d393f9dc627f"
     },
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_stage.py",
-      "bytes": 59149,
-      "sha256": "00299a061b44e381a5ae49d3fac86b04ec7b0c0fd2262876ce0431ef57f5b97d"
+      "bytes": 59767,
+      "sha256": "2d4f200bc51dfcbfdef649014f94ef5aed32807dee7ebacb25281e40975d6a4f"
     },
     {
       "kind": "python-backend-resource",
@@ -294,8 +294,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/web/server.py",
-      "bytes": 38615,
-      "sha256": "04d952c85fa13d1c8d69ce018b10eaed112ec6c5359ba9ee46e88bc6d07d29c2"
+      "bytes": 38870,
+      "sha256": "8cee545e60abd8be10743f394d7656ebc4bf0b8065b661ecf8b68cb21171567d"
     },
     {
       "kind": "python-backend-resource",

@@ -424,15 +424,15 @@ class Handler(BaseHTTPRequestHandler):
         elif parts == ['api', 'experiment', 'spectrometer', 'measure']:
             try:
                 self._json(SPECTROMETER_MANAGER.start_measure(
-                    mode=body.get('mode', 'single'),
-                    integration_time_ms=body.get('integration_time_ms', 1.05),
-                    averages=body.get('averages', 1),
-                    trigger_mode=body.get('trigger_mode', 'software'),
-                    trigger_edge=body.get('trigger_edge', 'rising'),
-                    delay_us=body.get('delay_us', 1.0),
-                    frame_count=body.get('frame_count', 50),
-                    interval_ms=body.get('interval_ms', 100.0),
-                    subtract_dark=body.get('subtract_dark', False),
+                    mode=body.get('mode') or 'single',
+                    integration_time_ms=1.05 if body.get('integration_time_ms') is None else body.get('integration_time_ms'),
+                    averages=1 if body.get('averages') is None else body.get('averages'),
+                    trigger_mode=body.get('trigger_mode') or 'software',
+                    trigger_edge=body.get('trigger_edge') or 'rising',
+                    delay_us=1.0 if body.get('delay_us') is None else body.get('delay_us'),
+                    frame_count=50 if body.get('frame_count') is None else body.get('frame_count'),
+                    interval_ms=100.0 if body.get('interval_ms') is None else body.get('interval_ms'),
+                    subtract_dark=bool(body.get('subtract_dark', False)),
                 ))
             except SpectrometerError as exc:
                 raise ApiError(400, str(exc), 'validation')
@@ -462,14 +462,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(ENERGYMETER_CONFIG.set_dll_path(dll_path))
         elif parts == ['api', 'experiment', 'energymeter', 'start']:
             try:
-                self._json(ENERGYMETER_MANAGER.start(
+                ENERGYMETER_MANAGER.start(
                     wavelength_nm=body.get('wavelength_nm'),
                     range_value=body.get('range_value'),
                     trigger_threshold=body.get('trigger_threshold'),
                     mode=body.get('mode'),
                     avg_time_ms=body.get('avg_time_ms'),
                     avg_count=body.get('avg_count'),
-                ))
+                )
+                self._json(ENERGYMETER_MANAGER.status())
             except EnergyMeterError as exc:
                 raise ApiError(400, str(exc), 'energymeter_error')
         elif parts == ['api', 'experiment', 'energymeter', 'pause']:
