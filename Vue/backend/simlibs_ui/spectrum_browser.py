@@ -251,6 +251,65 @@ class BrowserStore:
     def __init__(self):
         self.documents=OrderedDict();self.lock=threading.RLock();self.gate=threading.BoundedSemaphore(2)
 
+    def ingest_bytes(self, name, data):
+        """热目录联动：直接把已读入的字节解码、注册缓存并应用默认选择。
+
+        与 call('import') 等价但接受 bytes（不经过 base64/任意路径），返回
+        {info, selection, measurement}，使自动导入的文档可直接走文件转化。
+        """
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise ValueError('ingest_bytes 需要 bytes')
+        data = bytes(data)
+        if not 0 < len(data) <= MAX_BYTES:
+            raise ValueError('文件为空或超过32MB')
+        if not self.gate.acquire(timeout=5.0):
+            raise ValueError('已有两个导入请求，请等待或取消')
+        try:
+            document = parse(data, str(name))
+            document['_raw'] = data
+            document['_cache_bytes'] = _memory(document)
+            if document['_cache_bytes'] > MAX_CACHE:
+                raise ValueError('解析后内存超过192MB，减少文件规模')
+            summary = describe(document)
+            key = uuid.uuid4().hex
+            with self.lock:
+                now = time.monotonic()
+                for old in [k for k, (stamp, d) in self.documents.items() if now - stamp > CACHE_TTL]:
+                    self.documents.pop(old)
+                while self.documents and (len(self.documents) >= MAX_DOCUMENTS
+                        or sum(d['bytes'] for _, d in self.documents.values()) + len(data) > MAX_RAW
+                        or sum(d['_cache_bytes'] for _, d in self.documents.values()) + document['_cache_bytes'] > MAX_CACHE):
+                    self.documents.popitem(last=False)
+                self.documents[key] = (now, document)
+            if 'frames' in document:
+                frame = document['frames'][0]
+                options = {'frame': frame['id'], 'curves': [next(iter(frame['curves']))], 'duplicates': 'error'}
+            else:
+                desc = summary['tables'][0]
+                options = {'sheet': 0, 'start': desc['recommended_start'], 'x': desc['recommended_x'],
+                           'y': desc['recommended_y'], 'unit': desc['recommended_unit'], 'duplicates': 'error'}
+            try:
+                measurement = select(document, options)
+            except Exception:
+                with self.lock:
+                    self.documents.pop(key, None)   # 不留脏缓存
+                raise
+            with self.lock:
+                document['_selection'] = copy.deepcopy(options)
+            selection = {
+                'sheet': str(options.get('sheet', 0)),
+                'start': str(options.get('start', 1)),
+                'x': str(options.get('x', 0)),
+                'ys': [str(v) for v in options.get('y', [])],
+                'unit': options.get('unit', 'nm'),
+                'duplicates': 'error',
+                'frame': str(options.get('frame') or ''),
+                'curves': list(options.get('curves', [])),
+            }
+            return {'info': dict(document=key, **summary), 'selection': selection, 'measurement': measurement}
+        finally:
+            self.gate.release()
+
     def conversion_snapshot(self, keys):
         if not isinstance(keys,list) or not 1<=len(keys)<=MAX_DOCUMENTS or any(not isinstance(key,str) or not re.fullmatch('[0-9a-f]{32}',key) for key in keys) or len(set(keys))!=len(keys):
             raise ValueError('documents须为1 到 100 个不重复的不透明 document key')

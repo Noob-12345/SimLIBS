@@ -49,6 +49,8 @@ BACKEND = create_backend()
 from simlibs_ui.spectrum_browser import BrowserStore
 SPECTRUM_BROWSER = BrowserStore()
 from simlibs_ui.experiment_stage import CLOSE_SENTINEL, STAGE_MANAGER, StageError
+from simlibs_ui.experiment_watch import HotFolderWatcher, WatchError, WATCH_CLOSE_SENTINEL
+HOT_FOLDER_WATCHER = HotFolderWatcher(SPECTRUM_BROWSER)
 from simlibs_ui.experiment_spectrometer import SPECTROMETER_CONFIG
 from simlibs_ui.experiment_energymeter import ENERGYMETER_CONFIG
 from simlibs_ui.experiment_device_configs import DEVICE_SETTINGS, scan_device_configs, read_device_config_file
@@ -172,6 +174,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(404, 'file not found', 'not_found')
             elif parts == ['api', 'experiment', 'stream']:
                 self._experiment_stream()
+            elif parts == ['api', 'experiment', 'watch', 'status']:
+                self._json(HOT_FOLDER_WATCHER.status())
+            elif parts == ['api', 'experiment', 'watch', 'stream']:
+                self._watch_stream()
             elif parts == ['api', 'diagnostics']:
                 from simlibs_ui.runtime_diagnostics import inspect_runtime
                 recheck = q.get('recheck', ['0'])[0] in ('1', 'true', 'yes')
@@ -256,13 +262,16 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(400, str(error), 'spectrum_validation') from error
                 return
             if parts[:2] == ['api', 'experiment']:
-                self._experiment_post(parts, self._body())
+                try:
+                    self._experiment_post(parts, self._body())
+                except WatchError as exc:
+                    raise ApiError(400, str(exc), 'watch_error') from exc
                 return
             body = self._body()
             if parts == ['api', 'shutdown']:
                 self._json({'stopping': True})
                 def stop():
-                    BACKEND.shutdown(); STAGE_MANAGER.shutdown(); self.server.shutdown()
+                    BACKEND.shutdown(); STAGE_MANAGER.shutdown(); HOT_FOLDER_WATCHER.shutdown(); self.server.shutdown()
                 threading.Thread(target=stop, daemon=True).start()
             elif parts == ['api', 'simulate', 'advanced']:
                 self._json({'job_id': BACKEND.start_advanced(body)})
@@ -360,6 +369,18 @@ class Handler(BaseHTTPRequestHandler):
     # ---- 实验集成（位移平台 9030） ----
     def _experiment_post(self, parts, body) -> None:
         """实验集成 POST 路由：init/move/stop/exit/home/zero/params/limits/script/exec。"""
+        if parts == ['api', 'experiment', 'watch', 'start']:
+            directory = body.get('directory')
+            if not isinstance(directory, str) or not directory.strip():
+                raise ApiError(400, 'directory 不能为空', 'validation')
+            self._json(HOT_FOLDER_WATCHER.start(directory))
+            return
+        if parts == ['api', 'experiment', 'watch', 'stop']:
+            self._json(HOT_FOLDER_WATCHER.stop())
+            return
+        if parts == ['api', 'experiment', 'watch', 'import-latest']:
+            self._json(HOT_FOLDER_WATCHER.import_latest(body.get('directory')))
+            return
         if parts == ['api', 'experiment', 'init']:
             self._json(STAGE_MANAGER.init(dll_path=body.get('dll_path'), mock=body.get('mock')))
         elif parts == ['api', 'experiment', 'spectrometer', 'config']:
@@ -491,6 +512,32 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             STAGE_MANAGER.unsubscribe(q)
 
+    def _watch_stream(self) -> None:
+        """GET /api/experiment/watch/stream：SSE。连接即先推状态帧，后续推
+        status 与 spectrum 事件，心跳 : ping\\n\\n，遇 WATCH_CLOSE_SENTINEL 退出。"""
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        q = HOT_FOLDER_WATCHER.subscribe()
+        try:
+            if not self._write_sse({'type': 'status', 'status': HOT_FOLDER_WATCHER.status()}):
+                return
+            while True:
+                item = q.get(timeout=12)
+                if item is None:
+                    if not self._write_sse(None):
+                        return
+                    continue
+                if item is WATCH_CLOSE_SENTINEL:
+                    return
+                if not self._write_sse(item):
+                    return
+        finally:
+            HOT_FOLDER_WATCHER.unsubscribe(q)
+
 
 def _num(value: str) -> Any:
     try:
@@ -529,6 +576,7 @@ def main() -> int:
     finally:
         BACKEND.shutdown()
         STAGE_MANAGER.shutdown()
+        HOT_FOLDER_WATCHER.shutdown()
         server.server_close()
     return 0
 

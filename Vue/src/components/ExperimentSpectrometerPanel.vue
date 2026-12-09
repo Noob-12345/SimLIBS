@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import type { ExperimentDeviceDiagnostic, SpectrometerDeviceInfo } from '../lib/backend'
+import { watchState, ensureWatchConnected, chooseWatchDirectory, openWatchDirectory, startWatch, stopWatch, importLatestFromWatch } from '../lib/experimentWatch'
 
 const props = defineProps<{ diagnostic: ExperimentDeviceDiagnostic | null; checking?: boolean }>()
 const emit = defineEmits<{ (e: 'repair'): void; (e: 'recheck'): void; (e: 'open-browser'): void }>()
@@ -24,6 +25,10 @@ const archTag = computed(() => {
   if (joined.indexOf('x64') >= 0 || joined.indexOf('64-bit') >= 0 || joined.indexOf('直连') >= 0) return '64-bit 直连'
   return ''
 })
+
+// AvaSoft 8 热目录自动导入（方案 A：与光谱浏览共享 watchState，SSE 实时入谱）
+const watchExpanded = ref(false)
+onMounted(() => { void ensureWatchConnected() })
 
 // AvaSoft 8 acquisition mode
 const acquisitionMode = ref('single')
@@ -130,6 +135,39 @@ const visibleParams = computed(() => {
       </div>
     </div>
 
+    <div class="spec-watch">
+      <button type="button" class="spec-watch-head" :aria-expanded="watchExpanded" @click="watchExpanded = !watchExpanded">
+        <span class="spec-watch-chevron" aria-hidden="true">{{ watchExpanded ? '▾' : '▸' }}</span>
+        <span class="spec-watch-title">AvaSoft 8 热目录自动导入</span>
+        <span class="state-badge" :class="watchState.watching ? 'is-ok' : 'is-muted'">{{ watchState.watching ? ('监听中 · 已导入 ' + watchState.importedCount + ' 个') : '未开启' }}</span>
+      </button>
+      <div v-if="watchExpanded" class="spec-watch-body">
+        <div class="spec-watch-directory">
+          <input v-model="watchState.directory" type="text" placeholder="AvaSoft 8 光谱保存目录（本地绝对路径）" aria-label="AvaSoft 8 光谱保存目录" />
+          <button type="button" class="btn sm" @click="chooseWatchDirectory">选择目录</button>
+          <button type="button" class="btn sm" @click="openWatchDirectory">打开目录</button>
+        </div>
+        <div class="spec-watch-actions">
+          <button type="button" class="btn primary sm" :disabled="watchState.busy || !watchState.directory.trim()" @click="startWatch">开始监听</button>
+          <button type="button" class="btn sm" :disabled="watchState.busy || !watchState.watching" @click="stopWatch">停止监听</button>
+          <button type="button" class="btn sm" :disabled="watchState.busy" @click="importLatestFromWatch">导入最新文件</button>
+        </div>
+        <div class="spec-watch-options">
+          <label class="param">导入模式
+            <select v-model="watchState.mode" aria-label="导入模式">
+              <option value="append">追加叠加</option>
+              <option value="replace">仅保留最新</option>
+            </select>
+          </label>
+          <label class="param check"><input v-model="watchState.autoNavigate" type="checkbox" /> 导入后自动切到光谱浏览</label>
+          <label class="param check"><input v-model="watchState.keepView" type="checkbox" /> 保持当前缩放视野</label>
+        </div>
+        <p v-if="watchState.lastFile" class="spec-watch-last">最近自动导入：{{ watchState.lastFile }}<template v-if="watchState.lastImportedAt">（{{ new Date((watchState.lastImportedAt ?? 0) * 1000).toLocaleString() }}）</template><button type="button" class="link-btn" @click="emit('open-browser')">查看光谱</button></p>
+        <p v-if="watchState.notice" class="hint">{{ watchState.notice }}</p>
+        <p v-if="watchState.error || watchState.lastError" class="error-text" role="alert">{{ watchState.error || watchState.lastError }}</p>
+      </div>
+    </div>
+
     <div class="spec-viewport">
       <div class="spec-statusbar">
         <span>波段范围：-- nm</span>
@@ -175,7 +213,7 @@ const visibleParams = computed(() => {
 :global(:root[data-theme=dark] .spec-panel) { --runtime-warning: #efbe66 }
 .spec-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap }
 .spec-title { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap }
-.spec-title h3 { margin: 0; font-size: var(--text-body) }
+.spec-title h3 { margin: 0; font-size: var(--text-subsection); font-weight: 600 }
 .state-badge { flex: none; padding: 2px 9px; border-radius: 999px; font-size: var(--text-aux); border: 1px solid var(--border); color: var(--muted); white-space: nowrap }
 .state-badge.is-ok { color: var(--good); border-color: color-mix(in srgb, var(--good) 45%, var(--border)); background: color-mix(in srgb, var(--good) 10%, var(--panel)) }
 .state-badge.is-warning { color: var(--runtime-warning); border-color: color-mix(in srgb, var(--runtime-warning) 45%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 10%, var(--panel)) }
@@ -187,24 +225,37 @@ const visibleParams = computed(() => {
 .btn.warn { color: var(--runtime-warning); border-color: color-mix(in srgb, var(--runtime-warning) 45%, var(--border)) }
 .btn.ghost { border-color: var(--border); color: var(--muted) }
 .spec-params-bar { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft) }
-.spec-params-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 10px; align-items: end }
+.spec-params-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); gap: 10px; align-items: end }
 .spec-params-controls { display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 8px }
 .param { display: flex; flex-direction: column; gap: 3px; min-width: 0; font-size: var(--text-aux); color: var(--muted); white-space: nowrap }
-.param input, .param select { width: 100%; min-width: 0; box-sizing: border-box; min-height: 30px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-meta) }
-.param.check { flex-direction: row; align-items: center; gap: 6px; padding-bottom: 6px }
+.param input, .param select { width: 100%; min-width: 0; box-sizing: border-box; min-height: 32px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--text); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-size: var(--text-body) }
+.param.check { flex-direction: row; align-items: center; gap: 6px; padding-bottom: 6px; font-size: var(--text-body) }
 .spec-viewport { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 420px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); overflow: hidden }
 .spec-statusbar { display: flex; gap: 14px; flex-wrap: wrap; padding: 7px 12px; border-bottom: 1px solid var(--border); background: var(--panel-soft); font-size: var(--text-aux); color: var(--muted) }
 .spec-canvas { position: relative; flex: 1 1 auto; min-height: 0; background-color: var(--panel-soft); background-image: repeating-linear-gradient(to right, color-mix(in srgb, var(--border) 55%, transparent) 0 1px, transparent 1px 20%), repeating-linear-gradient(to bottom, color-mix(in srgb, var(--border) 55%, transparent) 0 1px, transparent 1px 16.66%) }
 .axis-y { position: absolute; top: 8px; left: 10px; font-size: var(--text-aux); color: var(--faint) }
 .axis-x { position: absolute; bottom: 8px; right: 10px; font-size: var(--text-aux); color: var(--faint) }
 .canvas-state { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 16px; text-align: center; background: color-mix(in srgb, var(--panel) 82%, transparent) }
-.canvas-state strong { font-size: var(--text-body) }
-.canvas-state p { margin: 0; font-size: var(--text-meta); color: var(--muted); max-width: 520px; overflow-wrap: anywhere }
+.canvas-state strong { font-size: var(--text-subsection) }
+.canvas-state p { margin: 0; font-size: var(--text-aux); color: var(--muted); max-width: 520px; overflow-wrap: anywhere }
 .canvas-state.is-error { background: color-mix(in srgb, var(--bad) 12%, var(--panel)) }
 .canvas-state.is-error strong { color: var(--bad) }
 .canvas-state.is-warning { background: color-mix(in srgb, var(--runtime-warning) 10%, var(--panel)) }
 .canvas-state.is-warning strong { color: var(--runtime-warning) }
 .canvas-state.is-ok strong { color: var(--good) }
 .canvas-actions { display: flex; gap: 8px; margin-top: 4px }
+.spec-watch{border:1px solid var(--border);border-radius:10px;background:var(--panel-soft)}
+.spec-watch-head{display:flex;align-items:center;gap:8px;width:100%;padding:7px 12px;border:0;background:none;color:var(--text);font:inherit;cursor:pointer;text-align:left}
+.spec-watch-head:focus-visible{outline:2px solid var(--accent-text);outline-offset:-2px}
+.spec-watch-chevron{flex:none;color:var(--muted);font-size:var(--text-aux)}
+.spec-watch-title{flex:1 1 auto;min-width:0;font-size:var(--text-body);font-weight:600;color:var(--muted);overflow-wrap:anywhere}
+.spec-watch-body{display:flex;flex-direction:column;gap:10px;padding:0 12px 12px}
+.spec-watch-directory{display:flex;gap:8px;flex-wrap:wrap}
+.spec-watch-directory input{flex:1 1 220px;min-width:0;box-sizing:border-box;min-height:32px;padding:4px 8px;border:1px solid var(--border);border-radius:7px;background:var(--panel);color:var(--text);font-family:var(--font-ui);font-variant-numeric:tabular-nums;font-size:var(--text-body)}
+.spec-watch-actions{display:flex;gap:8px;flex-wrap:wrap}
+.spec-watch-options{display:flex;gap:10px;flex-wrap:wrap;align-items:end;border-top:1px solid var(--border);padding-top:8px}
+.spec-watch-last{margin:0;font-size:var(--text-aux);color:var(--muted);overflow-wrap:anywhere}
+.link-btn{margin-left:8px;padding:0;border:0;background:none;color:var(--accent-text);text-decoration:underline;cursor:pointer;font-size:var(--text-aux)}
+
 @media (max-width: 640px) { .spec-params-controls { justify-content: flex-start } }
 </style>

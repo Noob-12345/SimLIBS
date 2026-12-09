@@ -15,13 +15,13 @@ export interface Measurement {
 export interface ReferenceState {line:number;role:string;aki?:string;aki_unit:string;energy?:string;energy_unit:string;configuration?:string;term?:string;j?:string;g?:string;intensity?:string;wavelength_angstrom?:string;line_ref?:string;aki_ref?:string}
 export interface ReferencePosition {wavelength_nm:number;wavelength_angstrom?:string;records:{states:ReferenceState[]}[]}
 export interface ReferenceGroup {id:string;element:string;species:string;label:string;xs:number[];positions:ReferencePosition[];source:string;sha256:string;original_unit:string;unit:string;count:number;unit_contract?:string;originKind?:'configured'|'user'|'nist';metadata?:Record<string,unknown>}
-interface ImportInfo {
+export interface ImportInfo {
   document:string;name:string;format:string;sha256:string;bytes:number;metadata:Record<string,unknown>
   tables:{name:string;columns:string[];recommended_start:number;recommended_x:number;recommended_y:number[];recommended_unit?:AxisUnit;preview:{line:number;values:string[]}[]}[]
   frames:{id:string;label:string;unit:string;nodes:number;curves:string[];metadata:Record<string,unknown>}[]
 }
 export interface ProcessingResult {algorithm:string;curve:string;parameters:Record<string,unknown>;source:{sha256:string;selection:Record<string,unknown>;unit:string};background:number[]|null;corrected:number[]|null;efficiency_corrected:number[]|null;efficiency_diagnostic?:Record<string,unknown>|null;iterations:number;converged:boolean;iteration_limit_reached:boolean;last_change:number|null;peaks:{index:number;x:number;intensity:number;original_intensity:number;corrected_x?:number}[];ridge_count:number;drift_model:{degree:number;coefficients:number[];matched_line_count:number;exp_wl:number[];theo_wl:number[];tolerance:number;max_degree:number;calibration_element?:string;calibration_source?:string;families?:string[];matched_pairs?:{exp_wl:number;theo_wl:number;experimental_intensity?:number;theoretical_intensity?:number;family?:string}[]}|null;corrected_xs:number[]|null;note:string;source_hashes:Record<string,string>;docKey?:string}
-interface Selection {sheet:string;start:string;x:string;ys:string[];unit:AxisUnit;duplicates:string;frame:string;curves:string[]}
+export interface Selection {sheet:string;start:string;x:string;ys:string[];unit:AxisUnit;duplicates:string;frame:string;curves:string[]}
 // One loaded file: its own server document, committed selection, visibility and
 // per-curve hiding. Heavy payloads stay raw; the wrapper stays reactive so
 // visibility/error toggles update the UI.
@@ -149,6 +149,27 @@ function addDocument(info:ImportInfo,measurement:Measurement,selection:Selection
   })
   if(previous){release(previous.key);s.docs.splice(s.docs.indexOf(previous),1)}
   s.docs.push(doc);s.activeKey=doc.key;loadSelectionDraft(doc);clearProcessing();refitView()
+}
+// 热目录自动导入：幂等去重 + 追加/替换上一次自动导入的文档 + 可选保留缩放视野。
+// 绝不误删用户手动打开的其他文件，也绝不清空已加载的参考谱线。
+let lastWatchedDocKey:string|undefined
+export function ingestWatchedSpectrum(info:ImportInfo,measurement:Measurement,selection:Selection,options:{mode:'append'|'replace';keepView:boolean}){
+  const s=spectrumBrowser
+  const existing=s.docs.find(d=>d.key===info.document)
+  if(existing){s.activeKey=existing.key;loadSelectionDraft(existing);return}
+  const prevView=s.view?([...s.view] as [number,number]):null
+  const prevUnit=primaryUnit.value
+  if(options.mode==='replace'&&lastWatchedDocKey&&lastWatchedDocKey!==info.document){
+    const old=s.docs.find(d=>d.key===lastWatchedDocKey)
+    if(old)removeDocument(old.key)
+  }
+  addDocument(info,measurement,selection)
+  lastWatchedDocKey=info.document
+  if(options.keepView&&prevView&&prevUnit===measurement.unit){
+    const low=measurement.xs[0]!,high=measurement.xs[measurement.xs.length-1]!
+    if(prevView[1]>low&&prevView[0]<high)s.view=prevView
+  }
+  s.notice=`已自动导入 ${info.name}`
 }
 export function setActiveDocument(key:string){
   const doc=spectrumBrowser.docs.find(d=>d.key===key);if(!doc||key===spectrumBrowser.activeKey)return

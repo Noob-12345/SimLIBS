@@ -21,6 +21,7 @@ import { operations, runningOperations } from './lib/operationStatus'
 import { appearancePhase, disposePreferences, nativeThemeError, preferences, resetUiZoom, setPalette, setThemeMode, stepUiZoom, zoomHud } from './lib/preferences'
 import { connectBackend, service } from './lib/backend'
 import { disposeExperimentStream } from './lib/experiment'
+import { disposeWatchStream } from './lib/experimentWatch'
 import { onboarding, maybeStartOnboardingOnFirstLaunch } from './lib/onboarding'
 import OnboardingGuide from './components/OnboardingGuide.vue'
 import { savedPreferences } from './lib/preferences'
@@ -42,6 +43,7 @@ watch(page, () => { if (window.scrollY) window.scrollTo(0, 0); scrollbarIdle?.wa
 onMounted(() => { scrollbarIdle = installIdleScrollbarAutoHide(1200); installEnvironmentSetup(); window.addEventListener('keydown', onZoomKeydown, { capture: true }) })
 onUnmounted(() => { window.removeEventListener('keydown', onZoomKeydown, true); scrollbarIdle?.dispose(); uninstallEnvironmentSetup() })
 onUnmounted(() => { disposeExperimentStream() })
+onUnmounted(() => { disposeWatchStream() })
 const pages: { id: Page; label: string; subtitle: string }[] = [
   { id: 'experiment', label: '实验模块', subtitle: '' },
   { id: 'spectrum-browser', label: '光谱浏览', subtitle: '' },

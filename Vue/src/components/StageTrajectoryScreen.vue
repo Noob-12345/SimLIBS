@@ -1,0 +1,210 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import { buildArrowPath, computeScreenGeometry, SCREEN_VIEW_BOX } from '../lib/stageTrajectory'
+
+const props = defineProps<{
+  points: Array<[number, number]>
+  runOrigin: { x: number; y: number }
+  livePos: { x: number; y: number }
+  boundaryCorners: Array<[number, number]> | null
+  boundsLabelMax: string
+  boundsLabelMin?: string
+  patternTitle: string
+  hudCode: string
+  instructionPreview: string
+  patternNote: string
+  screenRange: string
+  runState: { text: string; tone: 'run' | 'pause' | 'off' | 'ready' }
+  roundLine: boolean
+  isMoving: boolean
+  calibrating: boolean
+  calibrationStage: string
+  boundsViolation: boolean
+  trajectoryViolation: boolean
+  liveOutOfRange: boolean
+  compact?: boolean
+}>()
+
+const geom = computed(() => computeScreenGeometry(
+  props.points,
+  props.runOrigin,
+  [props.livePos.x, props.livePos.y],
+  props.boundaryCorners,
+))
+
+const screenPath = computed(() => {
+  const pts = geom.value.mapped
+  if (pts.length < 2) return ''
+  return 'M ' + pts.map(point => point[0].toFixed(2) + ' ' + point[1].toFixed(2)).join(' L ')
+})
+
+const arrowEnd = computed(() => {
+  const pts = geom.value.mapped
+  if (pts.length < 2) return ''
+  return buildArrowPath(pts[pts.length - 2], pts[pts.length - 1])
+})
+
+const arrowStart = computed(() => {
+  const pts = geom.value.mapped
+  if (pts.length < 2 || !props.roundLine) return ''
+  return buildArrowPath(pts[1], pts[0])
+})
+
+const startPoint = computed(() => {
+  const point = geom.value.mapped[0]
+  return point ? { cx: point[0], cy: point[1] } : { cx: 150, cy: 66 }
+})
+
+const livePoint = computed(() => {
+  const point = geom.value.livePoint
+  return { cx: point[0], cy: point[1] }
+})
+
+const liveCross = computed(() => {
+  const point = geom.value.livePoint
+  const half = 7
+  return 'M ' + (point[0] - half).toFixed(2) + ' ' + point[1].toFixed(2) + ' H ' + (point[0] + half).toFixed(2)
+    + ' M ' + point[0].toFixed(2) + ' ' + (point[1] - half).toFixed(2) + ' V ' + (point[1] + half).toFixed(2)
+})
+
+const boundsRect = computed(() => {
+  const corners = geom.value.boundsMapped
+  if (!corners || corners.length < 2) return null
+  const xs = corners.map(point => point[0])
+  const ys = corners.map(point => point[1])
+  const x = Math.min(...xs)
+  const y = Math.min(...ys)
+  return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y }
+})
+
+const hasTrajectory = computed(() => geom.value.mapped.length > 1)
+
+const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
+</script>
+
+<template>
+  <div class="console-screen stage-trajectory-screen" :class="{ 'is-moving': isMoving, 'is-compact': compact }">
+    <svg class="screen-art" :viewBox="SCREEN_VIEW_BOX" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+      <g v-if="boundsRect" class="bounds" :class="{ 'is-out-of-range': boundsViolation }">
+        <rect :x="boundsRect.x" :y="boundsRect.y" :width="boundsRect.w" :height="boundsRect.h" />
+        <text class="bounds-label" :x="boundsRect.x" :y="boundsRect.y - 3" text-anchor="start">{{ boundsLabelMinText }}</text>
+        <text class="bounds-label" :x="boundsRect.x + boundsRect.w" :y="boundsRect.y + boundsRect.h + 10" text-anchor="end">{{ boundsLabelMax }}</text>
+      </g>
+      <path v-if="screenPath" class="trace" :class="{ 'is-out-of-range': trajectoryViolation }" :d="screenPath" />
+      <path v-if="arrowEnd" class="trace-arrow" :d="arrowEnd" />
+      <path v-if="arrowStart" class="trace-arrow" :d="arrowStart" />
+      <circle v-if="hasTrajectory" class="trace-start" :cx="startPoint.cx" :cy="startPoint.cy" r="2.6" />
+      <g class="live" :class="{ 'is-moving': isMoving, 'is-out-of-range': liveOutOfRange }">
+        <circle class="live-halo" :cx="livePoint.cx" :cy="livePoint.cy" r="11" />
+        <path class="live-cross" :d="liveCross" />
+        <circle class="live-core" :cx="livePoint.cx" :cy="livePoint.cy" r="3.4" />
+      </g>
+    </svg>
+    <div class="hud hud-tl" :title="instructionPreview">
+      <b>{{ patternTitle }}</b>
+      <span class="hud-code">{{ hudCode }}</span>
+    </div>
+    <div v-if="calibrating" class="hud hud-tr calibrating-hud">
+      <b>标定中</b>
+      <span>{{ calibrationStage || '正在标定...' }}</span>
+    </div>
+    <span v-else class="hud hud-tr" :data-tone="runState.tone">{{ runState.text }}</span>
+    <span class="hud hud-bl" :title="patternNote">{{ screenRange }}</span>
+  </div>
+</template>
+
+<style scoped>
+.stage-trajectory-screen {
+  position: relative;
+  height: 168px;
+  padding: 6px;
+  border-radius: 11px;
+  background: var(--panel-soft);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+.stage-trajectory-screen.is-compact { height: 146px }
+.stage-trajectory-screen::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(circle, color-mix(in srgb, var(--border) 80%, transparent) 1px, transparent 1.1px);
+  background-size: 8px 8px;
+  opacity: .85;
+  pointer-events: none;
+}
+.screen-art { position: relative; z-index: 1; display: block; width: 100%; height: 100% }
+.trace {
+  fill: none;
+  stroke: var(--accent-text);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--accent) 40%, transparent));
+}
+.trace-arrow { fill: var(--accent); opacity: .9 }
+.trace-start { fill: var(--panel); stroke: var(--accent-text); stroke-width: 1.4 }
+.live-halo { fill: color-mix(in srgb, var(--accent) 18%, transparent); stroke: color-mix(in srgb, var(--accent) 33%, transparent); stroke-width: 1 }
+.live-core { fill: var(--accent-text); stroke: var(--panel); stroke-width: 1.2; filter: drop-shadow(0 0 5px var(--accent)) }
+.live-cross { stroke: var(--accent); stroke-width: .9; opacity: .75 }
+.live.is-moving .live-halo { transform-box: fill-box; transform-origin: center; animation: stage-pulse 1.8s ease-in-out infinite }
+@keyframes stage-pulse { 0%, 100% { transform: scale(1); opacity: .6 } 50% { transform: scale(1.4); opacity: 1 } }
+@media (prefers-reduced-motion: reduce) { .live.is-moving .live-halo { animation: none } }
+.hud { position: absolute; z-index: 2; font-size: var(--text-aux); line-height: 1.4; color: var(--muted); pointer-events: none }
+.hud-tl { top: 7px; left: 11px; display: flex; align-items: baseline; gap: 6px; max-width: 62% }
+.hud-tl b { color: var(--text); font-weight: 600; white-space: nowrap }
+.hud-code { font-family: var(--font-ui); font-variant-numeric: tabular-nums; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.hud-tr {
+  top: 6px;
+  right: 10px;
+  padding: 1px 7px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--good) 45%, var(--border));
+  background: color-mix(in srgb, var(--good) 12%, var(--panel));
+  color: var(--good);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.hud-tr[data-tone='run'] { border-color: color-mix(in srgb, var(--good) 45%, var(--border)); background: color-mix(in srgb, var(--good) 12%, var(--panel)); color: var(--good) }
+.hud-tr[data-tone='ready'] {
+  border-color: color-mix(in srgb, var(--good) 45%, var(--border));
+  background: color-mix(in srgb, var(--good) 12%, var(--panel));
+  color: var(--good);
+}
+.hud-tr[data-tone='pause'] {
+  border-color: color-mix(in srgb, var(--runtime-warning, #b7791f) 45%, var(--border));
+  background: color-mix(in srgb, var(--runtime-warning, #b7791f) 12%, var(--panel));
+  color: var(--runtime-warning, #b7791f);
+}
+.hud-tr[data-tone='off'] {
+  border-color: color-mix(in srgb, var(--muted) 45%, var(--border));
+  background: color-mix(in srgb, var(--muted) 10%, var(--panel));
+  color: var(--muted);
+}
+.hud-bl { bottom: 6px; left: 11px; font-family: var(--font-ui); font-variant-numeric: tabular-nums; white-space: nowrap }
+.bounds rect { fill: color-mix(in srgb, var(--accent) 8%, transparent); stroke: color-mix(in srgb, var(--accent) 55%, var(--border)); stroke-width: 1.2; stroke-dasharray: 5 4 }
+.bounds text { fill: var(--muted); font-size: 10.5px; font-family: var(--font-ui); font-variant-numeric: tabular-nums }
+.bounds.is-out-of-range rect { fill: color-mix(in srgb, var(--bad) 12%, transparent); stroke: var(--bad); stroke-width: 1.6 }
+.bounds.is-out-of-range text { fill: var(--bad) }
+.trace.is-out-of-range { stroke: var(--bad); filter: drop-shadow(0 0 3px color-mix(in srgb, var(--bad) 53%, transparent)) }
+.live.is-out-of-range .live-core { fill: var(--bad); stroke: var(--panel); filter: drop-shadow(0 0 5px var(--bad)) }
+.live.is-out-of-range .live-cross { stroke: var(--bad) }
+.hud-tr.calibrating-hud {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  border-color: color-mix(in srgb, var(--runtime-warning, #b7791f) 45%, var(--border));
+  background: color-mix(in srgb, var(--runtime-warning, #b7791f) 12%, var(--panel));
+  color: var(--runtime-warning, #b7791f);
+}
+.hud-tr.calibrating-hud b { font-size: var(--text-aux); letter-spacing: .08em }
+.hud-tr.calibrating-hud span { font-size: var(--text-meta); max-width: 150px; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+/* 黑夜模式：继承深色主题变量，点阵、轨迹、光晕与 HUD 柔和通透且高对比 */
+:global(:root[data-theme=dark] .console-screen) {
+  background: var(--panel);
+  border-color: var(--border);
+  box-shadow: var(--shadow);
+}
+</style>

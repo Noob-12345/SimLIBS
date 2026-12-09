@@ -14,10 +14,13 @@ import {
 } from '../lib/experiment'
 import { checkRuntime, openRuntimeDiagnostics, recheckRuntime, runtime, service, type ExperimentDeviceDiagnostic } from '../lib/backend'
 import { page } from '../lib/workbench'
+import { useWorkbenchResize } from '../lib/useWorkbenchResize'
 
 type ExperimentView = 'hub' | 'workbench' | 'stage' | 'spectrometer' | 'energymeter'
 
 const activeView = ref<ExperimentView>('hub')
+
+const resize = useWorkbenchResize()
 
 function openModule(view: ExperimentView) { activeView.value = view }
 
@@ -356,29 +359,63 @@ onMounted(() => {
       <p v-if="state.error" class="error-text" role="alert">{{ state.error }}</p>
       <p v-if="state.notice" class="hint" role="status">{{ state.notice }}</p>
 
-      <div class="workbench-grid">
-        <div class="workbench-left">
-          <div v-if="stageNeedsAttention" class="workbench-alert" :class="stageBannerClass" role="alert">
-            <span>{{ stageDiagnostic?.summary ?? '尚未取得位移平台检测结果' }}</span>
-            <button type="button" class="btn sm" @click="openModule('stage')">去修复</button>
+        <div
+          :ref="(el) => resize.bindColContainer(el as HTMLElement | null)"
+          class="workbench-grid"
+          :style="{ '--wb-left-pct': resize.leftRatio.value * 100 + '%', '--wb-stage-pct': resize.stageRatio.value * 100 + '%' }"
+        >
+        <div
+          :ref="(el) => resize.bindRowContainer(el as HTMLElement | null)"
+          class="workbench-left"
+        >
+          <div class="workbench-module-card workbench-stage-card">
+            <div v-if="stageNeedsAttention" class="workbench-alert" :class="stageBannerClass" role="alert">
+              <span>{{ stageDiagnostic?.summary ?? '尚未取得位移平台检测结果' }}</span>
+              <button type="button" class="btn sm" @click="openModule('stage')">去修复</button>
+            </div>
+            <ExperimentStagePanel hide-messages compact-workbench />
           </div>
-          <ExperimentStagePanel hide-messages compact-workbench />
-          <ExperimentEnergyPanel
+          <div
+            class="wb-splitter is-row"
+            role="separator"
+            aria-orientation="horizontal"
+            tabindex="0"
+            title="上下拖动调整位移平台与能量计高度，双击恢复默认"
+            :class="{ 'is-active': resize.rowDragging.value }"
+            @pointerdown="resize.startRowResize($event, resize.rowContainerEl.value)"
+            @dblclick="resize.resetRow"
+            @keydown="resize.onRowKeydown"
+          ></div>
+          <div class="workbench-module-card workbench-energy-card">
+            <ExperimentEnergyPanel
             :diagnostic="energymeterDiagnostic"
             :checking="runtime.checking"
             @repair="openModule('energymeter')"
             @recheck="recheckRuntime"
           />
+          </div>
         </div>
+        <div
+          class="wb-splitter is-col"
+          role="separator"
+          aria-orientation="vertical"
+          tabindex="0"
+          title="左右拖动调整左右栏宽度，双击恢复默认"
+          :class="{ 'is-active': resize.colDragging.value }"
+          @pointerdown="resize.startColResize($event, resize.colContainerEl.value)"
+          @dblclick="resize.resetCol"
+          @keydown="resize.onColKeydown"
+        ></div>
         <div class="workbench-right">
-          <ExperimentSpectrometerPanel
-            class="workbench-spec"
+          <div class="workbench-module-card workbench-spec-card">
+            <ExperimentSpectrometerPanel
             :diagnostic="spectrometerDiagnostic"
             :checking="runtime.checking"
             @repair="openModule('spectrometer')"
             @recheck="recheckRuntime"
             @open-browser="gotoSpectrumBrowser"
           />
+          </div>
         </div>
       </div>
     </template>
@@ -629,7 +666,7 @@ onMounted(() => {
 <style scoped>
 .experiment-page { --runtime-warning: #94600d; display: flex; flex-direction: column; gap: 16px }
 :global(:root[data-theme=dark] .experiment-page) { --runtime-warning: #efbe66 }
-.experiment-tag { flex: none; padding: 2px 10px; border-radius: 999px; font-size: var(--text-meta); border: 1px solid var(--border); color: var(--muted) }
+.experiment-tag { flex: none; padding: 2px 10px; border-radius: 999px; font-size: var(--text-aux); border: 1px solid var(--border); color: var(--muted) }
 .experiment-tag.is-good { color: var(--good); border-color: color-mix(in srgb, var(--good) 40%, var(--border)); background: color-mix(in srgb, var(--good) 10%, var(--panel)) }
 .spectrometer-tag { margin-left: 2px }
 .energymeter-tag { margin-left: 2px }
@@ -661,10 +698,10 @@ onMounted(() => {
 .module-card.is-ok .module-dot { background: var(--good) }
 .module-card.is-warning .module-dot { background: var(--runtime-warning) }
 .module-card.is-error .module-dot { background: var(--bad) }
-.module-sub { color: var(--muted); font-size: var(--text-meta) }
+.module-sub { color: var(--muted); font-size: var(--text-aux) }
 .module-state { font-weight: 600 }
 .module-state.is-bad { color: var(--bad) }
-.module-summary { font-size: var(--text-meta); color: var(--muted); overflow-wrap: anywhere }
+.module-summary { font-size: var(--text-aux); color: var(--muted); overflow-wrap: anywhere }
 .module-action { margin-top: auto; font-weight: 600; color: var(--good) }
 .module-action.is-error { color: var(--bad) }
 
@@ -684,25 +721,25 @@ onMounted(() => {
 
 .repair-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap }
 .repair-head-main { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap }
-.repair-head h3 { margin: 0; font-size: var(--text-body); font-weight: 600; line-height: 1.5 }
+.repair-head h3 { margin: 0; font-size: var(--text-subsection); font-weight: 600; line-height: 1.5 }
 .repair-dot { width: 9px; height: 9px; flex: none; border-radius: 50%; background: var(--muted) }
 .repair-panel.is-error .repair-dot { background: var(--bad) }
 .repair-panel.is-warning .repair-dot { background: var(--runtime-warning) }
 .repair-panel.is-ok .repair-dot { background: var(--good) }
-.repair-arch { flex: none; padding: 2px 9px; border-radius: 6px; font-size: var(--text-meta); border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--border)); color: var(--accent-text); background: color-mix(in srgb, var(--accent) 8%, var(--panel)) }
+.repair-arch { flex: none; padding: 2px 9px; border-radius: 6px; font-size: var(--text-aux); border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--border)); color: var(--accent-text); background: color-mix(in srgb, var(--accent) 8%, var(--panel)) }
 
 .repair-summary { margin: 0; font-size: 15px; font-weight: 600; line-height: 1.6; color: var(--text); overflow-wrap: anywhere }
 .repair-panel.is-error .repair-summary { color: color-mix(in srgb, var(--bad) 78%, var(--text)) }
 .repair-panel.is-warning .repair-summary { color: color-mix(in srgb, var(--runtime-warning) 82%, var(--text)) }
 
 .repair-guidance { display: flex; flex-direction: column; gap: 6px; padding: 12px 16px; border-radius: 10px; background: var(--panel-soft); border: 1px solid var(--border) }
-.repair-guidance-label { font-size: var(--text-meta); font-weight: 600; letter-spacing: .04em; color: var(--muted) }
+.repair-guidance-label { font-size: var(--text-aux); font-weight: 600; color: var(--muted) }
 .repair-guidance p { margin: 0; font-size: 13.5px; line-height: 1.65; color: var(--text); overflow-wrap: anywhere }
 
 .repair-meta { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 8px 14px; align-items: start }
 .meta-key { font-size: var(--text-aux); color: var(--muted); line-height: 1.7; padding-top: 1px }
 .meta-value { min-width: 0; line-height: 1.7; overflow-wrap: anywhere }
-.meta-value code { display: inline-block; max-width: 100%; padding: 3px 8px; border-radius: 6px; background: var(--panel-soft); border: 1px solid var(--border); font-family: var(--font-code); font-size: var(--text-meta); color: var(--text); overflow-wrap: anywhere; word-break: break-all }
+.meta-value code { display: inline-block; max-width: 100%; padding: 3px 8px; border-radius: 6px; background: var(--panel-soft); border: 1px solid var(--border); font-family: var(--font-code); font-size: var(--text-aux); color: var(--text); overflow-wrap: anywhere; word-break: break-all }
 .meta-value.is-error { color: var(--bad) }
 
 /* 设备列表 */
@@ -720,18 +757,18 @@ onMounted(() => {
 .evidence-key { color: var(--muted); overflow-wrap: anywhere }
 .evidence-values { display: flex; flex-direction: column; gap: 4px; min-width: 0; overflow-wrap: anywhere }
 .evidence-values > span { overflow-wrap: anywhere; word-break: break-all; line-height: 1.6 }
-.evidence-values > span.mono { font-family: var(--font-code); font-size: var(--text-meta); padding: 2px 7px; border-radius: 5px; background: var(--panel); border: 1px solid var(--border); word-break: break-all }
+.evidence-values > span.mono { font-family: var(--font-code); font-size: var(--text-aux); padding: 2px 7px; border-radius: 5px; background: var(--panel); border: 1px solid var(--border); word-break: break-all }
 .evidence-box li:not(:has(.evidence-key)) { grid-template-columns: minmax(0, 1fr) }
 
 /* 驱动配置与修复 */
 .repair-config-panel { display: flex; flex-direction: column; gap: 14px; padding: 22px 26px; border-radius: 14px }
-.repair-config-panel h3 { margin: 0; font-size: var(--text-body); font-weight: 600 }
+.repair-config-panel h3 { margin: 0; font-size: var(--text-subsection); font-weight: 600 }
 .repair-config-panel > .hint { margin: 0; line-height: 1.6 }
 .repair-path-input { width: 100%; min-height: 40px; height: 40px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--input); color: var(--text); font-family: var(--font-code); font-size: var(--text-aux) }
 .repair-config-actions { display: flex; gap: 10px; flex-wrap: wrap }
 .repair-config-inline { display: flex; flex-direction: column; gap: 10px; padding-top: 4px }
 
-.repair-config-panel > summary { display: flex; align-items: center; gap: 9px; cursor: pointer; font-size: var(--text-body); font-weight: 600; line-height: 1.5; list-style: none }
+.repair-config-panel > summary { display: flex; align-items: center; gap: 9px; cursor: pointer; font-size: var(--text-subsection); font-weight: 600; line-height: 1.5; list-style: none }
 .repair-config-panel > summary::-webkit-details-marker { display: none }
 .repair-config-panel[open] > summary { margin-bottom: 2px }
 
@@ -744,7 +781,7 @@ onMounted(() => {
 
 /* 联合实验工作台 */
 .capsule-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
-.device-capsule { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--panel); color: var(--muted); font: inherit; font-size: var(--text-meta); cursor: pointer; line-height: 1.5 }
+.device-capsule { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--panel); color: var(--muted); font: inherit; font-size: var(--text-aux); cursor: pointer; line-height: 1.5 }
 .device-capsule:hover { border-color: var(--faint); background: var(--panel-soft) }
 .capsule-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--muted) }
 .device-capsule.is-ok { color: var(--good); border-color: color-mix(in srgb, var(--good) 45%, var(--border)); background: color-mix(in srgb, var(--good) 8%, var(--panel)) }
@@ -753,16 +790,35 @@ onMounted(() => {
 .device-capsule.is-warning .capsule-dot { background: var(--runtime-warning) }
 .device-capsule.is-error { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 55%, var(--border)); background: color-mix(in srgb, var(--bad) 8%, var(--panel)) }
 .device-capsule.is-error .capsule-dot { background: var(--bad) }
-.workbench-grid { display: grid; grid-template-columns: minmax(340px, 430px) minmax(0, 1fr); gap: 14px; align-items: stretch }
-.workbench-left { display: flex; flex-direction: column; gap: 12px; min-width: 0 }
-.workbench-right { display: flex; flex-direction: column; min-width: 0 }
-.workbench-spec { flex: 1 1 auto; height: 100% }
-.workbench-alert { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel-soft); font-size: var(--text-meta); line-height: 1.5 }
+
+.workbench-grid { display: grid; grid-template-columns: minmax(320px, var(--wb-left-pct)) 10px minmax(380px, 1fr); align-items: stretch; min-height: 680px; height: calc(100dvh - 150px) }
+.workbench-module-card { display: flex; flex-direction: column; min-height: 0; overflow: auto; background: var(--panel); border: 1px solid color-mix(in srgb, var(--border) 82%, var(--text) 18%); border-radius: 13px; padding: 14px; box-shadow: 0 2px 10px color-mix(in srgb, var(--text) 5%, transparent) }
+:global(:root[data-theme=dark] .workbench-module-card) { box-shadow: 0 2px 12px #00000033 }
+.workbench-stage-card { border-top: 3px solid var(--accent) }
+.workbench-energy-card { border-top: 3px solid var(--good) }
+.workbench-left { display: grid; grid-template-rows: minmax(220px, var(--wb-stage-pct)) 10px minmax(190px, 1fr); min-width: 0; min-height: 0 }
+.workbench-right { display: flex; flex-direction: column; min-width: 0; min-height: 0 }
+.workbench-spec-card { flex: 1 1 auto; min-height: 0 }
+.wb-splitter { position: relative; display: grid; place-items: center; touch-action: none; outline: none }
+.wb-splitter::before { content: ""; display: block; border-radius: 999px; background: color-mix(in srgb, var(--border) 90%, var(--text) 22%); transition: background .15s ease, box-shadow .15s ease }
+.wb-splitter.is-col { cursor: col-resize }
+.wb-splitter.is-col::before { width: 4px; height: 36px }
+.wb-splitter.is-row { cursor: row-resize }
+.wb-splitter.is-row::before { width: 32px; height: 4px }
+.wb-splitter:hover::before, .wb-splitter:focus-visible::before, .wb-splitter.is-active::before { background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 32%, transparent) }
+.wb-splitter:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px; border-radius: 8px }
+.workbench-alert { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel-soft); font-size: var(--text-aux); line-height: 1.5 }
 .workbench-alert span { min-width: 0; overflow-wrap: anywhere }
 .workbench-alert.is-error { border-color: color-mix(in srgb, var(--bad) 55%, var(--border)); background: color-mix(in srgb, var(--bad) 8%, var(--panel)); color: var(--bad) }
 .workbench-alert.is-warning { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 8%, var(--panel)); color: var(--runtime-warning) }
 
 @media (max-width: 720px) { .module-grid { grid-template-columns: 1fr } }
 @media (max-width: 520px) { .module-card { gap: 10px; padding: 15px } }
-@media (max-width: 1120px) { .workbench-grid { grid-template-columns: minmax(0, 1fr) } .workbench-spec { height: auto } }
+@media (max-width: 1120px) {
+  .workbench-grid { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 0 }
+  .wb-splitter { display: none }
+  .workbench-left { display: flex; flex-direction: column; gap: 16px }
+  .workbench-module-card { overflow: visible }
+  .workbench-spec-card { height: auto }
+}
 </style>

@@ -15,6 +15,10 @@ import {
   resetStageTravelLimits,
 } from '../lib/experiment'
 
+import { STAGE_PATTERNS, type PatternId, type LineMode } from '../lib/stageTrajectory'
+import StageTrajectoryScreen from './StageTrajectoryScreen.vue'
+import StageTrajectoryControls from './StageTrajectoryControls.vue'
+
 // 嵌入到 ExperimentPage 详情视图时由页面统一展示错误与提示，避免双份文本。
 // compactWorkbench 用于联合实验工作台左列：隐藏联动扩展位并强制单列紧凑排布。
 defineProps<{ hideMessages?: boolean; compactWorkbench?: boolean }>()
@@ -99,16 +103,7 @@ function onResetTravelLimits() {
 }
 
 // ---- 轨迹示意图：四选一，参数变化时自动生成标准 9030 脚本 ----
-type PatternId = 'serpentine' | 'line-x' | 'line-y' | 'rect'
-type LineMode = 'single' | 'round'
-
-// label 用于 1 行 4 列的微型按键，full 用于屏幕 HUD。
-const patterns: Array<{ id: PatternId; label: string; full: string }> = [
-  { id: 'serpentine', label: '弓形', full: '弓形扫描' },
-  { id: 'line-x', label: 'X线', full: 'X 轴扫线' },
-  { id: 'line-y', label: 'Y线', full: 'Y 轴扫线' },
-  { id: 'rect', label: '矩形', full: '矩形巡检' },
-]
+// PatternId / LineMode / patterns 统一来自 ../lib/stageTrajectory，与位移屏共用几何定义。
 
 const selected = ref<PatternId>('serpentine')
 const customScript = ref(false)
@@ -261,7 +256,7 @@ function onRawInput(event: Event) {
   customScript.value = true
 }
 
-const selectedPattern = computed(() => patterns.find(item => item.id === selected.value) ?? patterns[0])
+const selectedPattern = computed(() => STAGE_PATTERNS.find(item => item.id === selected.value) ?? STAGE_PATTERNS[0])
 
 const hudCode = computed(() => {
   if (customScript.value) return '自定义'
@@ -271,7 +266,7 @@ const hudCode = computed(() => {
   return lines.length > 1 ? lines[0] + ' +' + (lines.length - 1) : lines[0]
 })
 
-const runState = computed(() => {
+const runState = computed<{ text: string; tone: 'run' | 'pause' | 'off' | 'ready' }>(() => {
   if (state.scriptRunning) return { text: '运行中', tone: 'run' }
   if (state.scriptPaused) return { text: '已暂停', tone: 'pause' }
   if (!state.initialized) return { text: '未连接', tone: 'off' }
@@ -321,93 +316,6 @@ const trajectory = computed<{ points: Array<[number, number]>; range: string }>(
   }
 })
 
-// 屏幕视口：把计划轨迹与实时位置一起等比缩放进带安全边距的画面。
-const VB_W = 300
-const VB_H = 132
-// 顶部 HUD 与底部范围标注会压住画面，纵向安全边距略大。
-const VB_PAD_X = 26
-const VB_PAD_Y = 22
-const screenViewBox = '0 0 300 132'
-
-const screenGeom = computed(() => {
-  const originX = runOrigin.x
-  const originY = runOrigin.y
-  const world = trajectory.value.points.map(point => [originX + point[0], originY + point[1]] as [number, number])
-  const live: [number, number] = [state.xPos, state.yPos]
-  // 真实工作台安全边界一并纳入取景，保证边界框始终可见
-  const boundsWorld = boundaryCorners.value ?? []
-  let minX = Infinity
-  let maxX = -Infinity
-  let minY = Infinity
-  let maxY = -Infinity
-  for (const point of world.concat([live]).concat(boundsWorld)) {
-    if (point[0] < minX) minX = point[0]
-    if (point[0] > maxX) maxX = point[0]
-    if (point[1] < minY) minY = point[1]
-    if (point[1] > maxY) maxY = point[1]
-  }
-  if (!Number.isFinite(minX)) { minX = 0; maxX = 0; minY = 0; maxY = 0 }
-  const spanX = maxX - minX
-  const spanY = maxY - minY
-  // 横向占满可用宽度、纵向不超过可用高度，取两者较小值保证等比。
-  const availX = (VB_W - 2 * VB_PAD_X) / Math.max(spanX, 1e-6)
-  const availY = (VB_H - 2 * VB_PAD_Y) / Math.max(spanY, 1e-6)
-  const scale = Math.min(availX, availY)
-  const centerX = (minX + maxX) / 2
-  const centerY = (minY + maxY) / 2
-  // 屏幕顶部有 HUD、底部有范围标注，纵向中心略微下移避开它们。
-  // SVG 的 y 轴向下，物理 Y 增大应向上显示，故取负号。
-  const mapPoint = (x: number, y: number): [number, number] => [
-    VB_W / 2 + (x - centerX) * scale,
-    VB_H / 2 + 7 - (y - centerY) * scale,
-  ]
-  return { mapped: world.map(point => mapPoint(point[0], point[1])), livePoint: mapPoint(live[0], live[1]), boundsMapped: boundsWorld.length ? boundsWorld.map(point => mapPoint(point[0], point[1])) : null }
-})
-
-function arrowPath(from: [number, number], to: [number, number], size: number): string {
-  const dx = to[0] - from[0]
-  const dy = to[1] - from[1]
-  const length = Math.sqrt(dx * dx + dy * dy)
-  if (length < 1e-6) return ''
-  const ux = dx / length
-  const uy = dy / length
-  const baseX = to[0] - ux * size
-  const baseY = to[1] - uy * size
-  const px = -uy * size * 0.52
-  const py = ux * size * 0.52
-  return 'M ' + to[0].toFixed(2) + ' ' + to[1].toFixed(2)
-    + ' L ' + (baseX + px).toFixed(2) + ' ' + (baseY + py).toFixed(2)
-    + ' L ' + (baseX - px).toFixed(2) + ' ' + (baseY - py).toFixed(2) + ' Z'
-}
-
-const screenPath = computed(() => {
-  const points = screenGeom.value.mapped
-  if (points.length < 2) return ''
-  return 'M ' + points.map(point => point[0].toFixed(2) + ' ' + point[1].toFixed(2)).join(' L ')
-})
-
-const hasTrajectory = computed(() => screenGeom.value.mapped.length > 1)
-
-const screenStart = computed(() => {
-  const point = screenGeom.value.mapped[0]
-  return point ? { cx: point[0], cy: point[1] } : { cx: VB_W / 2, cy: VB_H / 2 }
-})
-
-const liveMarker = computed(() => {
-  const point = screenGeom.value.livePoint
-  return { cx: point[0], cy: point[1] }
-})
-
-// 真实工作台安全边界框（屏幕坐标），未标定时为 null
-const boundsRect = computed(() => {
-  const corners = screenGeom.value.boundsMapped
-  if (!corners || corners.length < 2) return null
-  const xs = corners.map(point => point[0])
-  const ys = corners.map(point => point[1])
-  const x = Math.min(...xs)
-  const y = Math.min(...ys)
-  return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y }
-})
 const boundsLabelMax = computed(() => {
   const limits = state.travelLimits
   return 'X ' + formatNumber(limits.x_max ?? 0) + ' × Y ' + formatNumber(limits.y_max ?? 0) + ' mm'
@@ -415,27 +323,6 @@ const boundsLabelMax = computed(() => {
 const boundsLabelMin = computed(() => '0, 0')
 // 边界框或轨迹/手动目标超界时变红预警
 const boundsViolation = computed(() => Boolean(trajectoryViolation.value || manualViolation.value))
-
-const arrowEnd = computed(() => {
-  const points = screenGeom.value.mapped
-  if (points.length < 2) return ''
-  return arrowPath(points[points.length - 2], points[points.length - 1], 5.5)
-})
-
-const arrowStart = computed(() => {
-  const points = screenGeom.value.mapped
-  const roundLine = (selected.value === 'line-x' && pattern.xMode === 'round')
-    || (selected.value === 'line-y' && pattern.yMode === 'round')
-  if (points.length < 2 || !roundLine) return ''
-  return arrowPath(points[1], points[0], 5.5)
-})
-
-const liveCross = computed(() => {
-  const point = screenGeom.value.livePoint
-  const half = 7
-  return 'M ' + (point[0] - half).toFixed(2) + ' ' + point[1].toFixed(2) + ' H ' + (point[0] + half).toFixed(2)
-    + ' M ' + point[0].toFixed(2) + ' ' + (point[1] - half).toFixed(2) + ' V ' + (point[1] + half).toFixed(2)
-})
 
 const screenRange = computed(() => trajectory.value.range)
 
@@ -485,6 +372,14 @@ function setMode(mode: LineMode) {
   if (selected.value === 'line-x') pattern.xMode = mode
   else if (selected.value === 'line-y') pattern.yMode = mode
 }
+
+// 往返扫线（line-x/line-y 往返模式）用于位移屏起点箭头方向。
+const roundLine = computed(() =>
+  (selected.value === 'line-x' && pattern.xMode === 'round')
+  || (selected.value === 'line-y' && pattern.yMode === 'round'))
+
+// 当前扫线模式（line-x 取 X 模式，line-y 取 Y 模式），供 StageTrajectoryControls 回显。
+const lineMode = computed(() => selected.value === 'line-x' ? pattern.xMode : pattern.yMode)
 
 
 // 统一动作包装：busy 互斥、错误与提示写入全局 state。
@@ -564,34 +459,29 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
     </div>
 
     <!-- 第 1 层：实时轨迹屏 -->
-    <div class="console-screen" :class="{ 'is-moving': isMoving }">
-      <svg class="console-screen-art" :viewBox="screenViewBox" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
-        <g v-if="boundsRect" class="bounds" :class="{ 'is-out-of-range': boundsViolation }">
-          <rect :x="boundsRect.x" :y="boundsRect.y" :width="boundsRect.w" :height="boundsRect.h" />
-          <text class="bounds-label" :x="boundsRect.x" :y="boundsRect.y - 3">{{ boundsLabelMax }}</text>
-          <text class="bounds-label" :x="boundsRect.x" :y="boundsRect.y + boundsRect.h + 10">{{ boundsLabelMin }}</text>
-        </g>
-        <path v-if="screenPath" class="trace" :class="{ 'is-out-of-range': !!trajectoryViolation }" :d="screenPath" />
-        <path v-if="arrowEnd" class="trace-arrow" :d="arrowEnd" />
-        <path v-if="arrowStart" class="trace-arrow" :d="arrowStart" />
-        <circle v-if="hasTrajectory" class="trace-start" :cx="screenStart.cx" :cy="screenStart.cy" r="2.6" />
-        <g class="live" :class="{ 'is-moving': isMoving, 'is-out-of-range': liveOutOfRange }">
-          <circle class="live-halo" :cx="liveMarker.cx" :cy="liveMarker.cy" r="11" />
-          <path class="live-cross" :d="liveCross" />
-          <circle class="live-core" :cx="liveMarker.cx" :cy="liveMarker.cy" r="3.4" />
-        </g>
-      </svg>
-      <div class="hud hud-tl" :title="instructionPreview">
-        <b>{{ selectedPattern.full }}</b>
-        <span class="hud-code">{{ hudCode }}</span>
-      </div>
-      <div v-if="state.calibrating" class="hud hud-tr calibrating-hud">
-        <b>标定中</b>
-        <span>{{ state.calibrationStage || '正在标定...' }}</span>
-      </div>
-      <span v-else class="hud hud-tr" :data-tone="runState.tone">{{ runState.text }}</span>
-      <span class="hud hud-bl" :title="patternNote">{{ screenRange }}</span>
-    </div>
+    <!-- 第 1 层：实时轨迹屏（集成 Wave 1 StageTrajectoryScreen） -->
+    <StageTrajectoryScreen
+      :points="trajectory.points"
+      :run-origin="runOrigin"
+      :live-pos="{ x: state.xPos, y: state.yPos }"
+      :boundary-corners="boundaryCorners"
+      :bounds-label-max="boundsLabelMax"
+      :bounds-label-min="boundsLabelMin"
+      :pattern-title="selectedPattern.full"
+      :hud-code="hudCode"
+      :instruction-preview="instructionPreview"
+      :pattern-note="patternNote"
+      :screen-range="screenRange"
+      :run-state="runState"
+      :round-line="roundLine"
+      :is-moving="isMoving"
+      :calibrating="state.calibrating"
+      :calibration-stage="state.calibrationStage || ''"
+      :bounds-violation="boundsViolation"
+      :trajectory-violation="!!trajectoryViolation"
+      :live-out-of-range="liveOutOfRange"
+      :compact="compactWorkbench"
+    />
 
     <!-- 初次连接未标定引导（标定保存后自动消失） -->
     <div v-if="showCalibrationGuide" class="calibration-guide" role="status">
@@ -626,75 +516,27 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
     </div>
 
     <!-- 第 3 层：左参数 + 右实体按键 -->
+    <p v-if="trajectoryViolation" class="limit-violation" role="alert">{{ trajectoryViolation }}</p>
     <div class="console-controls">
-      <div class="console-left">
-        <div class="pattern-grid" role="group" aria-label="轨迹选择">
-          <button
-            v-for="item in patterns"
-            :key="item.id"
-            type="button"
-            class="pattern-card"
-            :class="{ 'is-selected': !customScript && selected === item.id }"
-            :aria-pressed="!customScript && selected === item.id"
-            :title="item.full"
-            @click="selectPattern(item.id)"
-          >
-            <svg class="pattern-art" viewBox="0 0 56 36" fill="none" aria-hidden="true">
-              <rect x="5" y="5" width="46" height="26" rx="3" stroke="var(--border)" stroke-width="1" stroke-dasharray="2 3" />
-              <template v-if="item.id === 'serpentine'">
-                <path d="M11 10h34M45 10v8M45 18H11M11 18v8M11 26h30" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
-                <path d="M41.4 23.6 45 26l-3.6 2.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
-                <circle cx="11" cy="10" r="2.1" fill="currentColor" />
-              </template>
-              <template v-else-if="item.id === 'line-x'">
-                <path d="M12 18h32" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
-                <path d="M41 14.6 45 18l-4 3.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
-                <path d="M15 14.6 11 18l4 3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" opacity=".55" />
-                <circle cx="11" cy="18" r="2.1" fill="currentColor" />
-              </template>
-              <template v-else-if="item.id === 'line-y'">
-                <path d="M28 10v22" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
-                <path d="M24.6 11 28 7.4 31.4 11" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
-                <path d="M24.6 31 28 34.4 31.4 31" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" opacity=".55" />
-                <circle cx="28" cy="32" r="2.1" fill="currentColor" />
-              </template>
-              <template v-else>
-                <path d="M12 9h32M44 9v18M44 27H12M12 27V9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
-                <path d="M24 6.6 26 9l-2 2.4M46.4 15 44 17.4 41.6 15M30 29.4 28 27l2-2.4M9.6 21 12 18.6 14.4 21" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-                <circle cx="12" cy="9" r="2.1" fill="currentColor" />
-              </template>
-            </svg>
-            <span class="pattern-name">{{ item.label }}</span>
-          </button>
-        </div>
-
-        <label class="console-field">
-          <span>{{ xTravelLabel }}</span>
-          <input v-model="xTravel" type="text" inputmode="decimal" :disabled="xTravelDisabled" :aria-label="xTravelLabel" />
-        </label>
-        <label class="console-field">
-          <span>{{ yTravelLabel }}</span>
-          <input v-model="yTravel" type="text" inputmode="decimal" :disabled="yTravelDisabled" :aria-label="yTravelLabel" />
-        </label>
-        <div class="console-field">
-          <template v-if="selected === 'serpentine'">
-            <span>往返周期</span>
-            <input v-model="pattern.cycles" type="text" inputmode="numeric" aria-label="往返周期" />
-          </template>
-          <template v-else-if="selected === 'rect'">
-            <span>往返周期</span>
-            <span class="console-badge">四边闭环 (1圈)</span>
-          </template>
-          <template v-else>
-            <span>模式</span>
-            <div class="mode-toggle" role="group" :aria-label="selected === 'line-x' ? 'X 轴扫线模式' : 'Y 轴扫线模式'">
-              <button type="button" :class="{ 'is-active': (selected === 'line-x' ? pattern.xMode : pattern.yMode) === 'single' }" @click="setMode('single')">单程</button>
-              <button type="button" :class="{ 'is-active': (selected === 'line-x' ? pattern.xMode : pattern.yMode) === 'round' }" @click="setMode('round')">往返</button>
-            </div>
-          </template>
-        </div>
-      </div>
-        <p v-if="trajectoryViolation" class="limit-violation" role="alert">{{ trajectoryViolation }}</p>
+      <StageTrajectoryControls
+        :patterns="STAGE_PATTERNS"
+        :selected="selected"
+        :custom-script="customScript"
+        :x-label="xTravelLabel"
+        :y-label="yTravelLabel"
+        :x-travel="xTravel"
+        :y-travel="yTravel"
+        :x-disabled="xTravelDisabled"
+        :y-disabled="yTravelDisabled"
+        :cycles="pattern.cycles"
+        :line-mode="lineMode"
+        :compact="compactWorkbench"
+        @select-pattern="selectPattern"
+        @update:x-travel="xTravel = $event"
+        @update:y-travel="yTravel = $event"
+        @update:cycles="pattern.cycles = $event"
+        @set-line-mode="setMode"
+      />
 
       <div class="console-keys">
         <button type="button" class="console-key is-run" :disabled="state.scriptRunning || state.busy || needsConnection || state.calibrating || !!trajectoryViolation" @click="onExec">
@@ -790,90 +632,49 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 /* 机顶条 */
 .console-topbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 5px 9px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel-soft) }
 .console-brand { display: flex; align-items: center; gap: 7px; min-width: 0 }
-.console-title { font-size: var(--text-meta); font-weight: 700; letter-spacing: .05em; color: var(--text); white-space: nowrap }
+.console-title { font-size: var(--text-subsection); font-weight: 600; letter-spacing: 0; color: var(--text); white-space: nowrap }
 .console-link { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--muted); box-shadow: 0 0 0 3px color-mix(in srgb, var(--muted) 20%, transparent) }
 .console-link[data-on='true'] { background: var(--good); box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 24%, transparent) }
-.console-io { display: inline-flex; align-items: center; gap: 4px; padding: 0 5px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); font-size: var(--text-meta); white-space: nowrap }
+.console-io { display: inline-flex; align-items: center; gap: 4px; padding: 0 5px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); font-size: var(--text-aux); font-family: var(--font-ui); white-space: nowrap }
 .console-io b { font-weight: 600; color: var(--accent-text); letter-spacing: .06em }
 .console-io .stage-mono { letter-spacing: 1.5px; color: var(--text) }
 .console-topbar-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap }
-.console-mini { display: inline-flex; align-items: center; justify-content: center; min-height: 24px; padding: 2px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-meta); white-space: nowrap; cursor: pointer }
+.console-mini { display: inline-flex; align-items: center; justify-content: center; min-height: 28px; padding: 2px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer }
 .console-mini:hover:not(:disabled) { background: var(--panel-soft); border-color: var(--faint) }
 .console-mini:active:not(:disabled) { transform: translateY(1px) }
 .console-mini.is-primary { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); color: var(--accent-text); font-weight: 600 }
 
-/* 第 1 层：仪器暗屏 */
-.console-screen { --screen-bg: #0f1b18; --screen-grid: #1d322c; --screen-trace: #4fe0a6; --screen-glow: #8ff5cc; --screen-text: #a6f0d2; --screen-dim: #5d9c88; position: relative; height: 168px; padding: 6px; border-radius: 11px; background: var(--screen-bg); border: 1px solid #081110; box-shadow: inset 0 0 0 1px #ffffff0a, inset 0 3px 14px #00000080, 0 1px 2px #0000001f; overflow: hidden }
-:global(:root[data-theme=dark] .console-screen) { --screen-bg: #0c2320; --screen-grid: #1f443c; border-color: #2c5a4e; box-shadow: inset 0 0 0 1px #ffffff14, inset 0 3px 14px #00000099, 0 0 0 1px #1f4a3f, 0 2px 8px #00000059 }
-.console-screen::before { content: ''; position: absolute; inset: 0; background-image: radial-gradient(circle, var(--screen-grid) 1px, transparent 1.1px); background-size: 8px 8px; opacity: .85; pointer-events: none }
-.console-screen::after { content: ''; position: absolute; inset: 0; background: radial-gradient(120% 90% at 50% 45%, transparent 40%, #00000059 100%); pointer-events: none }
-.console-screen-art { position: relative; z-index: 1; display: block; width: 100%; height: 100% }
-.trace { fill: none; stroke: var(--screen-trace); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; filter: drop-shadow(0 0 3px #4fe0a666) }
-.trace-arrow { fill: var(--screen-trace); opacity: .9 }
-.trace-start { fill: var(--screen-bg); stroke: var(--screen-trace); stroke-width: 1.4 }
-.live-halo { fill: #8ff5cc2e; stroke: #8ff5cc55; stroke-width: 1 }
-.live-core { fill: #fffdf0; stroke: var(--screen-glow); stroke-width: 1.2; filter: drop-shadow(0 0 5px #8ff5cc) }
-.live-cross { stroke: var(--screen-glow); stroke-width: .9; opacity: .75 }
-.live.is-moving .live-halo { transform-box: fill-box; transform-origin: center; animation: stage-pulse 1.8s ease-in-out infinite }
-@keyframes stage-pulse { 0%, 100% { transform: scale(1); opacity: .6 } 50% { transform: scale(1.4); opacity: 1 } }
-@media (prefers-reduced-motion: reduce) { .live.is-moving .live-halo { animation: none } }
-.hud { position: absolute; z-index: 2; font-size: 9.5px; line-height: 1.4; letter-spacing: .03em; color: var(--screen-dim); pointer-events: none }
-.hud-tl { top: 7px; left: 11px; display: flex; align-items: baseline; gap: 6px; max-width: 62% }
-.hud-tl b { color: var(--screen-text); font-weight: 600; white-space: nowrap }
-.hud-code { font-family: var(--font-code); color: var(--screen-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-.hud-tr { top: 6px; right: 10px; padding: 1px 7px; border-radius: 4px; border: 1px solid #3f8f6f; background: #123a2c; color: #7ef0c0; font-weight: 600; white-space: nowrap }
-.hud-tr[data-tone='pause'] { border-color: #8a6a33; background: #33270f; color: #ffd28a }
-.hud-tr[data-tone='off'] { border-color: #3b4a46; background: #1a2422; color: #9aa7a2 }
-.hud-bl { bottom: 6px; left: 11px; font-family: var(--font-code); white-space: nowrap }
 
 /* 第 2 层：读数与手动定位 */
 .console-readouts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px }
 .console-readout { display: flex; flex-direction: column; gap: 1px; min-width: 0; padding: 6px 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel-soft) }
 .console-readout[data-moving='true'] { border-color: color-mix(in srgb, var(--accent) 58%, var(--border)); background: color-mix(in srgb, var(--accent) 9%, var(--panel)) }
-.readout-label { font-size: var(--text-meta); letter-spacing: .05em; color: var(--muted) }
+.readout-label { font-size: var(--text-aux); font-family: var(--font-ui); color: var(--muted) }
 .readout-value { display: flex; align-items: baseline; gap: 4px; min-width: 0 }
-.readout-value b { font-size: 24px; font-weight: 700; line-height: 1.05; color: var(--text) }
+.readout-value b { font-size: 24px; font-weight: 700; line-height: 1.05; color: var(--text); font-family: var(--font-ui); font-variant-numeric: tabular-nums }
 .readout-value span { font-size: var(--text-meta); color: var(--muted) }
-.readout-state { display: inline-flex; align-items: center; gap: 5px; font-size: var(--text-meta); color: var(--muted) }
+.readout-state { display: inline-flex; align-items: center; gap: 5px; font-size: var(--text-aux); font-family: var(--font-ui); color: var(--muted) }
 .readout-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--muted) }
 .readout-dot[data-on='true'] { background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent) }
 .console-readout[data-moving='true'] .readout-state { color: var(--accent-text); font-weight: 600 }
 .console-jog { display: flex; align-items: center; gap: 5px; min-width: 0; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel) }
-.jog-label { flex: none; font-size: var(--text-meta); font-weight: 700; color: var(--accent-text) }
-.console-jog input { flex: 1 1 36px; width: 100%; min-width: 0; height: 24px; padding: 0 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel-soft); font-family: var(--font-code); font-size: var(--text-meta); color: var(--text) }
+.jog-label { flex: none; font-size: var(--text-aux); font-family: var(--font-ui); font-weight: 700; color: var(--accent-text) }
+.console-jog input { flex: 1 1 36px; width: 100%; min-width: 0; height: 30px; padding: 0 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel-soft); font-family: var(--font-ui); font-size: var(--text-body); font-variant-numeric: tabular-nums; color: var(--text) }
 .console-jog .console-mini { flex: none }
-.jog-unit { flex: none; font-size: var(--text-meta); color: var(--muted) }
+.jog-unit { flex: none; font-size: var(--text-aux); font-family: var(--font-ui); color: var(--muted) }
 
 /* 第 3 层：左参数 + 右实体键 */
 .console-controls { display: grid; grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr); gap: 8px; align-items: stretch }
-.console-left { display: flex; flex-direction: column; gap: 6px; min-width: 0 }
-.pattern-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px }
-.pattern-card { display: flex; flex-direction: column; align-items: center; gap: 1px; min-width: 0; padding: 3px 2px 4px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--accent-text); font: inherit; cursor: pointer; transition: border-color .15s ease, background .15s ease }
-.pattern-card:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: var(--panel-soft) }
-.pattern-card.is-selected { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent) }
-.pattern-card:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px }
-.pattern-art { display: block; width: 100%; max-width: 36px; height: 23px }
-.pattern-name { font-size: 10px; line-height: 1.2; color: var(--muted); white-space: nowrap }
-.pattern-card.is-selected .pattern-name { color: var(--accent-text); font-weight: 600 }
-.console-field { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 26px }
-.console-field > span:first-child { flex: 1 1 auto; min-width: 0; font-size: var(--text-meta); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
-.console-field input { flex: 0 0 58px; width: 58px; height: 26px; padding: 0 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-soft); font-family: var(--font-code); font-size: var(--text-meta); color: var(--text) }
-.console-field input:disabled { color: var(--faint); background: transparent; border-style: dashed }
-.console-badge { flex: none; padding: 2px 7px; border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--border)); border-radius: 5px; background: color-mix(in srgb, var(--accent) 8%, var(--panel)); color: var(--accent-text); font-size: 10px; white-space: nowrap }
-.mode-toggle { display: flex; gap: 3px; flex: none }
-.mode-toggle button { height: 26px; padding: 0 7px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-soft); color: var(--muted); font: inherit; font-size: 10px; white-space: nowrap; cursor: pointer }
-.mode-toggle button:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); color: var(--text) }
-.mode-toggle button.is-active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); color: var(--accent-text); font-weight: 600 }
 .console-keys { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 6px; min-width: 0 }
-.console-key { position: relative; display: flex; align-items: center; justify-content: center; min-width: 0; padding: 10px 4px 6px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-meta); font-weight: 600; line-height: 1.2; white-space: nowrap; cursor: pointer; box-shadow: 0 2px 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 1px 3px #00000018; transition: transform .07s ease, box-shadow .07s ease, background .15s ease }
+.console-key { position: relative; display: flex; align-items: center; justify-content: center; min-width: 0; padding: 10px 4px 6px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-weight: 600; line-height: 1.2; white-space: nowrap; cursor: pointer; box-shadow: 0 2px 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 1px 3px #00000018; transition: transform .07s ease, box-shadow .07s ease, background .15s ease }
 .console-key:active:not(:disabled) { transform: translateY(2px); box-shadow: 0 0 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 0 0 #0000 }
 .console-key:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px }
-.key-index { position: absolute; top: 2px; left: 4px; font-size: 8px; font-weight: 700; line-height: 1; color: var(--muted); opacity: .85 }
+.key-index { position: absolute; top: 2px; left: 4px; font-size: var(--text-meta); font-weight: 700; line-height: 1; color: var(--muted); opacity: .85 }
 .console-key.is-run { border-color: color-mix(in srgb, var(--good) 55%, var(--border)); background: color-mix(in srgb, var(--good) 13%, var(--panel)); color: color-mix(in srgb, var(--good) 82%, var(--text)) }
 .console-key.is-stop { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 13%, var(--panel)); color: color-mix(in srgb, var(--runtime-warning) 88%, var(--text)) }
 .console-key.is-resume { border-color: color-mix(in srgb, var(--console-blue) 55%, var(--border)); background: color-mix(in srgb, var(--console-blue) 12%, var(--panel)); color: color-mix(in srgb, var(--console-blue) 88%, var(--text)) }
 .console-key.is-estop { border-color: color-mix(in srgb, var(--bad) 70%, var(--border)); background: color-mix(in srgb, var(--bad) 18%, var(--panel)); color: var(--bad); font-weight: 700 }
-.stage-panel.is-compact-workbench .console-key { font-size: 10.5px; padding: 10px 2px 5px }
+.stage-panel.is-compact-workbench .console-key { font-size: var(--text-aux); padding: 10px 2px 5px }
 
 /* 第 4 层：高级参数设置 */
 .stage-advanced { border: 1px solid var(--border); border-radius: 10px; background: var(--panel) }
@@ -881,8 +682,8 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 .stage-advanced > summary::-webkit-details-marker { display: none }
 .stage-advanced > summary:hover { background: var(--panel-soft) }
 .stage-advanced > summary:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px }
-.stage-advanced-title { flex: none; font-size: var(--text-meta); font-weight: 600; color: var(--text) }
-.stage-advanced-snapshot { flex: 1 1 auto; min-width: 0; font-family: var(--font-code); font-size: var(--text-meta); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.stage-advanced-title { flex: none; font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-weight: 600; color: var(--text) }
+.stage-advanced-snapshot { flex: 1 1 auto; min-width: 0; font-family: var(--font-ui); font-size: var(--text-aux); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .stage-advanced-caret { flex: none; width: 7px; height: 7px; border-right: 1.6px solid var(--muted); border-bottom: 1.6px solid var(--muted); transform: rotate(-45deg); transition: transform .18s ease }
 .stage-advanced[open] .stage-advanced-caret { transform: rotate(45deg) }
 .stage-advanced[open] > summary { border-bottom: 1px solid var(--border); border-radius: 9px 9px 0 0 }
@@ -890,11 +691,11 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 .stage-advanced-actions { display: flex; gap: 6px; flex-wrap: wrap }
 .params-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px }
 .stage-param { display: flex; flex-direction: column; gap: 2px; min-width: 0 }
-.stage-param span { font-size: var(--text-meta); color: var(--muted) }
-.stage-param input { height: 26px; padding: 0 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-soft); font-family: var(--font-code); font-size: var(--text-meta); color: var(--text) }
+.stage-param span { font-size: var(--text-aux); font-family: var(--font-ui); color: var(--muted) }
+.stage-param input { height: 30px; padding: 0 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-soft); font-family: var(--font-ui); font-size: var(--text-body); font-variant-numeric: tabular-nums; color: var(--text) }
 .btn.is-active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); color: var(--text) }
 .stage-raw-script { border: 1px solid var(--border); border-radius: 8px; background: var(--panel-soft) }
-.stage-raw-script > summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 10px; cursor: pointer; list-style: none; font-size: var(--text-meta); color: var(--muted) }
+.stage-raw-script > summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 10px; cursor: pointer; list-style: none; font-size: var(--text-aux); font-family: var(--font-ui); color: var(--muted) }
 .stage-raw-script > summary::-webkit-details-marker { display: none }
 .stage-raw-script > summary:hover { color: var(--text) }
 .stage-raw-script[open] > summary { border-bottom: 1px solid var(--border) }
@@ -902,36 +703,24 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 .stage-raw-script textarea { display: block; width: 100%; min-height: 60px; padding: 8px 10px; border: 0; border-radius: 0 0 7px 7px; background: var(--panel); font-family: var(--font-code); font-size: var(--text-meta); line-height: 1.5; color: var(--text); resize: vertical }
 
 /* 紧凑工作台：保持左右两栏，屏幕略矮 */
-.stage-panel.is-compact-workbench .console-screen { height: 146px }
 .stage-panel.is-compact-workbench .readout-value b { font-size: 22px }
 .stage-panel.is-compact-workbench .console-controls { gap: 6px }
 .stage-panel.is-compact-workbench .console-keys { gap: 5px }
-.stage-panel.is-compact-workbench .console-field input { flex-basis: 54px; width: 54px }
 @media (max-width: 330px) {
   .console-controls { grid-template-columns: minmax(0, 1fr) }
   .console-keys { grid-template-rows: repeat(2, auto) }
 }
 
 /* 行程限位标定：初次引导条 / 标定中虚化与浮层 / 安全边界框 / 超界红字 / 确认弹窗 */
-.calibration-guide { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 9px; border: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--border)); border-radius: 8px; background: color-mix(in srgb, var(--accent) 8%, var(--panel)); color: var(--text); font-size: var(--text-meta) }
+.calibration-guide { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 9px; border: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--border)); border-radius: 8px; background: color-mix(in srgb, var(--accent) 8%, var(--panel)); color: var(--text); font-size: var(--text-aux); font-family: var(--font-ui) }
 .calibration-guide span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .console-control-zone { position: relative }
 .console-control-zone-inner.is-calibrating-blur { filter: blur(2.5px); opacity: .45; pointer-events: none; user-select: none }
 .calibrating-overlay { position: absolute; inset: 0; z-index: 6; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 12px; border-radius: 10px; background: color-mix(in srgb, var(--panel) 90%, transparent); text-align: center; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bad) 45%, transparent) }
-.calibrating-overlay b { font-size: var(--text); font-weight: 700; color: var(--text) }
-.calibrating-overlay span { font-size: var(--text-meta); color: var(--muted); max-width: 100% }
-.calibrating-estop { min-width: 120px; min-height: 38px; font-size: var(--text-meta) }
-.bounds rect { fill: #8ff5cc12; stroke: #8ff5ccaa; stroke-width: 1.2; stroke-dasharray: 5 4 }
-.bounds text { fill: var(--screen-dim); font-size: 8px; font-family: var(--font-code) }
-.bounds.is-out-of-range rect { fill: #ff5a5a1f; stroke: #ff5a5a; stroke-width: 1.6 }
-.bounds.is-out-of-range text { fill: #ff8a8a }
-.trace.is-out-of-range { stroke: #ff5a5a; filter: drop-shadow(0 0 3px #ff5a5a88) }
-.live.is-out-of-range .live-core { fill: #ffdede; stroke: #ff5a5a; filter: drop-shadow(0 0 5px #ff5a5a) }
-.live.is-out-of-range .live-cross { stroke: #ff8a8a }
-.hud-tr.calibrating-hud { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; border-color: #8a6a33; background: #33270f; color: #ffd28a }
-.hud-tr.calibrating-hud b { font-size: 9.5px; letter-spacing: .08em }
-.hud-tr.calibrating-hud span { font-size: 8px; max-width: 150px; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-.limit-violation { margin: 0; padding: 4px 8px; border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--border)); border-radius: 6px; background: color-mix(in srgb, var(--bad) 12%, var(--panel)); color: var(--bad); font-size: 10px; line-height: 1.35; font-weight: 600 }
+.calibrating-overlay b { font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-weight: 700; color: var(--text) }
+.calibrating-overlay span { font-size: var(--text-aux); font-family: var(--font-ui); color: var(--muted); max-width: 100% }
+.calibrating-estop { min-width: 120px; min-height: 38px; font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums }
+.limit-violation { margin: 0; padding: 4px 8px; border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--border)); border-radius: 6px; background: color-mix(in srgb, var(--bad) 12%, var(--panel)); color: var(--bad); font-size: var(--text-aux); line-height: 1.35; font-weight: 600; font-family: var(--font-ui) }
 .calibrate-dialog { border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--text); padding: 0; max-width: 340px; width: calc(100% - 32px) }
 .calibrate-dialog::backdrop { background: #00000099; backdrop-filter: blur(2px) }
 .calibrate-dialog-body { display: flex; flex-direction: column; gap: 8px; padding: 16px }

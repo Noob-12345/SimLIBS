@@ -23,19 +23,23 @@
     <path d="M74 17.6h20" stroke="var(--border)" stroke-width="1.2" stroke-linecap="round" opacity=".7" />
 
     <!-- 激光脉冲：竖直聚焦至样品表面 -->
-    <path d="M84 18v22" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity=".9" />
+    <path class="cover-laser" d="M84 18v22" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity=".9" />
 
     <!-- 等离子体羽辉：细线勾勒，中心亮点 -->
-    <path d="M84 39.6c2.4 2.4 3.6 4.8 3.6 7.4 0 2.3-1.6 4.2-3.6 4.2s-3.6-1.9-3.6-4.2c0-2.6 1.2-5 3.6-7.4z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" opacity=".65" />
-    <circle cx="84" cy="45.6" r="1.5" fill="currentColor" opacity=".9" />
-    <path d="M84 41.2v-1.8M79.6 45.4h-1.8M88.4 45.4h1.8M81 42.4l-1.2-1.2M87 42.4l1.2-1.2" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".55" />
+    <g class="cover-plume">
+      <path d="M84 39.6c2.4 2.4 3.6 4.8 3.6 7.4 0 2.3-1.6 4.2-3.6 4.2s-3.6-1.9-3.6-4.2c0-2.6 1.2-5 3.6-7.4z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" opacity=".65" />
+      <circle cx="84" cy="45.6" r="1.5" fill="currentColor" opacity=".9" />
+      <path d="M84 41.2v-1.8M79.6 45.4h-1.8M88.4 45.4h1.8M81 42.4l-1.2-1.2M87 42.4l1.2-1.2" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".55" />
+    </g>
 
     <!-- 左侧：分光片与脉冲能量探测头 -->
-    <path d="M81 28.4l6 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity=".8" />
-    <path d="M79 31h-23" stroke="var(--border)" stroke-width="1.5" stroke-linecap="round" />
-    <circle cx="52" cy="31" r="4.8" fill="var(--panel)" stroke="currentColor" stroke-width="1.6" />
-    <circle cx="52" cy="31" r="1.5" fill="currentColor" opacity=".85" />
-    <path d="M52 24.2v-2.4M52 37.8v2.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" opacity=".55" />
+    <g class="cover-energy-hit">
+      <path d="M81 28.4l6 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity=".8" />
+      <path d="M79 31h-23" stroke="var(--border)" stroke-width="1.5" stroke-linecap="round" />
+      <circle cx="52" cy="31" r="4.8" fill="var(--panel)" stroke="currentColor" stroke-width="1.6" />
+      <circle cx="52" cy="31" r="1.5" fill="currentColor" opacity=".85" />
+      <path d="M52 24.2v-2.4M52 37.8v2.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" opacity=".55" />
+    </g>
 
     <!-- 右侧：光纤探头 -->
     <path d="M94 60c8 0 12.4-2.8 13.8-7.4" stroke="var(--border)" stroke-width="1.6" stroke-linecap="round" />
@@ -44,7 +48,8 @@
 
     <!-- 右侧：微型光谱峰值曲线 -->
     <path d="M112 66h22" stroke="var(--border)" stroke-width="1.2" stroke-linecap="round" opacity=".8" />
-    <path d="M113 66l3.2-1.6 2.4-7.2 2.2-3.6 2.4 10.2 2.6-1.4 2.2 3.6" stroke="var(--good)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M113 66l3.2-1.6 2.4-7.2 2.2-3.6 2.4 10.2 2.6-1.4 2.2 3.6" stroke="var(--good)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
+    <path class="cover-scan" d="M113 66l3.2-1.6 2.4-7.2 2.2-3.6 2.4 10.2 2.6-1.4 2.2 3.6" stroke="var(--good)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
 
     <!-- 二维位移平台底座 -->
     <path d="M38 67h66" stroke="var(--border)" stroke-width="1.8" stroke-linecap="round" />
@@ -54,9 +59,11 @@
     <path d="M30 56.5h3M30 62h3M30 67.5h3" stroke="var(--border)" stroke-width="1" stroke-linecap="round" opacity=".8" />
 
     <!-- 台面上的样品与载物滑块 -->
-    <rect x="74" y="55" width="20" height="11" rx="2.4" fill="var(--panel)" stroke="currentColor" stroke-width="1.6" />
-    <path d="M81 55v-2.4h6V55" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" opacity=".75" />
-    <path d="M78 74.6h12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" opacity=".35" />
+    <g class="cover-stage-carriage">
+      <rect x="74" y="55" width="20" height="11" rx="2.4" fill="var(--panel)" stroke="currentColor" stroke-width="1.6" />
+      <path d="M81 55v-2.4h6V55" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" opacity=".75" />
+      <path d="M78 74.6h12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" opacity=".35" />
+    </g>
   </svg>
 </template>
 
@@ -64,4 +71,54 @@
 .cover-art { display: block; max-width: 100%; margin: 0 auto 6px; color: var(--accent-text) }
 @media (max-width: 720px) { .cover-art { width: 148px; height: 84px } }
 @media (max-height: 800px) { .cover-art { width: 132px; height: 75px } }
+
+.cover-laser { animation: cover-laser 7.6s ease-in-out infinite; }
+@keyframes cover-laser {
+  0%, 14% { opacity: .9; stroke-width: 1.8; }
+  20% { opacity: 1; stroke-width: 2.6; }
+  26%, 100% { opacity: .9; stroke-width: 1.8; }
+}
+
+.cover-energy-hit { animation: cover-energy 7.6s ease-in-out infinite; }
+@keyframes cover-energy {
+  0%, 15%, 29%, 100% { filter: brightness(1); }
+  22% { filter: brightness(1.7); }
+}
+
+.cover-plume {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: cover-plume 7.6s ease-in-out infinite;
+}
+@keyframes cover-plume {
+  0%, 17%, 35%, 100% { transform: scale(1); filter: brightness(1); }
+  26% { transform: scale(1.18); filter: brightness(1.5); }
+}
+
+.cover-stage-carriage { animation: cover-carriage 7.6s ease-in-out infinite; }
+@keyframes cover-carriage {
+  0%, 2% { transform: translateX(0); }
+  14% { transform: translateX(5px); }
+  38% { transform: translateX(5px); }
+  46% { transform: translateX(0); }
+  100% { transform: translateX(0); }
+}
+
+.cover-scan {
+  stroke-dasharray: 26 74;
+  stroke-dashoffset: 100;
+  opacity: 0;
+  animation: cover-scan 7.6s ease-in-out infinite;
+}
+@keyframes cover-scan {
+  0%, 22% { opacity: 0; stroke-dashoffset: 100; }
+  26% { opacity: .95; stroke-dashoffset: 100; }
+  40% { opacity: .95; stroke-dashoffset: 0; }
+  46% { opacity: 0; stroke-dashoffset: 0; }
+  100% { opacity: 0; stroke-dashoffset: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cover-laser, .cover-energy-hit, .cover-plume, .cover-stage-carriage, .cover-scan { animation: none !important; }
+}
 </style>
