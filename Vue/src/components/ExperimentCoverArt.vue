@@ -22,33 +22,36 @@
     <path d="M70 14h28" stroke="var(--border)" stroke-width="1.6" stroke-linecap="round" />
     <path d="M74 17.6h20" stroke="var(--border)" stroke-width="1.2" stroke-linecap="round" opacity=".7" />
 
-    <!-- 激光脉冲：竖直聚焦至样品表面 -->
-    <path class="cover-laser" d="M84 18v22" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity=".9" />
+    <!-- 激光脉冲：15%~27% 自上而下射向样品，28% 熄灭 -->
+    <path class="cover-laser" d="M84 18v22" stroke="var(--bad)" stroke-width="2" stroke-linecap="round" pathLength="100" />
 
-    <!-- 等离子体羽辉：细线勾勒，中心亮点 -->
+    <!-- 等离子体羽辉：23%~40% 绽放，42% 消散 -->
     <g class="cover-plume">
-      <path d="M84 39.6c2.4 2.4 3.6 4.8 3.6 7.4 0 2.3-1.6 4.2-3.6 4.2s-3.6-1.9-3.6-4.2c0-2.6 1.2-5 3.6-7.4z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" opacity=".65" />
-      <circle cx="84" cy="45.6" r="1.5" fill="currentColor" opacity=".9" />
-      <path d="M84 41.2v-1.8M79.6 45.4h-1.8M88.4 45.4h1.8M81 42.4l-1.2-1.2M87 42.4l1.2-1.2" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity=".55" />
+      <path d="M84 39.6c2.4 2.4 3.6 4.8 3.6 7.4 0 2.3-1.6 4.2-3.6 4.2s-3.6-1.9-3.6-4.2c0-2.6 1.2-5 3.6-7.4z" stroke="var(--art-amber)" stroke-width="1.3" stroke-linejoin="round" opacity=".65" />
+      <circle cx="84" cy="45.6" r="1.5" fill="var(--art-amber)" opacity=".9" />
+      <path d="M84 41.2v-1.8M79.6 45.4h-1.8M88.4 45.4h1.8M81 42.4l-1.2-1.2M87 42.4l1.2-1.2" stroke="var(--art-amber)" stroke-width="1.1" stroke-linecap="round" opacity=".55" />
     </g>
 
-    <!-- 左侧：分光片与脉冲能量探测头 -->
+    <!-- 左侧：分光片与能量探头 -->
     <g class="cover-energy-hit">
-      <path d="M81 28.4l6 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity=".8" />
+      <path d="M81 28.4l6 6" stroke="var(--border)" stroke-width="1.5" stroke-linecap="round" opacity=".8" />
       <path d="M79 31h-23" stroke="var(--border)" stroke-width="1.5" stroke-linecap="round" />
       <circle cx="52" cy="31" r="4.8" fill="var(--panel)" stroke="currentColor" stroke-width="1.6" />
       <circle cx="52" cy="31" r="1.5" fill="currentColor" opacity=".85" />
       <path d="M52 24.2v-2.4M52 37.8v2.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" opacity=".55" />
     </g>
+    <!-- 分光反射脉冲：18%~28% 从分光片射向能量探头 -->
+    <path class="cover-energy-pulse" d="M76 29.4 56.2 31.2" stroke="var(--art-cyan)" stroke-width="1.6" stroke-linecap="round" pathLength="100" />
 
     <!-- 右侧：光纤探头 -->
     <path d="M94 60c8 0 12.4-2.8 13.8-7.4" stroke="var(--border)" stroke-width="1.6" stroke-linecap="round" />
     <circle cx="108.2" cy="52.6" r="3.2" fill="var(--panel)" stroke="currentColor" stroke-width="1.5" />
     <path d="M110.8 54.4c2.2 1.6 3.4 3.8 3.6 6.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity=".6" />
+    <!-- 光纤收集脉冲：32%~45% 沿光纤流向右侧光谱区 -->
+    <path class="cover-fiber-pulse" d="M110.8 54.4c2.2 1.6 3.4 3.8 3.6 6.4" stroke="var(--good)" stroke-width="1.8" stroke-linecap="round" pathLength="100" />
 
-    <!-- 右侧：微型光谱峰值曲线 -->
+    <!-- 右侧：微型光谱峰值曲线（40%~64% 逐步绘出） -->
     <path d="M112 66h22" stroke="var(--border)" stroke-width="1.2" stroke-linecap="round" opacity=".8" />
-    <path d="M113 66l3.2-1.6 2.4-7.2 2.2-3.6 2.4 10.2 2.6-1.4 2.2 3.6" stroke="var(--good)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
     <path class="cover-scan" d="M113 66l3.2-1.6 2.4-7.2 2.2-3.6 2.4 10.2 2.6-1.4 2.2 3.6" stroke="var(--good)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
 
     <!-- 二维位移平台底座 -->
@@ -72,53 +75,112 @@
 @media (max-width: 720px) { .cover-art { width: 148px; height: 84px } }
 @media (max-height: 800px) { .cover-art { width: 132px; height: 75px } }
 
-.cover-laser { animation: cover-laser 7.6s ease-in-out infinite; }
-@keyframes cover-laser {
-  0%, 14% { opacity: .9; stroke-width: 1.8; }
-  20% { opacity: 1; stroke-width: 2.6; }
-  26%, 100% { opacity: .9; stroke-width: 1.8; }
-}
+/* ===== 因果动画（5.2s 周期） ===== */
 
-.cover-energy-hit { animation: cover-energy 7.6s ease-in-out infinite; }
-@keyframes cover-energy {
-  0%, 15%, 29%, 100% { filter: brightness(1); }
-  22% { filter: brightness(1.7); }
-}
-
-.cover-plume {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: cover-plume 7.6s ease-in-out infinite;
-}
-@keyframes cover-plume {
-  0%, 17%, 35%, 100% { transform: scale(1); filter: brightness(1); }
-  26% { transform: scale(1.18); filter: brightness(1.5); }
-}
-
-.cover-stage-carriage { animation: cover-carriage 7.6s ease-in-out infinite; }
+/* 载物滑块：0%~14% 平移到位，84%~94% 回原位 */
+.cover-stage-carriage { animation: cover-carriage 5.2s ease-in-out infinite; }
 @keyframes cover-carriage {
-  0%, 2% { transform: translateX(0); }
-  14% { transform: translateX(5px); }
-  38% { transform: translateX(5px); }
-  46% { transform: translateX(0); }
+  0% { transform: translateX(0); }
+  10% { transform: translateX(4px); }
+  14% { transform: translateX(4px); }
+  84% { transform: translateX(4px); }
+  94% { transform: translateX(0); }
   100% { transform: translateX(0); }
 }
 
-.cover-scan {
-  stroke-dasharray: 26 74;
+/* 激光脉冲：15%~27% 自上而下射向样品，28% 熄灭 */
+.cover-laser {
+  stroke-dasharray: 100 100;
   stroke-dashoffset: 100;
   opacity: 0;
-  animation: cover-scan 7.6s ease-in-out infinite;
+  animation: cover-laser 5.2s ease-in-out infinite;
 }
-@keyframes cover-scan {
-  0%, 22% { opacity: 0; stroke-dashoffset: 100; }
-  26% { opacity: .95; stroke-dashoffset: 100; }
-  40% { opacity: .95; stroke-dashoffset: 0; }
-  46% { opacity: 0; stroke-dashoffset: 0; }
-  100% { opacity: 0; stroke-dashoffset: 0; }
+@keyframes cover-laser {
+  0%, 14% { opacity: 0; stroke-dashoffset: 100; }
+  15% { opacity: 1; stroke-dashoffset: 100; }
+  27% { opacity: 1; stroke-dashoffset: 0; }
+  28% { opacity: 0; stroke-dashoffset: 0; }
+  100% { opacity: 0; stroke-dashoffset: 100; }
 }
 
+/* 等离子体羽辉：23%~40% 绽放，42% 消散 */
+.cover-plume {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  opacity: 0;
+  transform: scale(0.25);
+  animation: cover-plume 5.2s ease-in-out infinite;
+}
+@keyframes cover-plume {
+  0%, 22% { opacity: 0; transform: scale(0.25); }
+  23% { opacity: 1; transform: scale(1.25); }
+  32% { opacity: 1; transform: scale(1.25); }
+  38% { opacity: 0.9; transform: scale(1.15); }
+  42% { opacity: 0; transform: scale(0.8); }
+  100% { opacity: 0; transform: scale(0.25); }
+}
+
+/* 能量探头受激：18%~28% 高亮 */
+.cover-energy-hit { animation: cover-energy 5.2s ease-in-out infinite; }
+@keyframes cover-energy {
+  0%, 17%, 29%, 100% { filter: brightness(1); }
+  23% { filter: brightness(1.7); }
+}
+
+/* 分光反射脉冲：18%~28% 从分光片射向能量探头 */
+.cover-energy-pulse {
+  stroke-dasharray: 100 100;
+  stroke-dashoffset: 100;
+  opacity: 0;
+  animation: cover-energy-pulse 5.2s ease-in-out infinite;
+}
+@keyframes cover-energy-pulse {
+  0%, 17% { opacity: 0; stroke-dashoffset: 100; }
+  18% { opacity: 1; stroke-dashoffset: 100; }
+  28% { opacity: 1; stroke-dashoffset: 0; }
+  29% { opacity: 0; stroke-dashoffset: 0; }
+  100% { opacity: 0; stroke-dashoffset: 100; }
+}
+
+/* 光纤收集脉冲：32%~45% 沿光纤流向右侧光谱区 */
+.cover-fiber-pulse {
+  stroke-dasharray: 100 100;
+  stroke-dashoffset: 100;
+  opacity: 0;
+  animation: cover-fiber-pulse 5.2s ease-in-out infinite;
+}
+@keyframes cover-fiber-pulse {
+  0%, 31% { opacity: 0; stroke-dashoffset: 100; }
+  32% { opacity: 1; stroke-dashoffset: 100; }
+  45% { opacity: 1; stroke-dashoffset: 0; }
+  46% { opacity: 0; stroke-dashoffset: 0; }
+  100% { opacity: 0; stroke-dashoffset: 100; }
+}
+
+/* 微型光谱曲线：40%~64% 从无到有逐步绘出，64%~84% 停留，84%~94% 淡出 */
+.cover-scan {
+  stroke-dasharray: 100 100;
+  stroke-dashoffset: 100;
+  opacity: 0;
+  animation: cover-scan 5.2s ease-in-out infinite;
+}
+@keyframes cover-scan {
+  0%, 39% { opacity: 0; stroke-dashoffset: 100; }
+  40% { opacity: 1; stroke-dashoffset: 100; }
+  64% { opacity: 1; stroke-dashoffset: 0; }
+  84% { opacity: 1; stroke-dashoffset: 0; }
+  94% { opacity: 0; stroke-dashoffset: 100; }
+  100% { opacity: 0; stroke-dashoffset: 100; }
+}
+
+/* ===== 减少动态：静态展示完整清晰 ===== */
 @media (prefers-reduced-motion: reduce) {
-  .cover-laser, .cover-energy-hit, .cover-plume, .cover-stage-carriage, .cover-scan { animation: none !important; }
+  .cover-stage-carriage { animation: none !important; }
+  .cover-laser { animation: none !important; opacity: .95; stroke-dashoffset: 0; }
+  .cover-plume { animation: none !important; opacity: 1; transform: scale(1.15); }
+  .cover-energy-hit { animation: none !important; filter: brightness(1.4); }
+  .cover-energy-pulse { animation: none !important; opacity: 1; stroke-dashoffset: 0; }
+  .cover-fiber-pulse { animation: none !important; opacity: 1; stroke-dashoffset: 0; }
+  .cover-scan { animation: none !important; opacity: 1; stroke-dashoffset: 0; }
 }
 </style>

@@ -1,4 +1,5 @@
-﻿using System;
+using System;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -25,7 +26,6 @@ namespace SimLIBS.EnergyMeterBridge
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool FreeLibrary(IntPtr hModule);
 
-        // IVI-C _VI_FUNC on Win32 = StdCall
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int FindRsrcDelegate(uint session, ref uint count);
 
@@ -44,7 +44,6 @@ namespace SimLIBS.EnergyMeterBridge
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int CloseDelegate(uint session);
 
-        // Optional hardware capability queries
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int GetWavelengthDelegate(uint session, ushort attr, ref double value);
 
@@ -140,6 +139,40 @@ namespace SimLIBS.EnergyMeterBridge
             return typeValue == 0x3 || (flags & 0x02) != 0 || sensorName.ToUpper().Contains("ES");
         }
 
+        private static bool IsVisaBusyCode(int status)
+        {
+            uint code = (uint)status;
+            return code == 0xBFFF0072 || code == 0xBFFF000F || code == 0xBFFF0011;
+        }
+
+        private static string SerializeObject(System.Collections.Generic.Dictionary<string, object> values)
+        {
+            var sb = new StringBuilder();
+            sb.Append('{');
+            bool first = true;
+            foreach (var kv in values)
+            {
+                if (!first) sb.Append(',');
+                first = false;
+                sb.Append('"').Append(JsonEscape(kv.Key)).Append("\":");
+                object value = kv.Value;
+                if (value == null) sb.Append("null");
+                else if (value is bool) sb.Append((bool)value ? "true" : "false");
+                else if (value is int) sb.Append(((int)value).ToString(CultureInfo.InvariantCulture));
+                else if (value is long) sb.Append(((long)value).ToString(CultureInfo.InvariantCulture));
+                else if (value is double || value is float)
+                {
+                    double d = value is double ? (double)value : (double)(float)value;
+                    if (double.IsNaN(d) || double.IsInfinity(d)) sb.Append("null");
+                    else sb.Append(d.ToString("R", CultureInfo.InvariantCulture));
+                }
+                else if (value is string) sb.Append('"').Append(JsonEscape((string)value)).Append('"');
+                else sb.Append('"').Append(JsonEscape(value.ToString())).Append('"');
+            }
+            sb.Append('}');
+            return sb.ToString();
+        }
+
         private static IntPtr GetProc(IntPtr hModule, string plain, string decorated)
         {
             IntPtr p = GetProcAddress(hModule, plain);
@@ -157,7 +190,7 @@ namespace SimLIBS.EnergyMeterBridge
         private static int Probe(string dllPath)
         {
             IntPtr hModule = IntPtr.Zero;
-                        FindRsrcDelegate findRsrc = null;
+            FindRsrcDelegate findRsrc = null;
             GetRsrcNameDelegate getRsrcName = null;
             GetRsrcInfoDelegate getRsrcInfo = null;
             InitDelegate init = null;
@@ -178,7 +211,7 @@ namespace SimLIBS.EnergyMeterBridge
                     SetDllDirectoryW(dir);
                     try { Directory.SetCurrentDirectory(dir); } catch { }
                 }
-                hModule = LoadLibraryExW(dllPath, IntPtr.Zero, 0x00000008); // LOAD_WITH_ALTERED_SEARCH_PATH
+                hModule = LoadLibraryExW(dllPath, IntPtr.Zero, 0x00000008);
                 if (hModule == IntPtr.Zero)
                 {
                     int err = Marshal.GetLastWin32Error();
@@ -186,7 +219,6 @@ namespace SimLIBS.EnergyMeterBridge
                     return 1;
                 }
 
-                // Try TLPMX_ prefix first, then TLPM_
                 IntPtr pFind = GetProc(hModule, "TLPMX_findRsrc", "_TLPMX_findRsrc@8");
                 if (pFind == IntPtr.Zero) pFind = GetProc(hModule, "TLPM_findRsrc", "_TLPM_findRsrc@8");
                 if (pFind == IntPtr.Zero) throw new InvalidOperationException("findRsrc export not found");
@@ -244,11 +276,7 @@ namespace SimLIBS.EnergyMeterBridge
                             string modelName = PtrToString(modelBuf, InfoBufSize);
                             string serialNumber = PtrToString(serialBuf, InfoBufSize);
                             string manufacturer = PtrToString(mfgBuf, InfoBufSize);
-                            bool isAvailable = available != 0;
-                            bool inUseByOther = !isAvailable;
-                            string statusLabel = inUseByOther
-                                ? "\u88ab\u5176\u4ed6\u7a0b\u5e8f\u5360\u7528\uff08\u5982 Thorlabs OPM\uff09"
-                                : "\u7a7a\u95f2\u53ef\u7528";
+                            bool rsrcInfoAvailable = infoStatus >= 0 && available != 0;
 
                             string sensorName = null;
                             string sensorSerial = null;
@@ -256,133 +284,131 @@ namespace SimLIBS.EnergyMeterBridge
                             string sensorTypeLabel = null;
                             bool isEnergySensor = false;
                             System.Collections.Generic.Dictionary<string, object> sensorHw = null;
+                            bool isAvailable = false;
+                            bool inUseByOther = true;
+                            string statusLabel;
+                            int initStatus = -1;
+                            string initStatusHex = null;
 
-                            if (isAvailable)
+                            uint session = 0;
+                            bool sessionOpen = false;
+                            initStatus = init(resourceBuf, 0, 0, ref session);
+                            if (initStatus >= 0)
                             {
-                                uint session = 0;
-                                int initStatus = init(resourceBuf, 0, 0, ref session);
-                                if (initStatus >= 0)
+                                sessionOpen = true;
+                                openSessions.Add(session);
+                                isAvailable = true;
+                                inUseByOther = false;
+                                statusLabel = "\u7a7a\u95f2\u53ef\u7528";
+                                try
                                 {
-                                    openSessions.Add(session);
+                                    IntPtr nameBuf = AllocZeroed(InfoBufSize);
+                                    IntPtr serialSBuf = AllocZeroed(InfoBufSize);
+                                    IntPtr msgBuf = AllocZeroed(InfoBufSize);
                                     try
                                     {
-                                        IntPtr nameBuf = AllocZeroed(InfoBufSize);
-                                        IntPtr serialSBuf = AllocZeroed(InfoBufSize);
-                                        IntPtr msgBuf = AllocZeroed(InfoBufSize);
-                                        try
-                                        {
-                                            short type = 0, subtype = 0, flags = 0;
-                                            getSensorInfo(session, nameBuf, serialSBuf, msgBuf, ref type, ref subtype, ref flags);
-                                            sensorName = PtrToString(nameBuf, InfoBufSize);
-                                            sensorSerial = PtrToString(serialSBuf, InfoBufSize);
-                                            sensorType = type;
-                                            sensorTypeLabel = SensorTypeLabel(type, flags, sensorName);
-                                            isEnergySensor = IsEnergySensor(type, flags, sensorName);
-                                            statusLabel = "\u7a7a\u95f2\u53ef\u7528";
-                                        }
-                                        finally
-                                        {
-                                            Marshal.FreeHGlobal(nameBuf);
-                                            Marshal.FreeHGlobal(serialSBuf);
-                                            Marshal.FreeHGlobal(msgBuf);
-                                        }
+                                        short type = 0, subtype = 0, flags = 0;
+                                        getSensorInfo(session, nameBuf, serialSBuf, msgBuf, ref type, ref subtype, ref flags);
+                                        sensorName = PtrToString(nameBuf, InfoBufSize);
+                                        sensorSerial = PtrToString(serialSBuf, InfoBufSize);
+                                        sensorType = type;
+                                        sensorTypeLabel = SensorTypeLabel(type, flags, sensorName);
+                                        isEnergySensor = IsEnergySensor(type, flags, sensorName);
                                     }
                                     finally
                                     {
-                                        // Optional hardware capability queries (read-only, best-effort)
-                                        var hw = new System.Collections.Generic.Dictionary<string, object>();
-                                        try
-                                        {
-                                            IntPtr pWl = GetProcOptional(hModule, "TLPMX_getWavelength", "_TLPMX_getWavelength@12");
-                                            if (pWl == IntPtr.Zero) pWl = GetProcOptional(hModule, "TLPM_getWavelength", "_TLPM_getWavelength@12");
-                                            if (pWl != IntPtr.Zero)
-                                            {
-                                                var wl = (GetWavelengthDelegate)Marshal.GetDelegateForFunctionPointer(pWl, typeof(GetWavelengthDelegate));
-                                                double cur = 0, mn = 0, mx = 0;
-                                                wl(session, 0, ref cur);
-                                                wl(session, 1, ref mn);
-                                                wl(session, 2, ref mx);
-                                                hw["wavelength_nm"] = cur;
-                                                hw["wavelength_min_nm"] = mn;
-                                                hw["wavelength_max_nm"] = mx;
-                                            }
-
-                                            IntPtr pEr = GetProcOptional(hModule, "TLPMX_getEnergyRange", "_TLPMX_getEnergyRange@12");
-                                            if (pEr == IntPtr.Zero) pEr = GetProcOptional(hModule, "TLPM_getEnergyRange", "_TLPM_getEnergyRange@12");
-                                            IntPtr pPr = GetProcOptional(hModule, "TLPMX_getPowerRange", "_TLPMX_getPowerRange@12");
-                                            if (pPr == IntPtr.Zero) pPr = GetProcOptional(hModule, "TLPM_getPowerRange", "_TLPM_getPowerRange@12");
-                                            bool energyOk = pEr != IntPtr.Zero;
-                                            bool powerOk = pPr != IntPtr.Zero;
-                                            if (energyOk || powerOk)
-                                            {
-                                                if (energyOk)
-                                                {
-                                                    var er = (GetEnergyRangeDelegate)Marshal.GetDelegateForFunctionPointer(pEr, typeof(GetEnergyRangeDelegate));
-                                                    double cur = 0, mn = 0, mx = 0;
-                                                    er(session, 0, ref cur);
-                                                    er(session, 1, ref mn);
-                                                    er(session, 2, ref mx);
-                                                    hw["measurement_mode"] = "energy";
-                                                    hw["range_unit"] = "J";
-                                                    hw["range_current"] = cur;
-                                                    hw["range_min"] = mn;
-                                                    hw["range_max"] = mx;
-                                                }
-                                                else
-                                                {
-                                                    var pr = (GetPowerRangeDelegate)Marshal.GetDelegateForFunctionPointer(pPr, typeof(GetPowerRangeDelegate));
-                                                    double cur = 0, mn = 0, mx = 0;
-                                                    pr(session, 0, ref cur);
-                                                    pr(session, 1, ref mn);
-                                                    pr(session, 2, ref mx);
-                                                    hw["measurement_mode"] = "power";
-                                                    hw["range_unit"] = "W";
-                                                    hw["range_current"] = cur;
-                                                    hw["range_min"] = mn;
-                                                    hw["range_max"] = mx;
-                                                }
-                                                // Try getPowerAutorange
-                                                IntPtr pAr = GetProcOptional(hModule, "TLPMX_getPowerAutorange", "_TLPMX_getPowerAutorange@8");
-                                                if (pAr == IntPtr.Zero) pAr = GetProcOptional(hModule, "TLPM_getPowerAutorange", "_TLPM_getPowerAutorange@8");
-                                                if (pAr != IntPtr.Zero)
-                                                {
-                                                    var ar = (GetPowerAutorangeDelegate)Marshal.GetDelegateForFunctionPointer(pAr, typeof(GetPowerAutorangeDelegate));
-                                                    short autoR = 0;
-                                                    ar(session, ref autoR);
-                                                    hw["autorange"] = autoR != 0;
-                                                }
-                                                else
-                                                {
-                                                    hw["autorange"] = null;
-                                                }
-                                            }
-
-                                            IntPtr pPt = GetProcOptional(hModule, "TLPMX_getPeakThreshold", "_TLPMX_getPeakThreshold@12");
-                                            if (pPt == IntPtr.Zero) pPt = GetProcOptional(hModule, "TLPM_getPeakThreshold", "_TLPM_getPeakThreshold@12");
-                                            if (pPt != IntPtr.Zero)
-                                            {
-                                                var pt = (GetPeakThresholdDelegate)Marshal.GetDelegateForFunctionPointer(pPt, typeof(GetPeakThresholdDelegate));
-                                                double cur = 0, mn = 0, mx = 0;
-                                                pt(session, 0, ref cur);
-                                                pt(session, 1, ref mn);
-                                                pt(session, 2, ref mx);
-                                                hw["trigger_threshold"] = cur;
-                                                hw["trigger_threshold_min"] = mn;
-                                                hw["trigger_threshold_max"] = mx;
-                                            }
-                                        }
-                                        catch { }
-                                        hw["sensor_name"] = sensorName;
-                                        hw["sensor_type"] = sensorType;
-                                        hw["is_energy_sensor"] = isEnergySensor;
-                                        sensorHw = hw;
-                                        close(session);
+                                        Marshal.FreeHGlobal(nameBuf);
+                                        Marshal.FreeHGlobal(serialSBuf);
+                                        Marshal.FreeHGlobal(msgBuf);
                                     }
                                 }
-                                else
+                                finally
                                 {
-                                    statusLabel = "\u521d\u59cb\u5316\u5931\u8d25\uff08" + initStatus + "\uff09";
+                                    var hw = new System.Collections.Generic.Dictionary<string, object>();
+                                    try
+                                    {
+                                        IntPtr pWl = GetProcOptional(hModule, "TLPMX_getWavelength", "_TLPMX_getWavelength@12");
+                                        if (pWl == IntPtr.Zero) pWl = GetProcOptional(hModule, "TLPM_getWavelength", "_TLPM_getWavelength@12");
+                                        if (pWl != IntPtr.Zero)
+                                        {
+                                            var wl = (GetWavelengthDelegate)Marshal.GetDelegateForFunctionPointer(pWl, typeof(GetWavelengthDelegate));
+                                            double cur = 0, mn = 0, mx = 0;
+                                            if (wl(session, 0, ref cur) >= 0) hw["wavelength_nm"] = cur;
+                                            if (wl(session, 1, ref mn) >= 0) hw["wavelength_min_nm"] = mn;
+                                            if (wl(session, 2, ref mx) >= 0) hw["wavelength_max_nm"] = mx;
+                                        }
+
+                                        IntPtr pEr = GetProcOptional(hModule, "TLPMX_getEnergyRange", "_TLPMX_getEnergyRange@12");
+                                        if (pEr == IntPtr.Zero) pEr = GetProcOptional(hModule, "TLPM_getEnergyRange", "_TLPM_getEnergyRange@12");
+                                        IntPtr pPr = GetProcOptional(hModule, "TLPMX_getPowerRange", "_TLPMX_getPowerRange@12");
+                                        if (pPr == IntPtr.Zero) pPr = GetProcOptional(hModule, "TLPM_getPowerRange", "_TLPM_getPowerRange@12");
+                                        if (pEr != IntPtr.Zero)
+                                        {
+                                            var er = (GetEnergyRangeDelegate)Marshal.GetDelegateForFunctionPointer(pEr, typeof(GetEnergyRangeDelegate));
+                                            double cur = 0, mn = 0, mx = 0;
+                                            if (er(session, 0, ref cur) >= 0) hw["measurement_mode"] = "energy";
+                                            if (er(session, 1, ref mn) >= 0) hw["range_unit"] = "J";
+                                            if (er(session, 2, ref mx) >= 0) hw["range_current"] = cur;
+                                            if (er(session, 3, ref mn) >= 0) hw["range_min"] = mn;
+                                            if (er(session, 4, ref mx) >= 0) hw["range_max"] = mx;
+                                        }
+                                        else if (pPr != IntPtr.Zero)
+                                        {
+                                            var pr = (GetPowerRangeDelegate)Marshal.GetDelegateForFunctionPointer(pPr, typeof(GetPowerRangeDelegate));
+                                            double cur = 0, mn = 0, mx = 0;
+                                            if (pr(session, 0, ref cur) >= 0) hw["measurement_mode"] = "power";
+                                            if (pr(session, 1, ref mn) >= 0) hw["range_unit"] = "W";
+                                            if (pr(session, 2, ref mx) >= 0) hw["range_current"] = cur;
+                                            if (pr(session, 3, ref mn) >= 0) hw["range_min"] = mn;
+                                            if (pr(session, 4, ref mx) >= 0) hw["range_max"] = mx;
+                                        }
+                                        IntPtr pAr = GetProcOptional(hModule, "TLPMX_getPowerAutorange", "_TLPMX_getPowerAutorange@8");
+                                        if (pAr == IntPtr.Zero) pAr = GetProcOptional(hModule, "TLPM_getPowerAutorange", "_TLPM_getPowerAutorange@8");
+                                        if (pAr != IntPtr.Zero)
+                                        {
+                                            var ar = (GetPowerAutorangeDelegate)Marshal.GetDelegateForFunctionPointer(pAr, typeof(GetPowerAutorangeDelegate));
+                                            short autoR = 0;
+                                            if (ar(session, ref autoR) >= 0) hw["autorange"] = autoR != 0;
+                                            else hw["autorange"] = null;
+                                        }
+                                        else
+                                        {
+                                            hw["autorange"] = null;
+                                        }
+
+                                        IntPtr pPt = GetProcOptional(hModule, "TLPMX_getPeakThreshold", "_TLPMX_getPeakThreshold@12");
+                                        if (pPt == IntPtr.Zero) pPt = GetProcOptional(hModule, "TLPM_getPeakThreshold", "_TLPM_getPeakThreshold@12");
+                                        if (pPt != IntPtr.Zero)
+                                        {
+                                            var pt = (GetPeakThresholdDelegate)Marshal.GetDelegateForFunctionPointer(pPt, typeof(GetPeakThresholdDelegate));
+                                            double cur = 0, mn = 0, mx = 0;
+                                            if (pt(session, 0, ref cur) >= 0) hw["trigger_threshold"] = cur;
+                                            if (pt(session, 1, ref mn) >= 0) hw["trigger_threshold_min"] = mn;
+                                            if (pt(session, 2, ref mx) >= 0) hw["trigger_threshold_max"] = mx;
+                                        }
+                                    }
+                                    catch { }
+                                    hw["sensor_name"] = sensorName;
+                                    hw["sensor_type"] = sensorType;
+                                    hw["is_energy_sensor"] = isEnergySensor;
+                                    sensorHw = hw;
                                 }
+                            }
+                            else
+                            {
+                                isAvailable = false;
+                                inUseByOther = !rsrcInfoAvailable || IsVisaBusyCode(initStatus);
+                                initStatusHex = "0x" + ((uint)initStatus).ToString("X8");
+                                statusLabel = inUseByOther
+                                    ? "\u88ab\u5176\u4ed6\u7a0b\u5e8f\u5360\u7528\uff08\u5982 Thorlabs OPM\uff0c" + initStatusHex + "\uff09"
+                                    : "\u521d\u59cb\u5316\u5931\u8d25\uff08" + initStatusHex + "\uff09";
+                            }
+
+                            if (sessionOpen)
+                            {
+                                try { close(session); } catch { }
+                                sessionOpen = false;
+                                openSessions.Remove(session);
                             }
 
                             if (devices.Length > 0) devices.Append(',');
@@ -397,6 +423,11 @@ namespace SimLIBS.EnergyMeterBridge
                             devices.Append("\"sensor_type\":" + sensorType + ",");
                             devices.Append("\"sensor_type_label\":" + (sensorTypeLabel == null ? "null" : "\"" + JsonEscape(sensorTypeLabel) + "\"") + ",");
                             devices.Append("\"is_energy_sensor\":" + (isEnergySensor ? "true" : "false") + ",");
+                            devices.Append("\"hardware\":" + SerializeObject(sensorHw) + ",");
+                            devices.Append("\"rsrc_info_status\":" + infoStatus + ",");
+                            devices.Append("\"rsrc_info_available\":" + (rsrcInfoAvailable ? "true" : "false") + ",");
+                            devices.Append("\"init_status\":" + initStatus + ",");
+                            devices.Append("\"init_status_hex\":" + (initStatusHex == null ? "null" : "\"" + JsonEscape(initStatusHex) + "\"") + ",");
                             devices.Append("\"status_label\":\"" + JsonEscape(statusLabel) + "\"}");
                         }
                         finally

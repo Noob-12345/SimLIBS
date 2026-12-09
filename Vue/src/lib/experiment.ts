@@ -26,6 +26,9 @@ export interface StageStatus {
   x_state: number
   y_state: number
   io_bits: number[]
+  io_bits_16?: number[]
+  soft_limit_tripped?: boolean
+  soft_limit_message?: string | null
   script_running: boolean
   script_paused?: boolean
   limits_enabled: boolean
@@ -47,10 +50,12 @@ export const state = reactive({
   xState: 0,
   yState: 0,
   ioBits: [0, 0, 0, 0, 0, 0] as number[],
+  ioBits16: Array(16).fill(0) as number[],
   scriptRunning: false,
   scriptPaused: false,
   limitsEnabled: true,
-  travelLimits: { calibrated: false, x_min: 0, x_max: null, y_min: 0, y_max: null, calibrated_at: null } as StageTravelLimits,
+  // 默认记住实测物理极限的 40×40 mm 安全软限位（后端真实状态推来后以真实值为准）。
+  travelLimits: { calibrated: true, x_min: 0, x_max: 40, y_min: 0, y_max: 40, calibrated_at: null } as StageTravelLimits,
   calibrating: false,
   calibrationStage: '',
   calibrationError: null as string | null,
@@ -69,6 +74,8 @@ export const state = reactive({
   spectrometerDllPath: '',
   energymeterDllPath: '',
   scriptText: 'G,30,2,5',
+  // 本次脚本执行起点（全局保留，切页不丢暂停断点；空闲态 UI 以实时硬件位置为准）。
+  runOrigin: { x: 0, y: 0 },
 })
 
 function applyStatus(status: StageStatus) {
@@ -78,7 +85,15 @@ function applyStatus(status: StageStatus) {
   state.yPos = status.y_pos
   state.xState = status.x_state
   state.yState = status.y_state
-  state.ioBits = Array.isArray(status.io_bits) ? status.io_bits.slice(0, 6) : [0, 0, 0, 0, 0, 0]
+  // 优先读取后端 16 位 IO；旧后端只有 io_bits 时补 0 至 16 位。
+  if (Array.isArray(status.io_bits_16) && status.io_bits_16.length === 16) {
+    state.ioBits16 = status.io_bits_16.map(bit => (bit ? 1 : 0))
+  } else if (Array.isArray(status.io_bits)) {
+    const padded = Array(16).fill(0)
+    status.io_bits.slice(0, 16).forEach((bit, index) => { padded[index] = bit ? 1 : 0 })
+    state.ioBits16 = padded
+  }
+  state.ioBits = state.ioBits16.slice(0, 6)
   state.scriptRunning = status.script_running
   state.scriptPaused = Boolean(status.script_paused)
   state.limitsEnabled = status.limits_enabled
@@ -86,6 +101,7 @@ function applyStatus(status: StageStatus) {
   state.calibrating = Boolean(status.calibrating)
   state.calibrationStage = status.calibration_stage ?? ''
   state.calibrationError = status.calibration_error ?? null
+  if (status.soft_limit_message) state.error = String(status.soft_limit_message)
   if (status.last_error) state.error = String(status.last_error)
 }
 
@@ -210,16 +226,36 @@ export async function resumeStageScript() {
   await request('/experiment/resume', {})
 }
 
-export async function calibrateStageLimits() {
-  const status = await request<StageStatus>('/experiment/calibrate_limits', {})
+export async function calibrateStageLimits(options?: { axes?: 'x' | 'y' | 'both'; max_seek_mm?: number }) {
+  const status = await request<StageStatus>('/experiment/calibrate_limits', {
+    axes: options?.axes ?? 'both',
+    max_seek_mm: options?.max_seek_mm ?? 45,
+  })
   applyStatus(status)
   syncDrafts(status)
+}
+
+export async function saveStageTravelLimits(limits: { x_max?: number | null; y_max?: number | null }) {
+  const body: Record<string, unknown> = {}
+  if (limits.x_max != null && Number.isFinite(limits.x_max)) body.x_max = limits.x_max
+  if (limits.y_max != null && Number.isFinite(limits.y_max)) body.y_max = limits.y_max
+  const status = await request<StageStatus>('/experiment/travel_limits', body)
+  applyStatus(status)
+  syncDrafts(status)
+  return status
 }
 
 export async function resetStageTravelLimits() {
   const status = await request<StageStatus>('/experiment/travel_limits', { reset: true })
   applyStatus(status)
   syncDrafts(status)
+}
+
+export async function restoreDefaultStageTravelLimits() {
+  const status = await request<StageStatus>('/experiment/travel_limits', { default: true })
+  applyStatus(status)
+  syncDrafts(status)
+  return status
 }
 // ---- SSE 实时流消费（fetch + ReadableStream，禁用 EventSource） ----
 

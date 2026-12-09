@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+
 type PatternId = 'serpentine' | 'line-x' | 'line-y' | 'rect'
 type LineMode = 'single' | 'round'
 interface PatternOption { id: PatternId; label: string; full: string }
 
-defineProps<{
+const props = defineProps<{
   patterns: PatternOption[]
   selected: PatternId
   customScript: boolean
@@ -26,46 +28,143 @@ const emit = defineEmits<{
   (e: 'set-line-mode', mode: LineMode): void
 }>()
 
-function onPatternChange(event: Event) {
-  emit('select-pattern', (event.target as HTMLSelectElement).value as PatternId)
+const triggerRef = ref<HTMLElement | null>(null)
+const popupRef = ref<HTMLElement | null>(null)
+const open = ref(false)
+const popupStyle = ref<Record<string, string>>({})
+
+const selectedOption = computed(() => props.patterns.find(item => item.id === props.selected))
+
+function patternPath(id: PatternId): string {
+  if (id === 'serpentine') return 'M3 3 H21 V8 H3 V13 H21'
+  if (id === 'line-x') return 'M3 8 H21'
+  if (id === 'line-y') return 'M12 2 V14'
+  return 'M4 3 H20 V13 H4 Z'
 }
 
-function onXTravelInput(event: Event) {
-  emit('update:xTravel', (event.target as HTMLInputElement).value)
+function selectPattern(id: PatternId) {
+  open.value = false
+  emit('select-pattern', id)
 }
 
-function onYTravelInput(event: Event) {
-  emit('update:yTravel', (event.target as HTMLInputElement).value)
+function togglePopup() {
+  if (open.value) { open.value = false; return }
+  open.value = true
+  updatePopupPosition()
 }
 
-function onCyclesInput(event: Event) {
-  emit('update:cycles', (event.target as HTMLInputElement).value)
+function updatePopupPosition() {
+  const trigger = triggerRef.value
+  if (!trigger) return
+  const rect = trigger.getBoundingClientRect()
+  const width = Math.max(rect.width, 220)
+  const estHeight = 200
+  const top = (rect.bottom + estHeight > window.innerHeight)
+    ? Math.max(8, rect.top - estHeight - 6)
+    : (rect.bottom + 6)
+  const left = Math.min(rect.left, Math.max(8, window.innerWidth - width - 8))
+  popupStyle.value = {
+    position: 'fixed',
+    left: String(left) + 'px',
+    top: String(top) + 'px',
+    width: String(width) + 'px',
+    zIndex: '1350',
+  }
 }
 
-function onLineMode(mode: LineMode) {
-  emit('set-line-mode', mode)
+function onDocumentPointerDown(event: PointerEvent) {
+  if (!open.value) return
+  const target = event.target as HTMLElement | null
+  if (triggerRef.value?.contains(target) || popupRef.value?.contains(target)) return
+  open.value = false
 }
+
+function closePopup() { open.value = false }
+
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && open.value) {
+    open.value = false
+    triggerRef.value?.focus()
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('pointerdown', onDocumentPointerDown)
+  window.addEventListener('resize', closePopup)
+  window.addEventListener('scroll', closePopup, true)
+  window.addEventListener('keydown', onKeydown)
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', onDocumentPointerDown)
+  window.removeEventListener('resize', closePopup)
+  window.removeEventListener('scroll', closePopup, true)
+  window.removeEventListener('keydown', onKeydown)
+})
+
+function onXTravelInput(event: Event) { emit('update:xTravel', (event.target as HTMLInputElement).value) }
+function onYTravelInput(event: Event) { emit('update:yTravel', (event.target as HTMLInputElement).value) }
+function onCyclesInput(event: Event) { emit('update:cycles', (event.target as HTMLInputElement).value) }
+function onLineMode(mode: LineMode) { emit('set-line-mode', mode) }
 </script>
 
 <template>
   <div class="trajectory-tiles" :class="{ 'is-compact': compact }">
-    <!-- 模块 1 · 轨迹类型（下拉选择列表） -->
     <section class="stage-tile" aria-label="轨迹类型">
       <header class="tile-head">
         <span class="tile-title">轨迹类型</span>
         <span v-if="customScript" class="tile-custom-tag">自定义</span>
       </header>
-      <select
-        class="tile-control"
-        aria-label="轨迹选择"
-        :value="selected"
-        @change="onPatternChange"
-      >
-        <option v-for="item in patterns" :key="item.id" :value="item.id">{{ item.full }}</option>
-      </select>
+      <div class="tile-pattern-wrap">
+        <button
+          ref="triggerRef"
+          type="button"
+          class="tile-control tile-pattern-trigger"
+          :class="{ 'is-open': open }"
+          aria-haspopup="listbox"
+          :aria-expanded="open"
+          @click="togglePopup"
+        >
+          <svg class="pattern-icon" viewBox="0 0 24 16" aria-hidden="true">
+            <path :d="patternPath(selected)" />
+          </svg>
+          <span class="tile-pattern-label">{{ selectedOption?.label ?? '选择轨迹' }}</span>
+          <svg class="pattern-caret" viewBox="0 0 12 12" aria-hidden="true">
+            <path d="M2 4 L6 8 L10 4" />
+          </svg>
+        </button>
+      </div>
+
+      <Teleport to="body">
+        <div
+          v-if="open"
+          ref="popupRef"
+          class="pattern-popup"
+          role="listbox"
+          aria-label="轨迹选择"
+          :style="popupStyle"
+        >
+          <button
+            v-for="item in patterns"
+            :key="item.id"
+            type="button"
+            class="pattern-option"
+            :class="{ 'is-selected': item.id === selected }"
+            role="option"
+            :aria-selected="item.id === selected"
+            @click="selectPattern(item.id)"
+          >
+            <svg class="pattern-icon" viewBox="0 0 24 16" aria-hidden="true">
+              <path :d="patternPath(item.id)" />
+            </svg>
+            <span class="pattern-option-text">
+              <b>{{ item.label }}</b>
+              <small>{{ item.full }}</small>
+            </span>
+          </button>
+        </div>
+      </Teleport>
     </section>
 
-    <!-- 模块 2 · X 行程 -->
     <section class="stage-tile" aria-label="X 行程">
       <header class="tile-head">
         <span class="tile-title">{{ xLabel }}</span>
@@ -81,7 +180,6 @@ function onLineMode(mode: LineMode) {
       />
     </section>
 
-    <!-- 模块 3 · Y 行程 / 步进 -->
     <section class="stage-tile" aria-label="Y 行程">
       <header class="tile-head">
         <span class="tile-title">{{ yLabel }}</span>
@@ -97,7 +195,6 @@ function onLineMode(mode: LineMode) {
       />
     </section>
 
-    <!-- 模块 4 · 周期 / 模式 -->
     <section class="stage-tile" aria-label="周期与模式">
       <header class="tile-head">
         <span v-if="selected === 'serpentine' || selected === 'rect'" class="tile-title">往返周期</span>
@@ -114,7 +211,7 @@ function onLineMode(mode: LineMode) {
         />
       </template>
       <template v-else-if="selected === 'rect'">
-        <span class="tile-readonly">四边闭环 (1圈)</span>
+        <span class="tile-readonly">四边闭环 (1周)</span>
       </template>
       <template v-else>
         <div class="tile-seg" role="group" aria-label="扫线模式">
@@ -163,9 +260,10 @@ function onLineMode(mode: LineMode) {
 .tile-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: center;
   gap: 6px;
   min-width: 0;
+  text-align: center;
 }
 
 .tile-title {
@@ -189,6 +287,8 @@ function onLineMode(mode: LineMode) {
   line-height: 1.4;
   white-space: nowrap;
 }
+
+.tile-pattern-wrap { position: relative; width: 100% }
 
 .tile-control {
   width: 100%;
@@ -216,6 +316,89 @@ function onLineMode(mode: LineMode) {
   border-style: dashed;
   cursor: not-allowed;
 }
+
+.tile-pattern-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.tile-pattern-trigger.is-open { border-color: var(--accent) }
+
+.pattern-icon {
+  width: 22px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: var(--accent-text);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.tile-pattern-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+}
+
+.pattern-caret {
+  width: 10px;
+  height: 10px;
+  flex: none;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.pattern-popup {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel);
+  box-shadow: var(--shadow-overlay);
+  color: var(--text);
+}
+
+.pattern-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font-family: var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+}
+
+.pattern-option:hover { background: color-mix(in srgb, var(--accent) 8%, var(--panel)) }
+
+.pattern-option.is-selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+}
+
+.pattern-option-text { display: flex; flex-direction: column; gap: 1px; min-width: 0 }
+.pattern-option-text b { font-size: var(--text-body); font-weight: 600 }
+.pattern-option-text small { font-size: var(--text-meta); color: var(--muted) }
+
+.tile-mono { text-align: center }
 
 .tile-readonly {
   display: flex;
@@ -245,6 +428,9 @@ function onLineMode(mode: LineMode) {
   flex: 1;
   height: 30px;
   padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--panel-soft);
@@ -273,22 +459,14 @@ function onLineMode(mode: LineMode) {
   outline-offset: 1px;
 }
 
-.trajectory-tiles.is-compact {
-  gap: 4px;
-}
+.trajectory-tiles.is-compact { gap: 4px }
 
-.trajectory-tiles.is-compact .stage-tile {
-  padding: 4px 6px;
-  gap: 3px;
-}
+.trajectory-tiles.is-compact .stage-tile { padding: 4px 6px; gap: 3px }
 
-.trajectory-tiles.is-compact .tile-title {
-  font-size: var(--text-meta);
-}
+.trajectory-tiles.is-compact .tile-title { font-size: var(--text-meta) }
 
 .trajectory-tiles.is-compact .tile-control,
 .trajectory-tiles.is-compact .tile-seg-btn,
-.trajectory-tiles.is-compact .tile-readonly {
-  font-size: var(--text-aux);
-}
+.trajectory-tiles.is-compact .tile-readonly { font-size: var(--text-aux) }
 </style>
+

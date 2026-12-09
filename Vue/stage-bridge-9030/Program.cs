@@ -181,9 +181,31 @@ namespace SimLIBS.StageBridge
                     }
                 case "calibrate_limits":
                     {
-                        string error = _controller.CalibrateLimits();
+                        string axes = ArgString(args, "axes", "both");
+                        double maxSeekMm = ArgDouble(args, "max_seek_mm", 45.0);
+                        string error = _controller.CalibrateLimits(axes, (float)maxSeekMm);
                         if (error != null) return Err(id, error);
                         return Ok(id, new Dictionary<string, object> { { "calibrating", true } });
+                    }
+                case "set_soft_limits":
+                    {
+                        bool enabled = ArgBool(args, "enabled", true);
+                        float? xMin = null, xMax = null, yMin = null, yMax = null;
+                        object raw;
+                        double d;
+                        if (args != null && args.TryGetValue("x_min", out raw) && raw != null && double.TryParse(Convert.ToString(raw, CultureInfo.InvariantCulture), out d) && !double.IsNaN(d)) xMin = (float)d;
+                        if (args != null && args.TryGetValue("x_max", out raw) && raw != null && double.TryParse(Convert.ToString(raw, CultureInfo.InvariantCulture), out d) && !double.IsNaN(d)) xMax = (float)d;
+                        if (args != null && args.TryGetValue("y_min", out raw) && raw != null && double.TryParse(Convert.ToString(raw, CultureInfo.InvariantCulture), out d) && !double.IsNaN(d)) yMin = (float)d;
+                        if (args != null && args.TryGetValue("y_max", out raw) && raw != null && double.TryParse(Convert.ToString(raw, CultureInfo.InvariantCulture), out d) && !double.IsNaN(d)) yMax = (float)d;
+                        _controller.SetSoftLimits(enabled, xMin, xMax, yMin, yMax);
+                        return Ok(id, new Dictionary<string, object>
+                        {
+                            { "enabled", enabled },
+                            { "x_min", xMin },
+                            { "x_max", xMax },
+                            { "y_min", yMin },
+                            { "y_max", yMax },
+                        });
                     }
                 case "status":
                     return Ok(id, _controller.ReadStatus());

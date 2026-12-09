@@ -320,6 +320,7 @@ class StageManagerMockTests(unittest.TestCase):
     def test_move_and_stop(self):
         mgr = self._mock_mgr()
         mgr.init()
+        mgr.reset_travel_limits()   # 本用例验证长行程运动，先放开软限位
         mgr.move('x', 5)
         self.assertTrue(_wait_status(mgr, 'x_pos', 5.0))
         mgr.move('y', 3)
@@ -335,6 +336,7 @@ class StageManagerMockTests(unittest.TestCase):
         """move_xy 同时下发两轴目标，X/Y 都到达设定位置。"""
         mgr = self._mock_mgr()
         mgr.init()
+        mgr.reset_travel_limits()   # 本用例验证负向 Y 行程，先放开软限位
         mgr.move_xy(4, -2.5)
         self.assertTrue(_wait_status(mgr, 'x_pos', 4.0))
         self.assertTrue(_wait_status(mgr, 'y_pos', -2.5))
@@ -561,8 +563,21 @@ class StageManagerMockTests(unittest.TestCase):
         status = mgr.read_status()
         for key in ('travel_limits', 'calibrating', 'calibration_stage', 'calibration_error'):
             self.assertIn(key, status)
-        self.assertFalse(status['travel_limits']['calibrated'])
-        self.assertIsNone(status['travel_limits']['x_max'])
+        # 默认即开启 40 × 40 mm 安全软限位（开箱即保护）
+        self.assertTrue(status['travel_limits']['calibrated'])
+        self.assertEqual(status['travel_limits']['x_max'], 40.0)
+        self.assertEqual(status['travel_limits']['y_max'], 40.0)
+        # io_bits_16 始终 16 位、io_bits 兼容 6 位
+        self.assertEqual(len(status['io_bits']), 6)
+        self.assertEqual(len(status['io_bits_16']), 16)
+
+    def test_io_bits_16_pads_from_io_bits(self):
+        """_io_bits_16：底层只有 6 位 io_bits 时补零至 16 位；直接透传 16 位。"""
+        mgr = self._mock_mgr()
+        self.assertEqual(mgr._io_bits_16({'io_bits': [1, 0, 1, 0, 1, 0]}),
+                         [1, 0, 1, 0, 1, 0] + [0] * 10)
+        self.assertEqual(mgr._io_bits_16({'io_bits_16': [1] * 16}), [1] * 16)
+        self.assertEqual(mgr._io_bits_16({}), [0] * 16)
 
     def test_calibrate_limits_mock_success_and_persistence(self):
         """Mock 标定成功：状态含 calibrated_limits 并自动写入持久化 travel_limits。"""
@@ -570,11 +585,12 @@ class StageManagerMockTests(unittest.TestCase):
         mgr.init()
         status = mgr.calibrate_limits()
         self.assertTrue(status['travel_limits']['calibrated'])
-        self.assertEqual(status['travel_limits']['x_max'], 50.0)
-        self.assertEqual(status['travel_limits']['y_max'], 50.0)
+        # 默认 max_seek_mm=45.0：被标定轴上限为 min(50, 45) = 45 mm
+        self.assertEqual(status['travel_limits']['x_max'], 45.0)
+        self.assertEqual(status['travel_limits']['y_max'], 45.0)
         self.assertIsNotNone(status['travel_limits']['calibrated_at'])
         reloaded = StageManager(mock=True, data_dir=mgr._data_dir)
-        self.assertEqual(reloaded._travel_limits['x_max'], 50.0)
+        self.assertEqual(reloaded._travel_limits['x_max'], 45.0)
         self.assertTrue(reloaded._travel_limits['calibrated'])
 
     def test_calibrate_limits_requires_initialized(self):
@@ -596,7 +612,8 @@ class StageManagerMockTests(unittest.TestCase):
         client_status = mgr._client.read_status()
         self.assertFalse(client_status['calibrating'])
         self.assertIn('停止', str(client_status['calibration_error']))
-        self.assertFalse(mgr.read_status()['travel_limits']['calibrated'])
+        # 中断后 travel_limits 保持默认 40 × 40 mm 不被覆盖
+        self.assertEqual(mgr.read_status()['travel_limits']['x_max'], 40.0)
 
     def test_set_and_reset_travel_limits_persistence(self):
         """手动设定行程持久化；reset 恢复默认未标定态。"""
@@ -630,8 +647,8 @@ class StageManagerMockTests(unittest.TestCase):
             mgr.move('y', -1)
         with self.assertRaises(StageError):
             mgr.move_xy(10, 51)
-        mgr.move('x', 50)   # 边界值允许
-        mgr.move_xy(0, 50)
+        mgr.move('x', 45)   # 标定上限 45 mm，边界值允许
+        mgr.move_xy(0, 45)
 
     def test_exec_script_rejected_when_beyond_calibrated_limits(self):
         """标定后 exec_script 启动前静态校验：G/X/XI/Y/YI 任一步越界即拒绝。"""
@@ -643,6 +660,158 @@ class StageManagerMockTests(unittest.TestCase):
                 mgr.exec(lines)
             self.assertIn('超出标定行程', str(ctx.exception))
         mgr.exec(['G,10,2,1'])   # 起点 (0,0) 且全程在行程内
+        self.assertTrue(_wait_script_done(mgr))
+
+    def test_calibrate_limits_single_axis_y_preserves_manual_x(self):
+        """单轴标定：calibrate_limits(axes='y') 仅更新 Y，保留先前手动设定的 x_max。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.set_travel_limits(x_max=30)   # 先手动设定 X
+        status = mgr.calibrate_limits(axes='y', max_seek_mm=40)
+        self.assertEqual(status['travel_limits']['x_max'], 30.0)
+        self.assertEqual(status['travel_limits']['y_max'], 40.0)
+        self.assertTrue(status['travel_limits']['calibrated'])
+        reloaded = StageManager(mock=True, data_dir=mgr._data_dir)
+        self.assertEqual(reloaded._travel_limits['x_max'], 30.0)
+        self.assertEqual(reloaded._travel_limits['y_max'], 40.0)
+
+    def test_calibrate_limits_single_axis_only_blocks_calibrated_axis(self):
+        """单轴标定后软限位仅拦截已标定轴：Y 超界拦、X 放行（未标定轴）。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.reset_travel_limits()   # 先放开 X
+        mgr.set_travel_limits(y_max=20)
+        mgr.calibrate_limits(axes='y', max_seek_mm=20)
+        with self.assertRaises(StageError):
+            mgr.move('y', 25)   # Y 已标定 20，拦截
+        mgr.move('x', 100)     # X 未标定，放行
+
+    def test_calibrate_limits_rejects_invalid_axes_and_seek(self):
+        """非法 axes / 越界 max_seek_mm（2、300、非数字）一律抛 StageError。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        for kwargs in ({'axes': 'z'}, {'axes': 1}, {'max_seek_mm': 2},
+                       {'max_seek_mm': 300}, {'max_seek_mm': 'abc'}, {'max_seek_mm': True}):
+            with self.assertRaises(StageError):
+                mgr.calibrate_limits(**kwargs)
+
+    def test_set_travel_limits_requires_at_least_one_axis(self):
+        mgr = self._mock_mgr()
+        with self.assertRaises(StageError) as ctx:
+            mgr.set_travel_limits()
+        self.assertIn('请至少设置', str(ctx.exception))
+
+    def test_default_40x40_soft_limit_blocks_move_out_of_box(self):
+        """开箱默认 40 × 40 mm：未标定即拦截 45 mm 移动，40 mm 边界放行。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        with self.assertRaises(StageError) as ctx:
+            mgr.move('x', 45)
+        self.assertIn('超出标定行程', str(ctx.exception))
+        mgr.move('x', 40)   # 边界值放行
+        mgr.move_xy(40, 40)
+
+    def test_mock_soft_limit_trips_at_40mm_and_stops(self):
+        """Mock 软限位：正向到达 40 mm 立即停机并记录 soft_limit_tripped。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        # 调高动画速度，确保 5 秒窗口内能到达 40 mm
+        with mgr._client._lock:
+            mgr._client._params['x_speed'] = 500.0
+        mgr._client.move('x', 45)   # 绕过管理层直发客户端，触发 Mock 软限位
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            st = mgr._client.read_status()
+            if st['soft_limit_tripped']:
+                break
+            time.sleep(0.02)
+        st = mgr._client.read_status()
+        self.assertTrue(st['soft_limit_tripped'])
+        self.assertLessEqual(st['x_pos'], 40.0)
+        self.assertIn('软限位', st['soft_limit_message'])
+        # StageManager read_status 透传
+        self.assertTrue(mgr.read_status()['soft_limit_tripped'])
+
+    def test_watchdog_stops_when_beyond_limit_in_poll(self):
+        """轮询看门狗：标定态下读到越限运动状态立即 client.stop() 并写 last_error。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        synthetic = {
+            'calibrating': False,
+            'x_state': 1, 'x_pos': 45.0,
+            'y_state': 0, 'y_pos': 0.0,
+            'travel_limits': {'calibrated': True, 'x_min': 0.0, 'x_max': 40.0,
+                             'y_min': 0.0, 'y_max': 40.0},
+        }
+        with patch.object(mgr._client, 'stop') as mocked_stop:
+            mgr._check_soft_limit_watchdog(synthetic)
+        mocked_stop.assert_called_once()
+        self.assertIn('安全软限位', mgr.last_error)
+
+    def test_watchdog_ignores_within_limit_and_uncalsibrated(self):
+        """看门狗不误伤：未越限 / 未标定 / 标定中 均不触发。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        within = {'calibrating': False, 'x_state': 1, 'x_pos': 39.0,
+                  'y_state': 0, 'y_pos': 0.0,
+                  'travel_limits': {'calibrated': True, 'x_max': 40.0, 'y_max': 40.0}}
+        with patch.object(mgr._client, 'stop') as mocked_stop:
+            mgr._check_soft_limit_watchdog(within)
+        mocked_stop.assert_not_called()
+        uncalsibrated = {'calibrating': False, 'x_state': 1, 'x_pos': 100.0,
+                         'travel_limits': {'calibrated': False, 'x_max': None, 'y_max': None}}
+        mgr._check_soft_limit_watchdog(uncalsibrated)
+        self.assertIsNone(mgr.last_error)
+        calibrating = {'calibrating': True, 'x_state': 1, 'x_pos': 100.0,
+                       'travel_limits': {'calibrated': True, 'x_max': 40.0, 'y_max': 40.0}}
+        mgr._check_soft_limit_watchdog(calibrating)
+        self.assertIsNone(mgr.last_error)
+
+    def test_reset_clears_limits_and_default_restores_40x40(self):
+        """reset 放开调试（无软限位）；default=True 一键恢复 40 × 40 默认安全限位。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        status = mgr.reset_travel_limits()
+        self.assertFalse(status['travel_limits']['calibrated'])
+        self.assertIsNone(status['travel_limits']['x_max'])
+        mgr.move('x', 100)   # 放开后不再拦截
+        status = mgr.reset_travel_limits(default=True)
+        self.assertTrue(status['travel_limits']['calibrated'])
+        self.assertEqual(status['travel_limits']['x_max'], 40.0)
+        with self.assertRaises(StageError):
+            mgr.move('x', 45)
+
+    def _place_mgr_at(self, mgr, x=0.0, y=0.0):
+        """直接把 Mock 客户端位置拨到指定值（绕过运动耗时，测试累计校验起点）。"""
+        with mgr._client._lock:
+            mgr._client._x_pos = float(x)
+            mgr._client._y_pos = float(y)
+            mgr._client._x_target = float(x)
+            mgr._client._y_target = float(y)
+
+    def test_script_cumulative_validation_blocks_current_plus_travel(self):
+        """累计校验：平台已在 x=10 mm 时 XI,35（累计 45 mm > 40）与 G,35,2,1 均被拦截。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        self._place_mgr_at(mgr, x=10.0)
+        for lines in (['XI,35'], ['G,35,2,1']):
+            with self.assertRaises(StageError) as ctx:
+                mgr.exec(lines)
+            self.assertIn('超出标定行程', str(ctx.exception))
+        # 累计未越界则放行
+        mgr.exec(['XI,25'])   # 10 + 25 = 35 ≤ 40
+        self.assertTrue(_wait_script_done(mgr))
+
+    def test_script_cumulative_validation_blocks_consecutive_increments(self):
+        """连续增量累计：x=10 时 XI,25（35）+ XI,20（55）第二条被拦截。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        self._place_mgr_at(mgr, x=10.0)
+        with self.assertRaises(StageError) as ctx:
+            mgr.exec(['XI,25', 'XI,20'])
+        self.assertIn('超出标定行程', str(ctx.exception))
+        # 单条 XI,20（10+20=30）放行
+        mgr.exec(['XI,20'])
         self.assertTrue(_wait_script_done(mgr))
 
 
@@ -1038,9 +1207,38 @@ class ExperimentApiTests(unittest.TestCase):
         status, body = self._request('POST', '/api/experiment/calibrate_limits', {})
         self.assertEqual(status, 200)
         self.assertTrue(body['travel_limits']['calibrated'])
-        self.assertEqual(body['travel_limits']['x_max'], 50.0)
-        self.assertEqual(body['travel_limits']['y_max'], 50.0)
+        # 默认 max_seek_mm=45.0：两轴上限均为 45 mm
+        self.assertEqual(body['travel_limits']['x_max'], 45.0)
+        self.assertEqual(body['travel_limits']['y_max'], 45.0)
         status, body = self._request('GET', '/api/experiment/status')
+        self.assertTrue(body['travel_limits']['calibrated'])
+
+    def test_calibrate_limits_route_single_axis_and_validation(self):
+        """单轴标定经 HTTP：axes='y' 仅更新 Y；非法 axes / 越界 max_seek_mm 返回 400。"""
+        self._request('POST', '/api/experiment/init', {'mock': True})
+        self._request('POST', '/api/experiment/travel_limits', {'reset': True})
+        # 先手动设定 X=30，验证单轴标定保留未标定轴
+        status, _ = self._request(
+            'POST', '/api/experiment/travel_limits', {'x_max': 30})
+        self.assertEqual(status, 200)
+        status, body = self._request(
+            'POST', '/api/experiment/calibrate_limits', {'axes': 'y', 'max_seek_mm': 40})
+        self.assertEqual(status, 200)
+        self.assertEqual(body['travel_limits']['y_max'], 40.0)
+        self.assertEqual(body['travel_limits']['x_max'], 30.0)   # 先手动设定的 X 保留
+        for payload in ({'axes': 'z'}, {'axes': 1}, {'axes': None},
+                        {'max_seek_mm': 2}, {'max_seek_mm': 300},
+                        {'max_seek_mm': 'abc'}, {'max_seek_mm': True}):
+            status, body = self._request('POST', '/api/experiment/calibrate_limits', payload)
+            self.assertEqual(status, 400)
+
+    def test_travel_limits_default_restore_route(self):
+        """POST /api/experiment/travel_limits 传 {"default": true} 一键恢复 40 × 40 默认限位。"""
+        self._request('POST', '/api/experiment/init', {'mock': True})
+        status, body = self._request('POST', '/api/experiment/travel_limits', {'default': True})
+        self.assertEqual(status, 200)
+        self.assertEqual(body['travel_limits']['x_max'], 40.0)
+        self.assertEqual(body['travel_limits']['y_max'], 40.0)
         self.assertTrue(body['travel_limits']['calibrated'])
 
     def test_travel_limits_reset_and_set_routes(self):

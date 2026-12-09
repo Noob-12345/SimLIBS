@@ -111,10 +111,10 @@ const meta = computed(() => {
 
       <!-- 四色色散光束 -->
       <g class="spec-dispersion">
-        <path d="M79 45.5 103 27" stroke="var(--art-violet)" stroke-width="1.6" />
-        <path d="M79 45.5 103 34.5" stroke="var(--art-blue)" stroke-width="1.6" />
-        <path d="M79 45.5 103 42" stroke="var(--good)" stroke-width="1.6" />
-        <path d="M79 45.5 103 49.5" stroke="var(--art-amber)" stroke-width="1.6" />
+        <path d="M79 45.5 103 27" stroke="var(--art-violet)" stroke-width="1.6" pathLength="100" />
+        <path d="M79 45.5 103 34.5" stroke="var(--art-blue)" stroke-width="1.6" pathLength="100" />
+        <path d="M79 45.5 103 42" stroke="var(--good)" stroke-width="1.6" pathLength="100" />
+        <path d="M79 45.5 103 49.5" stroke="var(--art-amber)" stroke-width="1.6" pathLength="100" />
       </g>
 
       <!-- 线阵 CCD -->
@@ -124,7 +124,6 @@ const meta = computed(() => {
       <!-- LIBS 发射谱显示窗 -->
       <rect x="44" y="66" width="66" height="17" rx="3" fill="var(--panel-soft)" stroke="var(--border)" stroke-width="1.2" />
       <path d="M48 80h58" stroke="var(--border)" stroke-width="1" opacity=".65" />
-      <path d="M48 79h3l1.4-6.6 1.4 6.6h2.8l1.4-10.4 1.4 10.4h2.8l1.4-4.6 1.4 4.6h2.8l1.4-8.4 1.4 8.4h2.8l1.4-3.2 1.4 3.2h2.8l1.4-7.8 1.4 7.8h2.8l1.4-2.8 1.4 2.8h2.8l1.4-5.6 1.4 5.6h2.8l1.4-1.8 1.4 1.8" stroke="var(--good)" stroke-width="1.7" pathLength="100" />
       <path class="spec-scan" d="M48 79h3l1.4-6.6 1.4 6.6h2.8l1.4-10.4 1.4 10.4h2.8l1.4-4.6 1.4 4.6h2.8l1.4-8.4 1.4 8.4h2.8l1.4-3.2 1.4 3.2h2.8l1.4-7.8 1.4 7.8h2.8l1.4-2.8 1.4 2.8h2.8l1.4-5.6 1.4 5.6h2.8l1.4-1.8 1.4 1.8" stroke="var(--good)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
       <g class="spec-marker">
         <path d="M61 79v-10" stroke="var(--art-coral)" stroke-width="1.3" />
@@ -192,8 +191,8 @@ const meta = computed(() => {
   --art-amber: #b8801a;
 }
 .device-art.kind-stage { --device-cycle: 6.6s }
-.device-art.kind-spectrometer { --device-cycle: 7.2s }
-.device-art.kind-energymeter { --device-cycle: 6.9s }
+.device-art.kind-spectrometer { --device-cycle: 4.8s }
+.device-art.kind-energymeter { --device-cycle: 4.8s }
 :global(:root[data-theme=dark]) .device-art {
   --art-blue: #7bbdf5;
   --art-cyan: #5fd4e8;
@@ -265,102 +264,147 @@ const meta = computed(() => {
   15% { transform: scale(1.3); }
 }
 
-/* 光谱仪：光纤入射与准直光路依次亮起 */
+/* ===== 光谱仪因果动画（4.8s 周期） ===== */
+
+/* 光纤入射脉冲：10%~18% 亮起 */
 .spec-fiber { animation: spec-fiber var(--device-cycle) ease-in-out infinite; }
 @keyframes spec-fiber {
-  0%, 3%, 11%, 100% { filter: brightness(1); }
-  7% { filter: brightness(1.8); }
+  0%, 9%, 27%, 100% { filter: brightness(1); }
+  14% { filter: brightness(1.9); }
 }
+
+/* 准直光路：14%~22% 亮起 */
 .spec-collimator { animation: spec-collimator var(--device-cycle) ease-in-out infinite; }
 @keyframes spec-collimator {
-  0%, 7%, 19%, 100% { filter: brightness(1); }
-  13% { filter: brightness(1.8); }
+  0%, 13%, 27%, 100% { filter: brightness(1); }
+  19% { filter: brightness(1.9); }
 }
 
-/* 光谱仪：四色色散光束同步亮起 */
-.spec-dispersion { animation: spec-dispersion var(--device-cycle) ease-in-out infinite; }
+/* 四色色散光束：22%~38% 从光栅射向 CCD */
+.spec-dispersion path {
+  stroke-dasharray: 100 100;
+  stroke-dashoffset: 100;
+  opacity: 0;
+  animation: spec-dispersion var(--device-cycle) ease-in-out infinite;
+}
+.spec-dispersion path:nth-child(2) { animation-delay: .06s }
+.spec-dispersion path:nth-child(3) { animation-delay: .12s }
+.spec-dispersion path:nth-child(4) { animation-delay: .18s }
 @keyframes spec-dispersion {
-  0%, 13%, 31%, 100% { filter: brightness(1); }
-  22% { filter: brightness(1.6); }
+  0%, 21%, 39%, 100% { opacity: 0; stroke-dashoffset: 100; }
+  28% { opacity: 1; stroke-dashoffset: 0; }
+  38% { opacity: 1; stroke-dashoffset: 0; }
+  39% { opacity: 0; stroke-dashoffset: 0; }
 }
 
-/* 光谱仪：LIBS 发射谱扫描高光 */
+/* LIBS 发射谱：34%~62% 从左到右逐峰绘制，62%~84% 停留，84%~96% 淡出 */
 .spec-scan {
-  stroke-dasharray: 26 74;
+  stroke-dasharray: 100 100;
   stroke-dashoffset: 100;
   opacity: 0;
   animation: spec-scan var(--device-cycle) ease-in-out infinite;
 }
 @keyframes spec-scan {
-  0%, 20% { opacity: 0; stroke-dashoffset: 100; }
-  24% { opacity: .95; stroke-dashoffset: 100; }
-  40% { opacity: .95; stroke-dashoffset: 0; }
-  46% { opacity: 0; stroke-dashoffset: 0; }
-  100% { opacity: 0; stroke-dashoffset: 0; }
+  0%, 33% { opacity: 0; stroke-dashoffset: 100; }
+  34% { opacity: 1; stroke-dashoffset: 100; }
+  62% { opacity: 1; stroke-dashoffset: 0; }
+  84% { opacity: 1; stroke-dashoffset: 0; }
+  96% { opacity: 0; stroke-dashoffset: 100; }
+  100% { opacity: 0; stroke-dashoffset: 100; }
 }
 
-/* 光谱仪：红色标峰点轻闪 */
+/* 红色标峰针：34% 前隐藏，48% 弹出轻闪，96% 淡出 */
 .spec-marker {
   transform-box: fill-box;
   transform-origin: center;
+  opacity: 0;
+  transform: scaleY(0);
   animation: spec-marker var(--device-cycle) ease-in-out infinite;
 }
 @keyframes spec-marker {
-  0%, 20%, 42%, 100% { transform: scale(1); opacity: 1; }
-  31% { transform: scale(1.5); opacity: .5; }
+  0%, 33% { opacity: 0; transform: scaleY(0); }
+  48% { opacity: 1; transform: scaleY(1); }
+  50% { opacity: .5; transform: scaleY(1.35); }
+  52% { opacity: 1; transform: scaleY(1); }
+  84% { opacity: 1; transform: scaleY(1); }
+  96% { opacity: 0; transform: scaleY(0); }
+  100% { opacity: 0; transform: scaleY(0); }
 }
 
-/* 能量计：入射激光脉冲与星芒 */
-.meter-pulse { animation: meter-pulse var(--device-cycle) ease-in-out infinite; }
+/* ===== 能量计因果动画（4.8s 周期） ===== */
+
+/* 激光脉冲：12%~28% 打出，28% 后熄灭（脉冲而非常亮） */
+.meter-pulse {
+  opacity: 0;
+  animation: meter-pulse var(--device-cycle) ease-in-out infinite;
+}
 @keyframes meter-pulse {
-  0%, 3%, 17%, 100% { filter: brightness(1); }
-  10% { filter: brightness(1.9); }
+  0%, 11%, 29%, 100% { opacity: 0; }
+  18% { opacity: 1; }
+  24% { opacity: 1; }
+  28% { opacity: 0; }
 }
 
-/* 能量计：ES220C 热释电探头内环脉冲 */
+/* ES220C 探头内环：20%~34% 扩张脉冲 */
 .meter-ring {
   transform-box: fill-box;
   transform-origin: center;
   animation: meter-ring var(--device-cycle) ease-in-out infinite;
 }
 @keyframes meter-ring {
-  0%, 9%, 25%, 100% { transform: scale(1); }
-  17% { transform: scale(1.1); }
+  0%, 19%, 35%, 100% { transform: scale(1); }
+  27% { transform: scale(1.18); }
 }
 
-/* 能量计：屏蔽信号线与绿色指示灯传输闪亮 */
+/* 屏蔽信号线：28%~44% 青色脉冲推进 */
 .meter-signal { animation: meter-signal var(--device-cycle) ease-in-out infinite; }
 @keyframes meter-signal {
-  0%, 17%, 31%, 100% { filter: brightness(1); }
-  24% { filter: brightness(1.7); }
-}
-.meter-led { animation: meter-led var(--device-cycle) ease-in-out infinite; }
-@keyframes meter-led {
-  0%, 17%, 31%, 100% { opacity: 1; }
-  24% { opacity: .35; }
+  0%, 27%, 45%, 100% { filter: brightness(1); }
+  36% { filter: brightness(1.8); }
 }
 
-/* 能量计：逐发脉冲能量柱起伏 */
+/* 绿色 LED：28%~44% 闪亮 */
+.meter-led { animation: meter-led var(--device-cycle) ease-in-out infinite; }
+@keyframes meter-led {
+  0%, 27%, 45%, 100% { opacity: 1; }
+  36% { opacity: .35; }
+}
+
+/* 能量读数柱：0%~12% 待机基线，36%~78% 拔地而起波动，78%~94% 回落 */
 .meter-bar {
   transform-box: fill-box;
   transform-origin: center bottom;
+  opacity: .35;
+  transform: scaleY(.1);
   animation: meter-bar var(--device-cycle) ease-in-out infinite;
 }
 @keyframes meter-bar {
-  0%, 21% { transform: scaleY(1); }
-  26% { transform: scaleY(.72); }
-  32% { transform: scaleY(1.12); }
-  38%, 100% { transform: scaleY(1); }
+  0%, 11% { opacity: .35; transform: scaleY(.1); }
+  36% { opacity: 1; transform: scaleY(.1); }
+  42% { opacity: 1; transform: scaleY(1.15); }
+  48% { opacity: 1; transform: scaleY(.95); }
+  54% { opacity: 1; transform: scaleY(1.08); }
+  60% { opacity: 1; transform: scaleY(1); }
+  78% { opacity: 1; transform: scaleY(1); }
+  94% { opacity: .35; transform: scaleY(.1); }
+  100% { opacity: .35; transform: scaleY(.1); }
 }
-.meter-bar-2 { animation-delay: .1s }
-.meter-bar-3 { animation-delay: .2s }
-.meter-bar-4 { animation-delay: .3s }
+.meter-bar-2 { animation-delay: .08s }
+.meter-bar-3 { animation-delay: .16s }
+.meter-bar-4 { animation-delay: .24s }
 
+/* ===== 减少动态：静态展示完整清晰 ===== */
 @media (prefers-reduced-motion: reduce) {
   .stage-y-group, .stage-x-group, .stage-x-motor, .stage-y-motor,
-  .stage-limit-left, .stage-limit-right,
-  .spec-fiber, .spec-collimator, .spec-dispersion, .spec-scan, .spec-marker,
-  .meter-pulse, .meter-ring, .meter-signal, .meter-led,
-  .meter-bar, .meter-bar-2, .meter-bar-3, .meter-bar-4 { animation: none !important; }
+  .stage-limit-left, .stage-limit-right { animation: none !important; }
+  .spec-fiber, .spec-collimator { animation: none !important; filter: brightness(1.5); }
+  .spec-dispersion path { animation: none !important; opacity: 1; stroke-dashoffset: 0; }
+  .spec-scan { animation: none !important; opacity: 1; stroke-dashoffset: 0; }
+  .spec-marker { animation: none !important; opacity: 1; transform: scaleY(1); }
+  .meter-pulse { animation: none !important; opacity: 1; }
+  .meter-ring { animation: none !important; transform: scale(1.1); }
+  .meter-signal { animation: none !important; filter: brightness(1.5); }
+  .meter-led { animation: none !important; opacity: 1; }
+  .meter-bar, .meter-bar-2, .meter-bar-3, .meter-bar-4 { animation: none !important; opacity: 1; transform: scaleY(1); }
 }
 </style>

@@ -36,10 +36,12 @@ def make_pe_file(path, machine):
 class FakeLpmLib:
     """模拟 TLPMX_/TLPM_ DLL：记录调用并按 IVI-C 缓冲语义写回数据。"""
 
-    def __init__(self, prefix, resources, sensor_error=None):
+    def __init__(self, prefix, resources, sensor_error=None, init_status=0):
         self.prefix = prefix
         self.resources = resources
         self.sensor_error = sensor_error
+        self.init_status = init_status
+        self._current = None
         self.calls = []
         self.init_args = []
         self.sensor_sessions = []
@@ -56,6 +58,7 @@ class FakeLpmLib:
     def _getRsrcName(self, session, index, buffer):
         self.calls.append('getRsrcName')
         resource = self.resources[int(index.value)]
+        self._current = resource
         buffer.value = resource['resource_name'].encode('utf-8')
         return 0
 
@@ -71,8 +74,11 @@ class FakeLpmLib:
     def _init(self, resource_buf, id_query, reset_device, session_ref):
         self.calls.append('init')
         self.init_args.append((id_query.value, reset_device.value))
+        code = self.init_status
+        if self._current is not None and 'init_status' in self._current:
+            code = self._current['init_status']
         ctypes.cast(session_ref, ctypes.POINTER(ctypes.c_uint32))[0] = 12345
-        return 0
+        return code
 
     def _getSensorInfo(self, session, name_buf, serial_buf, message_buf,
                        type_ref, subtype_ref, flags_ref):
@@ -240,22 +246,47 @@ class InProcessProbeTests(unittest.TestCase):
         self.assertEqual(result['devices'][0]['sensor_name'], 'ES220C')
         self.assertTrue(result['devices'][0]['is_energy_sensor'])
 
-    def test_occupied_resource_skips_init(self):
+    def test_zero_available_recovers_when_init_succeeds(self):
         lib = FakeLpmLib('TLPMX_', [{
             'resource_name': 'USB0::PM100USB',
             'model_name': 'PM100USB',
             'serial_number': 'SN789',
             'manufacturer': 'Thorlabs',
             'available': 0,
-        }])
+            'sensor': {'name': 'ES220C', 'serial': 'ES-789',
+                       'type': 3, 'subtype': 0, 'flags': 2, 'message': 'ok'},
+        }], init_status=0)
         result = probe_thorlabs_dll_inprocess(self.dll, loader=lambda path: lib)
         self.assertIsNone(result['error'])
-        self.assertEqual(lib.init_args, [])
-        self.assertEqual(lib.close_sessions, [])
+        device = result['devices'][0]
+        self.assertTrue(device['available'])
+        self.assertFalse(device['in_use_by_other'])
+        self.assertEqual(device['sensor_name'], 'ES220C')
+        self.assertEqual(device['init_status'], 0)
+        self.assertIsNone(device['init_status_hex'])
+        self.assertEqual(lib.calls.count('init'), 1)
+        self.assertEqual(lib.calls.count('getSensorInfo'), 1)
+        self.assertEqual(len(lib.close_sessions), 1)
+
+    def test_zero_available_with_busy_init_stays_unavailable(self):
+        lib = FakeLpmLib('TLPMX_', [{
+            'resource_name': 'USB0::PM100USB',
+            'model_name': 'PM100USB',
+            'serial_number': 'SN789',
+            'manufacturer': 'Thorlabs',
+            'available': 0,
+        }], init_status=-1073807246)
+        result = probe_thorlabs_dll_inprocess(self.dll, loader=lambda path: lib)
+        self.assertIsNone(result['error'])
         device = result['devices'][0]
         self.assertFalse(device['available'])
         self.assertTrue(device['in_use_by_other'])
         self.assertIsNone(device['sensor_name'])
+        self.assertEqual(device['init_status'], -1073807246)
+        self.assertEqual(device['init_status_hex'], '0xBFFF0072')
+        self.assertEqual(lib.calls.count('init'), 1)
+        self.assertEqual(lib.calls.count('getSensorInfo'), 0)
+        self.assertEqual(lib.close_sessions, [])
 
     def test_sensor_exception_still_closes_session(self):
         lib = FakeLpmLib('TLPMX_', [{
@@ -577,6 +608,24 @@ class ProbeStateTests(unittest.TestCase):
         self.assertEqual(evidence['state'], 'warning')
         self.assertFalse(evidence['ready'])
         self.assertIn('被其他程序占用', evidence['summary'])
+
+    def test_warning_evidence_reports_init_status_hex(self):
+        devices = [{
+            'resource_name': 'USB0::PM100USB', 'model_name': 'PM100USB',
+            'serial_number': 'SN999', 'manufacturer': 'Thorlabs',
+            'available': False, 'in_use_by_other': True, 'sensor_name': None,
+            'sensor_serial': None, 'sensor_type': None, 'sensor_type_label': None,
+            'is_energy_sensor': False, 'status_label': '被其他程序占用',
+            'rsrc_info_available': False, 'init_status': -1073807246,
+            'init_status_hex': '0xBFFF0072',
+        }]
+        evidence = probe_thorlabs_energymeter(
+            config={'dll_path': str(self.x64)},
+            runner=self.runner_returning({'error': None, 'devices': devices}))
+        self.assertEqual(evidence['state'], 'warning')
+        joined = '\n'.join(evidence['evidence'])
+        self.assertIn('rsrc_info_available=False', joined)
+        self.assertIn('init_status_hex=0xBFFF0072', joined)
 
 
 class BridgeExeTests(unittest.TestCase):

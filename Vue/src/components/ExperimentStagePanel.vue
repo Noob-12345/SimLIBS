@@ -11,13 +11,13 @@ import {
   setStageLimits,
   execStageScript,
   resumeStageScript,
-  calibrateStageLimits,
   resetStageTravelLimits,
 } from '../lib/experiment'
 
 import { STAGE_PATTERNS, type PatternId, type LineMode } from '../lib/stageTrajectory'
 import StageTrajectoryScreen from './StageTrajectoryScreen.vue'
 import StageTrajectoryControls from './StageTrajectoryControls.vue'
+import StageLimitCalibrationModal from './StageLimitCalibrationModal.vue'
 
 // 嵌入到 ExperimentPage 详情视图时由页面统一展示错误与提示，避免双份文本。
 // compactWorkbench 用于联合实验工作台左列：隐藏联动扩展位并强制单列紧凑排布。
@@ -44,7 +44,7 @@ function outOfRangeText(axis: 'x' | 'y', value: number): string | null {
   const lo = range[0]
   const hi = range[1]
   if (value < lo || value > hi) {
-    return axis.toUpperCase() + ' 轴 ' + formatNumber(value) + ' mm 超出标定行程 [' + formatNumber(lo) + ', ' + formatNumber(hi) + '] mm'
+    return axis.toUpperCase() + ' 轴 ' + formatNumber(value) + ' mm 超出安全限位 [' + formatNumber(lo) + ', ' + formatNumber(hi) + '] mm'
   }
   return null
 }
@@ -57,11 +57,16 @@ const manualViolation = computed<string | null>(() => {
   return outOfRangeText('x', x) ?? outOfRangeText('y', y)
 })
 
-// 计划轨迹（相对 runOrigin 展开）超界提示（执行程序按钮据此禁用）
+// 有效轨迹起点：脚本运行/暂停时用锁定的 runOrigin；空闲设参态始终用实时硬件位置。
+const effectiveOrigin = computed(() =>
+  (state.scriptRunning || state.scriptPaused) ? state.runOrigin : { x: state.xPos, y: state.yPos }
+)
+
+// 计划轨迹（相对 effectiveOrigin 展开）超界提示（执行程序按钮据此禁用）
 const trajectoryViolation = computed<string | null>(() => {
   for (const point of trajectory.value.points) {
-    const wx = runOrigin.x + point[0]
-    const wy = runOrigin.y + point[1]
+    const wx = effectiveOrigin.value.x + point[0]
+    const wy = effectiveOrigin.value.y + point[1]
     const text = outOfRangeText('x', wx) ?? outOfRangeText('y', wy)
     if (text) return text
   }
@@ -94,10 +99,6 @@ function openCalibrateConfirm() {
   if (!state.initialized || state.calibrating) return
   confirmCalibrateOpen.value = true
 }
-function onConfirmCalibrate() {
-  confirmCalibrateOpen.value = false
-  void runAction(undefined, () => calibrateStageLimits())
-}
 function onResetTravelLimits() {
   void runAction('已清除标定', () => resetStageTravelLimits())
 }
@@ -107,8 +108,6 @@ function onResetTravelLimits() {
 
 const selected = ref<PatternId>('serpentine')
 const customScript = ref(false)
-// 轨迹起点：执行程序时锁定当时的硬件位置，双轴回零后归零。绝不伪造坐标。
-const runOrigin = reactive({ x: 0, y: 0 })
 const pattern = reactive({
   xSpan: '30',
   yStep: '2',
@@ -318,7 +317,9 @@ const trajectory = computed<{ points: Array<[number, number]>; range: string }>(
 
 const boundsLabelMax = computed(() => {
   const limits = state.travelLimits
-  return 'X ' + formatNumber(limits.x_max ?? 0) + ' × Y ' + formatNumber(limits.y_max ?? 0) + ' mm'
+  const xText = limits.x_max != null ? formatNumber(limits.x_max) : '未设'
+  const yText = limits.y_max != null ? formatNumber(limits.y_max) : '未设'
+  return '安全红线 X ' + xText + ' × Y ' + yText + ' mm'
 })
 const boundsLabelMin = computed(() => '0, 0')
 // 边界框或轨迹/手动目标超界时变红预警
@@ -410,10 +411,17 @@ async function onStop() {
 }
 
 // 双轴定位：一次请求同时下发 X、Y，两个输入都通过校验后才发出。
-function onMoveXY() { void runAction(undefined, () => moveStageXY(state.xTarget, state.yTarget)) }
+function onMoveXY() {
+  if (manualViolation.value) {
+    state.error = manualViolation.value
+    state.notice = ''
+    return
+  }
+  void runAction(undefined, () => moveStageXY(state.xTarget, state.yTarget))
+}
 function onHomeBoth() {
-  runOrigin.x = 0
-  runOrigin.y = 0
+  state.runOrigin.x = 0
+  state.runOrigin.y = 0
   void runAction('双轴已回零', () => homeStage('both'))
 }
 function onSetLimits() { void runAction('限位已设置', () => setStageLimits(true)) }
@@ -421,14 +429,19 @@ function onCancelLimits() { void runAction('限位已取消', () => setStageLimi
 function onSaveParams() { void runAction('参数已应用', () => saveStageParams()) }
 // 示意图模式先校验参数；自定义脚本直接下发用户内容。
 function onExec() {
+  if (trajectoryViolation.value) {
+    state.error = trajectoryViolation.value
+    state.notice = ''
+    return
+  }
   if (!customScript.value && patternScript.value.error) {
     state.error = patternScript.value.error
     state.notice = ''
     return
   }
   // 执行时把当下硬件位置记为轨迹起点，屏幕亮点随之对齐。
-  runOrigin.x = state.xPos
-  runOrigin.y = state.yPos
+  state.runOrigin.x = state.xPos
+  state.runOrigin.y = state.yPos
   void runAction(undefined, () => execStageScript())
 }
 function onResume() { void runAction('已继续运行', () => resumeStageScript()) }
@@ -462,7 +475,7 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
     <!-- 第 1 层：实时轨迹屏（集成 Wave 1 StageTrajectoryScreen） -->
     <StageTrajectoryScreen
       :points="trajectory.points"
-      :run-origin="runOrigin"
+      :run-origin="effectiveOrigin"
       :live-pos="{ x: state.xPos, y: state.yPos }"
       :boundary-corners="boundaryCorners"
       :bounds-label-max="boundsLabelMax"
@@ -485,8 +498,8 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 
     <!-- 初次连接未标定引导（标定保存后自动消失） -->
     <div v-if="showCalibrationGuide" class="calibration-guide" role="status">
-      <span>初次连接尚未标定导轨行程</span>
-      <button type="button" class="console-mini is-primary" :disabled="state.busy" @click="openCalibrateConfirm">低速限位标定</button>
+      <span>初次连接尚未设置导轨行程</span>
+      <button type="button" class="console-mini is-primary" :disabled="state.busy" @click="openCalibrateConfirm">行程限位设置</button>
     </div>
 
     <!-- 第 2 层：读数与手动定位 -->
@@ -540,29 +553,28 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 
       <div class="console-keys">
         <button type="button" class="console-key is-run" :disabled="state.scriptRunning || state.busy || needsConnection || state.calibrating || !!trajectoryViolation" @click="onExec">
-          <span class="key-index">1</span>执行程序
+          执行程序
         </button>
         <button type="button" class="console-key is-stop" @click="onStop">
-          <span class="key-index">2</span>终止程序
+          终止程序
         </button>
         <button type="button" class="console-key is-resume" :disabled="!state.scriptPaused || state.scriptRunning || state.busy || needsConnection || state.calibrating" @click="onResume">
-          <span class="key-index">3</span>继续运行
+          继续运行
         </button>
         <button type="button" class="console-key is-estop" @click="onStop">
-          <span class="key-index">4</span>急停
+          急停
         </button>
       </div>
     </div>
 
-    <!-- 第 4 层：高级参数设置 -->
+    </div>
     <div v-if="state.calibrating" class="calibrating-overlay">
       <b>正在进行位移平台限位调整，请耐心等待</b>
       <span>{{ state.calibrationStage || '正在标定...' }}</span>
       <button type="button" class="console-key is-estop calibrating-estop" @click="onStop">
-        <span class="key-index">4</span>急停
+        急停
       </button>
     </div>
-      </div>
     </div>
 
     <details class="stage-advanced">
@@ -594,7 +606,7 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
           <button type="button" class="btn sm" :disabled="state.busy" @click="onSaveParams">应用参数</button>
           <button type="button" class="btn sm" :class="{ 'is-active': state.limitsEnabled }" :disabled="needsConnection || state.busy" @click="onSetLimits">开启限位</button>
           <button type="button" class="btn sm" :class="{ 'is-active': !state.limitsEnabled }" :disabled="needsConnection || state.busy" @click="onCancelLimits">取消限位</button>
-          <button type="button" class="btn sm" :disabled="state.busy || state.calibrating" @click="openCalibrateConfirm">重新标定行程</button>
+          <button type="button" class="btn sm" :disabled="state.busy || state.calibrating" @click="openCalibrateConfirm">行程限位设置</button>
           <button type="button" class="btn sm" :disabled="state.busy || !state.travelLimits.calibrated" @click="onResetTravelLimits">清除标定</button>
         </div>
 
@@ -614,17 +626,7 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
       </div>
     </details>
 
-    <dialog class="calibrate-dialog" :open="confirmCalibrateOpen" @close="confirmCalibrateOpen = false">
-      <div class="calibrate-dialog-body">
-        <h3>低速限位标定确认</h3>
-        <p class="calibrate-warning">请确认台面无样品/障碍物，且不会碰撞激光聚焦镜、光纤探头等外部光路器件。</p>
-        <p>标定全程开启硬件限位保护并以低速（2.5 mm/s）运行，随时可点红色「4 急停」刹停。</p>
-        <div class="calibrate-actions">
-          <button type="button" class="btn sm" @click="confirmCalibrateOpen = false">取消</button>
-          <button type="button" class="btn sm is-danger" @click="onConfirmCalibrate">确认开始标定</button>
-        </div>
-      </div>
-    </dialog>
+    <StageLimitCalibrationModal :open="confirmCalibrateOpen" @close="confirmCalibrateOpen = false" />
   </section>
 </template>
 
@@ -666,15 +668,14 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 /* 第 3 层：左参数 + 右实体键 */
 .console-controls { display: grid; grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr); gap: 8px; align-items: stretch }
 .console-keys { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 6px; min-width: 0 }
-.console-key { position: relative; display: flex; align-items: center; justify-content: center; min-width: 0; padding: 10px 4px 6px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-weight: 600; line-height: 1.2; white-space: nowrap; cursor: pointer; box-shadow: 0 2px 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 1px 3px #00000018; transition: transform .07s ease, box-shadow .07s ease, background .15s ease }
+.console-key { position: relative; display: flex; align-items: center; justify-content: center; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-weight: 600; line-height: 1.2; white-space: nowrap; cursor: pointer; box-shadow: 0 2px 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 1px 3px #00000018; transition: transform .07s ease, box-shadow .07s ease, background .15s ease }
 .console-key:active:not(:disabled) { transform: translateY(2px); box-shadow: 0 0 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 0 0 #0000 }
 .console-key:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px }
-.key-index { position: absolute; top: 2px; left: 4px; font-size: var(--text-meta); font-weight: 700; line-height: 1; color: var(--muted); opacity: .85 }
 .console-key.is-run { border-color: color-mix(in srgb, var(--good) 55%, var(--border)); background: color-mix(in srgb, var(--good) 13%, var(--panel)); color: color-mix(in srgb, var(--good) 82%, var(--text)) }
 .console-key.is-stop { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 13%, var(--panel)); color: color-mix(in srgb, var(--runtime-warning) 88%, var(--text)) }
 .console-key.is-resume { border-color: color-mix(in srgb, var(--console-blue) 55%, var(--border)); background: color-mix(in srgb, var(--console-blue) 12%, var(--panel)); color: color-mix(in srgb, var(--console-blue) 88%, var(--text)) }
 .console-key.is-estop { border-color: color-mix(in srgb, var(--bad) 70%, var(--border)); background: color-mix(in srgb, var(--bad) 18%, var(--panel)); color: var(--bad); font-weight: 700 }
-.stage-panel.is-compact-workbench .console-key { font-size: var(--text-aux); padding: 10px 2px 5px }
+.stage-panel.is-compact-workbench .console-key { font-size: var(--text-aux); padding: 6px 8px }
 
 /* 第 4 层：高级参数设置 */
 .stage-advanced { border: 1px solid var(--border); border-radius: 10px; background: var(--panel) }
@@ -716,17 +717,10 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 .calibration-guide span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .console-control-zone { position: relative }
 .console-control-zone-inner.is-calibrating-blur { filter: blur(2.5px); opacity: .45; pointer-events: none; user-select: none }
-.calibrating-overlay { position: absolute; inset: 0; z-index: 6; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 12px; border-radius: 10px; background: color-mix(in srgb, var(--panel) 90%, transparent); text-align: center; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bad) 45%, transparent) }
+.calibrating-overlay { position: absolute; inset: 0; z-index: 20; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 12px; border-radius: 10px; background: color-mix(in srgb, var(--panel) 90%, transparent); text-align: center; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bad) 45%, transparent) }
 .calibrating-overlay b { font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-weight: 700; color: var(--text) }
 .calibrating-overlay span { font-size: var(--text-aux); font-family: var(--font-ui); color: var(--muted); max-width: 100% }
 .calibrating-estop { min-width: 120px; min-height: 38px; font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums }
 .limit-violation { margin: 0; padding: 4px 8px; border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--border)); border-radius: 6px; background: color-mix(in srgb, var(--bad) 12%, var(--panel)); color: var(--bad); font-size: var(--text-aux); line-height: 1.35; font-weight: 600; font-family: var(--font-ui) }
-.calibrate-dialog { border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--text); padding: 0; max-width: 340px; width: calc(100% - 32px) }
-.calibrate-dialog::backdrop { background: #00000099; backdrop-filter: blur(2px) }
-.calibrate-dialog-body { display: flex; flex-direction: column; gap: 8px; padding: 16px }
-.calibrate-dialog-body h3 { margin: 0; font-size: var(--text); font-weight: 700 }
-.calibrate-warning { margin: 0; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--bad) 60%, var(--border)); border-radius: 8px; background: color-mix(in srgb, var(--bad) 12%, var(--panel)); color: var(--bad); font-weight: 700; font-size: var(--text-meta); line-height: 1.5 }
-.calibrate-dialog-body p { margin: 0; font-size: var(--text-meta); color: var(--muted); line-height: 1.5 }
-.calibrate-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px }
 .btn.is-danger { border-color: color-mix(in srgb, var(--bad) 65%, var(--border)); background: color-mix(in srgb, var(--bad) 16%, var(--panel)); color: var(--bad); font-weight: 700 }
 </style>

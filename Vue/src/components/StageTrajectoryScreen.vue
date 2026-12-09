@@ -183,9 +183,9 @@ const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
   color: var(--muted);
 }
 .hud-bl { bottom: 6px; left: 11px; font-family: var(--font-ui); font-variant-numeric: tabular-nums; white-space: nowrap }
-.bounds rect { fill: color-mix(in srgb, var(--accent) 8%, transparent); stroke: color-mix(in srgb, var(--accent) 55%, var(--border)); stroke-width: 1.2; stroke-dasharray: 5 4 }
-.bounds text { fill: var(--muted); font-size: 10.5px; font-family: var(--font-ui); font-variant-numeric: tabular-nums }
-.bounds.is-out-of-range rect { fill: color-mix(in srgb, var(--bad) 12%, transparent); stroke: var(--bad); stroke-width: 1.6 }
+.bounds rect { fill: color-mix(in srgb, var(--bad) 5%, transparent); stroke: var(--bad); stroke-width: 1.4; stroke-dasharray: 5 3 }
+.bounds text { fill: var(--bad); font-weight: 600; font-size: 10.5px; font-family: var(--font-ui); font-variant-numeric: tabular-nums }
+.bounds.is-out-of-range rect { fill: color-mix(in srgb, var(--bad) 14%, transparent); stroke: var(--bad); stroke-width: 1.9; stroke-dasharray: none }
 .bounds.is-out-of-range text { fill: var(--bad) }
 .trace.is-out-of-range { stroke: var(--bad); filter: drop-shadow(0 0 3px color-mix(in srgb, var(--bad) 53%, transparent)) }
 .live.is-out-of-range .live-core { fill: var(--bad); stroke: var(--panel); filter: drop-shadow(0 0 5px var(--bad)) }
