@@ -91,6 +91,15 @@ const chartFullScale = computed(() => {
   return convertedMax && convertedMax > 0 ? convertedMax : 1
 })
 const chartAxisLabel = computed(() => energyState.mode === 'power' ? '功率' : '能量')
+// 未取得已确认数字量程时为 true，图表据此保持自动缩放查看。
+const chartAutoScale = computed(() => {
+  const rawRange = energyState.rangeValue
+  if (typeof rawRange === 'number' && rawRange > 0) {
+    const converted = toDisplayUnit(rawRange)
+    if (converted != null && converted > 0) return false
+  }
+  return true
+})
 
 // Resolution：Low/Medium/High 统一控制主读数与统计的显示位数，并持久化兼容旧值。
 function onResolutionChange() {
@@ -364,7 +373,7 @@ onBeforeUnmount(() => { disposeEnergyStream() })
           <span>{{ chartAxisLabel }} · 满刻度 {{ chartFullScale.toFixed(chartFullScale >= 100 ? 0 : 1) }} {{ energyState.displayUnit }} · 横轴真实时间</span>
         </div>
         <div class="energy-chart-wrap">
-          <EnergyTrendChart :points="chartPoints" :unit-label="energyState.displayUnit" :full-scale="chartFullScale" :axis-label="chartAxisLabel" />
+          <EnergyTrendChart :points="chartPoints" :unit-label="energyState.displayUnit" :full-scale="chartFullScale" :auto-scale="chartAutoScale" :axis-label="chartAxisLabel" />
         </div>
       </div>
 
