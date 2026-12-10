@@ -176,6 +176,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(SPECTROMETER_CONFIG.get_config())
             elif parts == ['api', 'experiment', 'spectrometer', 'status']:
                 self._json(SPECTROMETER_MANAGER.status())
+            elif parts == ['api', 'experiment', 'spectrometer', 'latest']:
+                latest = SPECTROMETER_MANAGER.read_latest()
+                self._json(latest if latest is not None else {'ready': False})
             elif parts == ['api', 'experiment', 'spectrometer', 'stream']:
                 self._spectrometer_stream()
             elif parts == ['api', 'experiment', 'energymeter', 'config']:
