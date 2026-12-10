@@ -219,6 +219,97 @@ def _sensor_type_fields(sensor_type, sensor_flags, sensor_name):
     return type_value, sensor_type_name, sensor_type_label, is_energy_sensor
 
 
+def _read_optional_hw(lib, prefix, session):
+    """读取可选硬件参数（波长/量程/自动量程/触发阈值等）。
+
+    TLPMX_ 导出带 channel 参数（uint16，默认 1）；TLPM_ 旧版无 channel。
+    任何读取失败都静默返回 {}，绝不因可选函数缺失而中断枚举。
+    """
+    hw = {}
+    is_x = prefix == 'TLPMX_'
+
+    def _get_double(name, attr):
+        try:
+            func = getattr(lib, prefix + name)
+            func.restype = ctypes.c_int32
+            if is_x:
+                # 官方 TLPMX.py：getWavelength(session, attribute, wavelength, channel)——channel 在指针之后
+                func.argtypes = [ctypes.c_uint32, ctypes.c_uint16,
+                                 ctypes.POINTER(ctypes.c_double), ctypes.c_uint16]
+                out = ctypes.c_double(0)
+                if func(ctypes.c_uint32(session), ctypes.c_uint16(attr), ctypes.byref(out),
+                        ctypes.c_uint16(1)) >= 0:
+                    return out.value
+            else:
+                func.argtypes = [ctypes.c_uint32, ctypes.c_uint16,
+                                 ctypes.POINTER(ctypes.c_double)]
+                out = ctypes.c_double(0)
+                if func(ctypes.c_uint32(session), ctypes.c_uint16(attr),
+                        ctypes.byref(out)) >= 0:
+                    return out.value
+        except Exception:
+            pass
+        return None
+
+    def _get_short(name):
+        try:
+            func = getattr(lib, prefix + name)
+            func.restype = ctypes.c_int32
+            if is_x:
+                # 官方：getAvgCnt(session, output, channel)——channel 在指针之后
+                func.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_int16), ctypes.c_uint16]
+                out = ctypes.c_int16(0)
+                if func(ctypes.c_uint32(session), ctypes.byref(out), ctypes.c_uint16(1)) >= 0:
+                    return out.value
+            else:
+                func.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_int16)]
+                out = ctypes.c_int16(0)
+                if func(ctypes.c_uint32(session), ctypes.byref(out)) >= 0:
+                    return out.value
+        except Exception:
+            pass
+        return None
+
+    wl_cur = _get_double('getWavelength', 0)
+    wl_min = _get_double('getWavelength', 1)
+    wl_max = _get_double('getWavelength', 2)
+    if wl_cur is not None:
+        hw['wavelength_nm'] = wl_cur
+    if wl_min is not None:
+        hw['wavelength_min_nm'] = wl_min
+    if wl_max is not None:
+        hw['wavelength_max_nm'] = wl_max
+
+    er = _get_double('getEnergyRange', 0)
+    if er is not None:
+        hw['measurement_mode'] = 'energy'
+        hw['range_unit'] = 'J'
+        hw['range_current'] = er
+        hw['range_min'] = _get_double('getEnergyRange', 1)
+        hw['range_max'] = _get_double('getEnergyRange', 2)
+    else:
+        pr = _get_double('getPowerRange', 0)
+        if pr is not None:
+            hw['measurement_mode'] = 'power'
+            hw['range_unit'] = 'W'
+            hw['range_current'] = pr
+            hw['range_min'] = _get_double('getPowerRange', 1)
+            hw['range_max'] = _get_double('getPowerRange', 2)
+
+    autorange = _get_short('getPowerAutorange')
+    if autorange is None:
+        autorange = _get_short('getPowerAutoRange')
+    if autorange is not None:
+        hw['autorange'] = bool(autorange)
+
+    pt_cur = _get_double('getPeakThreshold', 0)
+    if pt_cur is not None:
+        hw['trigger_threshold'] = pt_cur
+        hw['trigger_threshold_min'] = _get_double('getPeakThreshold', 1)
+        hw['trigger_threshold_max'] = _get_double('getPeakThreshold', 2)
+    return hw
+
+
 def probe_thorlabs_dll_inprocess(dll_path, loader=None):
     """加载 Thorlabs OPM DLL 并只读枚举资源；finally 中必释放已打开会话。"""
     lib = None
@@ -331,6 +422,10 @@ def probe_thorlabs_dll_inprocess(dll_path, loader=None):
                     })
                 except Exception as error:
                     device['status_label'] = f'探头信息读取异常：{type(error).__name__}'
+                try:
+                    device['hardware'] = _read_optional_hw(lib, prefix, session) or {}
+                except Exception:
+                    device['hardware'] = {}
                 finally:
                     if session_open:
                         close(session)
@@ -451,7 +546,7 @@ _SENSOR_NOMINAL = {
 }
 
 # Common laser wavelengths for quick-select
-_COMMON_WAVELENGTHS = [266, 355, 532, 633, 808, 1064, 1550]
+_COMMON_WAVELENGTHS = [266, 355, 532, 633, 635, 808, 1064, 1550]
 
 
 def _format_range_label(value, unit):
@@ -896,6 +991,8 @@ class EnergyMeterManager:
         self.serial_number = None
         self.sensor_name = None
         self.wavelength_nm = None
+        self.wavelength_min_nm = None
+        self.wavelength_max_nm = None
         self.range_value = 'auto'
         self.trigger_threshold = None
         self.avg_time_ms = None
@@ -1004,6 +1101,8 @@ class EnergyMeterManager:
                     self.display_unit = 'mW'
                 hw = info.get('hardware') or {}
                 self.wavelength_nm = hw.get('wavelength_nm') or wavelength_nm
+                self.wavelength_min_nm = hw.get('wavelength_min_nm')
+                self.wavelength_max_nm = hw.get('wavelength_max_nm')
                 self.range_value = hw.get('range_current') or range_value or 'auto'
                 self.trigger_threshold = hw.get('trigger_threshold') or trigger_threshold
                 if hw.get('avg_time_ms') is not None:
@@ -1012,6 +1111,19 @@ class EnergyMeterManager:
                     self.avg_count = hw.get('avg_count')
             if self.paused:
                 self.paused = False
+            if wavelength_nm is not None:
+                try:
+                    w = float(wavelength_nm)
+                except (TypeError, ValueError):
+                    raise EnergyMeterError('波长必须为数字')
+                if w <= 0:
+                    raise EnergyMeterError('波长必须 > 0')
+                wl_min = getattr(self, 'wavelength_min_nm', None)
+                wl_max = getattr(self, 'wavelength_max_nm', None)
+                if wl_min is not None and wl_max is not None and not (wl_min <= w <= wl_max):
+                    raise EnergyMeterError(
+                        f'波长 {w:.1f} nm 超出探头范围 {wl_min:.0f}~{wl_max:.0f} nm，请调整波长或更换探头')
+                wavelength_nm = w
             params = {}
             if wavelength_nm is not None:
                 params['wavelength_nm'] = wavelength_nm
@@ -1025,14 +1137,20 @@ class EnergyMeterManager:
                 params['avg_time_ms'] = avg_time_ms
             if avg_count is not None:
                 params['avg_count'] = avg_count
+            applied = {}
             if params and self.connected and self._client is not None:
                 try:
-                    self._client.request('set_params', params)
+                    applied = self._confirmed_applied(self._client.request('set_params', params), params)
                 except Exception as error:
                     self.last_error = str(error)
-            if avg_time_ms is not None:
+                    self._broadcast()
+                    raise EnergyMeterError(self.last_error)
+            # 只有驱动确认写入后才更新本地状态，避免失败污染已生效状态
+            if avg_time_ms is not None and 'avg_time_ms' in applied:
                 self.avg_time_ms = avg_time_ms
-            if avg_count is not None:
+            if wavelength_nm is not None and 'wavelength_nm' in applied:
+                self.wavelength_nm = wavelength_nm
+            if avg_count is not None and 'avg_count' in applied:
                 self.avg_count = avg_count
             if not self.monitoring and self.connected:
                 self._stop_event.clear()
@@ -1126,6 +1244,11 @@ class EnergyMeterManager:
                 raise EnergyMeterError('波长必须为数字')
             if w <= 0:
                 raise EnergyMeterError('波长必须 > 0')
+            wl_min = getattr(self, 'wavelength_min_nm', None)
+            wl_max = getattr(self, 'wavelength_max_nm', None)
+            if wl_min is not None and wl_max is not None and not (wl_min <= w <= wl_max):
+                raise EnergyMeterError(
+                    f'波长 {w:.1f} nm 超出探头范围 {wl_min:.0f}~{wl_max:.0f} nm，请调整波长或更换探头')
             wavelength_nm = w
         if range_value is not None:
             if isinstance(range_value, str):
@@ -1164,16 +1287,6 @@ class EnergyMeterManager:
                 raise EnergyMeterError('平均次数必须 1 <= n <= 10000')
             avg_count = c
         with self._lock:
-            if wavelength_nm is not None:
-                self.wavelength_nm = wavelength_nm
-            if range_value is not None:
-                self.range_value = range_value
-            if trigger_threshold is not None:
-                self.trigger_threshold = trigger_threshold
-            if avg_time_ms is not None:
-                self.avg_time_ms = avg_time_ms
-            if avg_count is not None:
-                self.avg_count = avg_count
             params = {}
             if wavelength_nm is not None:
                 params['wavelength_nm'] = wavelength_nm
@@ -1185,14 +1298,38 @@ class EnergyMeterManager:
                 params['avg_time_ms'] = avg_time_ms
             if avg_count is not None:
                 params['avg_count'] = avg_count
+            applied = {}
             if params and self.connected and self._client is not None:
                 try:
-                    self._client.request('set_params', params)
+                    applied = self._confirmed_applied(self._client.request('set_params', params), params)
                 except Exception as error:
                     self.last_error = str(error)
+                    self._broadcast()
+                    raise EnergyMeterError(self.last_error)
+            # 未连接/无需下发时直接生效；驱动路径只应用确认写入的键
+            if wavelength_nm is not None and (not (params and self.connected and self._client is not None) or 'wavelength_nm' in applied):
+                self.wavelength_nm = wavelength_nm
+            if range_value is not None and (not (params and self.connected and self._client is not None) or 'range_value' in applied):
+                self.range_value = range_value
+            if trigger_threshold is not None and (not (params and self.connected and self._client is not None) or 'trigger_threshold' in applied):
+                self.trigger_threshold = trigger_threshold
+            if avg_time_ms is not None and (not (params and self.connected and self._client is not None) or 'avg_time_ms' in applied):
+                self.avg_time_ms = avg_time_ms
+            if avg_count is not None and (not (params and self.connected and self._client is not None) or 'avg_count' in applied):
+                self.avg_count = avg_count
             self._broadcast()
 
         return self.status()
+
+    @staticmethod
+    def _confirmed_applied(raw, params):
+        # 把 set_params 回执映射为驱动确认写入的键；旧模拟客户端 {'applied': True} 按请求全量生效
+        if isinstance(raw, dict) and any(key in raw for key in params):
+            return dict(raw)
+        if raw is True or (isinstance(raw, dict) and 'applied' in raw):
+            return dict(params)
+        return {}
+
 
     def shutdown(self):
         self.stop()
@@ -1237,25 +1374,62 @@ def _session_resolve_funcs(lib, prefix):
                 f = getattr(lib, prefix + nm)
                 f.restype = ctypes.c_int32
                 if nm in ('setWavelength', 'setEnergyRange', 'setPowerRange', 'setPeakThreshold'):
-                    f.argtypes = [ctypes.c_uint32, ctypes.c_double]
+                    # TLPMX_ 导出带 channel（与官方 TLPMX.py 一致：setWavelength(session, double, channel)）；
+                    # TLPM_ 旧版无 channel
+                    if prefix == 'TLPMX_':
+                        f.argtypes = [ctypes.c_uint32, ctypes.c_double, ctypes.c_uint16]
+                    else:
+                        f.argtypes = [ctypes.c_uint32, ctypes.c_double]
                 elif nm in ('setPowerAutoRange', 'setPowerAutorange'):
-                    f.argtypes = [ctypes.c_uint32, ctypes.c_int16]
+                    if prefix == 'TLPMX_':
+                        f.argtypes = [ctypes.c_uint32, ctypes.c_int16, ctypes.c_uint16]
+                    else:
+                        f.argtypes = [ctypes.c_uint32, ctypes.c_int16]
                 elif nm == 'setTimeoutValue':
                     f.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
                 elif nm == 'setAvgTime':
-                    f.argtypes = [ctypes.c_uint32, ctypes.c_double]
+                    # 官方 TLPMX.py：setAvgTime(session, avgTime, channel)；TLPM_ 无 channel
+                    if prefix == 'TLPMX_':
+                        f.argtypes = [ctypes.c_uint32, ctypes.c_double, ctypes.c_uint16]
+                    else:
+                        f.argtypes = [ctypes.c_uint32, ctypes.c_double]
                 elif nm == 'setAvgCnt':
-                    f.argtypes = [ctypes.c_uint32, ctypes.c_int16]
+                    if prefix == 'TLPMX_':
+                        f.argtypes = [ctypes.c_uint32, ctypes.c_int16, ctypes.c_uint16]
+                    else:
+                        f.argtypes = [ctypes.c_uint32, ctypes.c_int16]
                 elif nm in ('measEnergy', 'measPower'):
-                    f.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_double)]
+                    # 官方 TLPMX.py：measEnergy(session, double*, channel)；TLPM_ 无 channel
+                    if prefix == 'TLPMX_':
+                        f.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_double), ctypes.c_uint16]
+                    else:
+                        f.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_double)]
                 elif nm in ('getWavelength', 'getEnergyRange', 'getPowerRange', 'getPeakThreshold'):
-                    f.argtypes = [ctypes.c_uint32, ctypes.c_uint16, ctypes.POINTER(ctypes.c_double)]
+                    # TLPMX_ 导出带 channel 参数；TLPM_ 旧版无 channel（与探测 _read_optional_hw 一致）
+                    if prefix == 'TLPMX_':
+                        # 官方顺序：get*(session, attribute, ref double, channel)——channel 在指针之后
+                        f.argtypes = [ctypes.c_uint32, ctypes.c_uint16,
+                                      ctypes.POINTER(ctypes.c_double), ctypes.c_uint16]
+                    else:
+                        f.argtypes = [ctypes.c_uint32, ctypes.c_uint16, ctypes.POINTER(ctypes.c_double)]
                 elif nm == 'getAvgTime':
-                    f.argtypes = [ctypes.c_uint32, ctypes.c_uint16, ctypes.POINTER(ctypes.c_double)]
+                    if prefix == 'TLPMX_':
+                        f.argtypes = [ctypes.c_uint32, ctypes.c_uint16,
+                                      ctypes.POINTER(ctypes.c_double), ctypes.c_uint16]
+                    else:
+                        f.argtypes = [ctypes.c_uint32, ctypes.c_uint16, ctypes.POINTER(ctypes.c_double)]
                 elif nm == 'getAvgCnt':
-                    f.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_int16)]
+                    if prefix == 'TLPMX_':
+                        f.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_int16), ctypes.c_uint16]
+                    else:
+                        f.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_int16)]
                 elif nm == 'getPowerAutorange':
-                    f.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_int16)]
+                    # TLPMX_ 导出带 channel 参数；TLPM_ 旧版无 channel（与探测 _read_optional_hw 一致）
+                    if prefix == 'TLPMX_':
+                        # 官方顺序：getPowerAutorange(session, output, channel)——channel 在指针之后
+                        f.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_int16), ctypes.c_uint16]
+                    else:
+                        f.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_int16)]
                 func = f
                 break
             except AttributeError:
@@ -1299,11 +1473,11 @@ def run_session_self(dll_path):
                 if cmd == 'ping':
                     resp = {'id': rid, 'ok': True, 'data': {'pong': True, 'arch': 'x64'}}
                 elif cmd == 'open':
-                    resp, opened = _session_open(funcs, args, session)
+                    resp, opened = _session_open(funcs, args, session, prefix)
                     if opened:
                         session_open = True
                 elif cmd == 'set_params':
-                    resp = _session_set_params(funcs, session, args)
+                    resp = _session_set_params(funcs, session, args, prefix)
                 elif cmd == 'measure':
                     resp = _session_measure(funcs, session, args)
                 elif cmd == 'close':
@@ -1333,7 +1507,7 @@ def run_session_self(dll_path):
                 pass
 
 
-def _session_open(funcs, args, session):
+def _session_open(funcs, args, session, prefix='TLPMX_'):
     count = ctypes.c_uint32(0)
     if funcs['find_rsrc'](ctypes.c_uint32(0), ctypes.byref(count)) < 0:
         return {'id': None, 'ok': False, 'error': 'findRsrc 返回错误'}, False
@@ -1373,31 +1547,44 @@ def _session_open(funcs, args, session):
     sensor_name = _text(sensor_name_buf.value)
     sensor_serial = _text(serial_buf.value)
     type_value, type_name, type_label, is_energy = _sensor_type_fields(sensor_type.value, flags.value, sensor_name)
+    hw_lib = SimpleNamespace(**{prefix + k: v for k, v in funcs.items() if v is not None})
+    try:
+        hardware = _read_optional_hw(hw_lib, prefix, session) or {}
+    except Exception:
+        hardware = {}
     return {'id': None, 'ok': True, 'data': {
         'resource_name': chosen, 'model_name': chosen, 'serial_number': sensor_serial,
         'sensor_name': sensor_name, 'sensor_type': type_value, 'sensor_type_label': type_label,
-        'is_energy_sensor': is_energy, 'hardware': {}, 'available': True, 'in_use_by_other': False,
+        'is_energy_sensor': is_energy, 'hardware': hardware, 'available': True, 'in_use_by_other': False,
     }}, True
 
 
-def _session_set_params(funcs, session, args):
+def _session_set_params(funcs, session, args, prefix='TLPMX_'):
     applied = {}
     if 'wavelength_nm' in args and funcs.get('setWavelength') is not None:
-        funcs['setWavelength'](session, ctypes.c_double(float(args['wavelength_nm'])))
+        st = _invoke_set(funcs['setWavelength'], session, ctypes.c_double(float(args['wavelength_nm'])))
+        if st < 0:
+            return {'id': None, 'ok': False, 'error': '设置波长失败（驱动返回 %d）' % st}
         applied['wavelength_nm'] = args['wavelength_nm']
     if 'range_value' in args:
         rv = args['range_value']
         if rv == 'auto' and funcs.get('setPowerAutoRange') is not None:
-            funcs['setPowerAutoRange'](session, ctypes.c_int16(1))
+            st = _invoke_set(funcs['setPowerAutoRange'], session, ctypes.c_int16(1))
+            if st < 0:
+                return {'id': None, 'ok': False, 'error': '切换自动量程失败（驱动返回 %d）' % st}
             applied['range_value'] = 'auto'
         elif isinstance(rv, (int, float)) and rv > 0:
             energy = True
             if args.get('mode') == 'power':
                 energy = False
             if energy and funcs.get('setEnergyRange') is not None:
-                funcs['setEnergyRange'](session, ctypes.c_double(float(rv)))
+                st = _invoke_set(funcs['setEnergyRange'], session, ctypes.c_double(float(rv)))
+                if st < 0:
+                    return {'id': None, 'ok': False, 'error': '设置能量量程失败（驱动返回 %d）' % st}
             elif not energy and funcs.get('setPowerRange') is not None:
-                funcs['setPowerRange'](session, ctypes.c_double(float(rv)))
+                st = _invoke_set(funcs['setPowerRange'], session, ctypes.c_double(float(rv)))
+                if st < 0:
+                    return {'id': None, 'ok': False, 'error': '设置功率量程失败（驱动返回 %d）' % st}
             applied['range_value'] = rv
     if 'avg_time_ms' in args and funcs.get('setAvgTime') is not None:
         try:
@@ -1405,7 +1592,9 @@ def _session_set_params(funcs, session, args):
         except (TypeError, ValueError):
             a = None
         if a is not None and a > 0:
-            funcs['setAvgTime'](session, ctypes.c_double(a / 1000.0))
+            st = _invoke_set(funcs['setAvgTime'], session, ctypes.c_double(a / 1000.0))
+            if st < 0:
+                return {'id': None, 'ok': False, 'error': '设置平均时间失败（驱动返回 %d）' % st}
             applied['avg_time_ms'] = a
     if 'avg_count' in args and funcs.get('setAvgCnt') is not None:
         try:
@@ -1413,9 +1602,25 @@ def _session_set_params(funcs, session, args):
         except (TypeError, ValueError):
             c = None
         if c is not None and 1 <= c <= 10000:
-            funcs['setAvgCnt'](session, ctypes.c_int16(c))
+            st = _invoke_set(funcs['setAvgCnt'], session, ctypes.c_int16(c))
+            if st < 0:
+                return {'id': None, 'ok': False, 'error': '设置平均次数失败（驱动返回 %d）' % st}
             applied['avg_count'] = c
     return {'id': None, 'ok': True, 'data': applied}
+
+
+def _invoke_set(func, session, value):
+    """TLPMX_ 带 channel（3 个 argtypes），TLPM_ 无 channel（2 个）——按解析签名分发。"""
+    if len(func.argtypes) == 3:
+        return func(session, value, ctypes.c_uint16(1))
+    return func(session, value)
+
+
+def _invoke_meas(func, session, ref):
+    """TLPMX_ meas*(session, double*, channel)；TLPM_ 无 channel——按解析签名分发。"""
+    if len(func.argtypes) == 3:
+        return func(session, ref, ctypes.c_uint16(1))
+    return func(session, ref)
 
 
 def _session_measure(funcs, session, args):
@@ -1425,11 +1630,11 @@ def _session_measure(funcs, session, args):
     if energy:
         if funcs.get('measEnergy') is None:
             return {'id': None, 'ok': False, 'error': '未导出 measEnergy'}
-        status = funcs['measEnergy'](session, ctypes.byref(value))
+        status = _invoke_meas(funcs['measEnergy'], session, ctypes.byref(value))
     else:
         if funcs.get('measPower') is None:
             return {'id': None, 'ok': False, 'error': '未导出 measPower'}
-        status = funcs['measPower'](session, ctypes.byref(value))
+        status = _invoke_meas(funcs['measPower'], session, ctypes.byref(value))
     if status == -1073807339:
         return {'id': None, 'ok': True, 'data': {'value': None, 'unit': unit, 'timeout': True}}
     if status < 0 or not math.isfinite(value.value):

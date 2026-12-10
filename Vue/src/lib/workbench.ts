@@ -3,6 +3,7 @@ import { defaults, elementDraft, type BatchSample, type DemoTask, type JobKind, 
 import type { RandomRules } from './demo'
 import { request, spectrumResult, fromParameters } from './backend'
 export const page = ref<Page>('experiment')
+export const spectrumBrowserSource = ref<'workbench' | 'manual' | null>(null)
 export const settingsFocusTarget = ref<'outputDirectory' | null>(null)
 export function navigateToSettingsTarget(target: 'outputDirectory') {
   settingsFocusTarget.value = target

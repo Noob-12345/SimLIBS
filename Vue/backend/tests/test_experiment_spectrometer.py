@@ -751,6 +751,14 @@ class _ScriptedClient(MockSpectrometerClient):
         self.calls.append(('stop_scan',))
         return {'stopped': True}
 
+    def capture_dark(self, **kwargs):
+        self.calls.append(('capture_dark', kwargs))
+        if self._script:
+            dark = self._script.pop(0)
+        else:
+            dark = [50.0] * len(self.wavelengths)
+        return {'dark': True, 'intensities': dark}
+
     def poll_scan(self):
         self.calls.append(('poll_scan',))
         if not self._script:
@@ -861,6 +869,26 @@ class SpectrometerManagerTests(unittest.TestCase):
                                200.0 + (1100.0 - 200.0) * 16 / 31)
         self.assertFalse(st['saturated'])
 
+
+    def test_continuous_gets_multiple_frames_and_restart(self):
+        client = MockSpectrometerClient(num_pixels=32)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.start_measure(mode='continuous', integration_time_ms=1, interval_ms=10)
+        deadline = time.time() + 5
+        while time.time() < deadline and mgr.frames_acquired < 3:
+            time.sleep(0.02)
+        mgr.stop()
+        st = mgr.status()
+        self.assertGreaterEqual(st['frames_acquired'], 2)
+        self.assertIsNotNone(mgr.read_latest())
+        # 停止后可重新启动
+        mgr.start_measure(mode='continuous', integration_time_ms=1, interval_ms=10)
+        deadline = time.time() + 5
+        while time.time() < deadline and mgr.frames_acquired < 6:
+            time.sleep(0.02)
+        mgr.stop()
+        self.assertGreaterEqual(mgr.frames_acquired, 5)
+        self.assertIsNotNone(mgr.read_latest())
     def test_saturation_detection(self):
         frame = [100.0] * 64
         frame[10] = 70000.0

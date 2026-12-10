@@ -513,7 +513,187 @@ class PresetsTests(unittest.TestCase):
         p = build_device_presets(device)
         self.assertIn(532, p["wavelength_options"])
         self.assertIn(633, p["wavelength_options"])
+        self.assertIn(635, p["wavelength_options"])
         self.assertIn(1064, p["wavelength_options"])  # 1064 < 1100, within S120C range
+
+
+class OptionalHwReadTests(unittest.TestCase):
+    def test_reads_tlpmx_optional_hw_with_channel(self):
+        lib = SimpleNamespace(
+            TLPMX_getWavelength=MagicMock(side_effect=self._wl),
+            TLPMX_getEnergyRange=MagicMock(side_effect=self._er),
+            TLPMX_getPowerAutorange=MagicMock(side_effect=self._ar),
+            TLPMX_getPeakThreshold=MagicMock(side_effect=self._pt),
+        )
+        hw = em._read_optional_hw(lib, 'TLPMX_', 12345)
+        self.assertEqual(hw['wavelength_nm'], 635.0)
+        self.assertEqual(hw['wavelength_min_nm'], 400.0)
+        self.assertEqual(hw['wavelength_max_nm'], 1100.0)
+        self.assertEqual(hw['measurement_mode'], 'energy')
+        self.assertEqual(hw['range_unit'], 'J')
+        self.assertEqual(hw['range_current'], 0.002)
+        self.assertTrue(hw['autorange'])
+        self.assertEqual(hw['trigger_threshold'], 5.0)
+
+    @staticmethod
+    def _wl(session, attr, ref, channel):
+        import ctypes
+        ctypes.cast(ref, ctypes.POINTER(ctypes.c_double))[0] = {0: 635.0, 1: 400.0, 2: 1100.0}[_as_int(attr)]
+        return 0
+
+    @staticmethod
+    def _er(session, attr, ref, channel):
+        import ctypes
+        ctypes.cast(ref, ctypes.POINTER(ctypes.c_double))[0] = {0: 0.002, 1: 0.0001, 2: 2.0}[_as_int(attr)]
+        return 0
+
+    @staticmethod
+    def _ar(session, ref, channel):
+        import ctypes
+        ctypes.cast(ref, ctypes.POINTER(ctypes.c_int16))[0] = 1
+        return 0
+
+    @staticmethod
+    def _pt(session, attr, ref, channel):
+        import ctypes
+        ctypes.cast(ref, ctypes.POINTER(ctypes.c_double))[0] = {0: 5.0, 1: 1.0, 2: 99.0}[_as_int(attr)]
+        return 0
+
+
+def _as_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return int.from_bytes(bytes(value), 'little')
+
+
+class SessionResolveSignatureTests(unittest.TestCase):
+    """持久会话与探测的 TLPMX 签名一致性：get* 带 channel、TLPM_ 无 channel。"""
+
+    def test_tlpmx_get_signatures_carry_channel(self):
+        lib = self._fake_lib()
+        funcs = em._session_resolve_funcs(lib, 'TLPMX_')
+        for name in ('getWavelength', 'getEnergyRange', 'getPowerRange', 'getPeakThreshold'):
+            # 官方顺序：get*(session, attribute, ref double, channel)——channel 在指针之后
+            self.assertEqual(list(funcs[name].argtypes),
+                             [ctypes.c_uint32, ctypes.c_uint16, ctypes.POINTER(ctypes.c_double), ctypes.c_uint16], name)
+        self.assertEqual(list(funcs['getPowerAutorange'].argtypes),
+                         [ctypes.c_uint32, ctypes.POINTER(ctypes.c_int16), ctypes.c_uint16])
+        self.assertEqual(list(funcs['getAvgTime'].argtypes),
+                         [ctypes.c_uint32, ctypes.c_uint16, ctypes.POINTER(ctypes.c_double), ctypes.c_uint16])
+        self.assertEqual(list(funcs['getAvgCnt'].argtypes),
+                         [ctypes.c_uint32, ctypes.POINTER(ctypes.c_int16), ctypes.c_uint16])
+
+    def test_getter_abi_channel_last_evidence(self):
+        """getter ABI 证据：探测路径实际以 (session, attr, byref(out), channel=1) 调用。"""
+        calls = []
+
+        def make_func(name):
+            def _f(*args):
+                calls.append((name, args))
+                return 0
+            _f.restype = ctypes.c_int32
+            return _f
+
+        lib = SimpleNamespace(TLPMX_getWavelength=make_func('getWavelength'),
+                              TLPMX_getEnergyRange=make_func('getEnergyRange'),
+                              TLPMX_getPowerRange=make_func('getPowerRange'),
+                              TLPMX_getPeakThreshold=make_func('getPeakThreshold'),
+                              TLPMX_getAvgTime=make_func('getAvgTime'),
+                              TLPMX_getAvgCnt=make_func('getAvgCnt'),
+                              TLPMX_getPowerAutorange=make_func('getPowerAutorange'),
+                              TLPMX_findRsrc=lambda n: 1, TLPMX_getRsrcName=lambda s: 'x',
+                              TLPMX_getRsrcInfo=lambda s: (1, 'm', 's', 'S', 1, 1),
+                              TLPMX_init=lambda s: 0, TLPMX_getSensorInfo=None,
+                              TLPMX_close=lambda s: 0)
+        hw = em._read_optional_hw(lib, 'TLPMX_', 7)
+        wl_call = [c for c in calls if c[0] == 'getWavelength'][0]
+        self.assertEqual(wl_call[1][0].value, 7)                # session
+        self.assertEqual(wl_call[1][1].value, 0)                # attribute
+        self.assertEqual(len(wl_call[1]), 4)                    # session, attr, ref, channel
+        self.assertFalse(isinstance(wl_call[1][2], (int, float)))  # 第 3 参是指针 ref double
+        self.assertEqual(wl_call[1][3].value, 1)                 # channel 最后
+
+    def test_tlpm_get_signatures_without_channel(self):
+        lib = self._fake_lib()
+        funcs = em._session_resolve_funcs(lib, 'TLPM_')
+        for name in ('getWavelength', 'getEnergyRange', 'getPowerRange', 'getPeakThreshold'):
+            self.assertEqual(len(funcs[name].argtypes), 3, name)
+        self.assertEqual(len(funcs['getPowerAutorange'].argtypes), 2)
+
+    @staticmethod
+    def _fake_lib():
+        funcs = {}
+        for name in ('findRsrc', 'getRsrcName', 'getRsrcInfo', 'init', 'getSensorInfo', 'close',
+                     'getWavelength', 'getEnergyRange', 'getPowerRange', 'getPowerAutorange',
+                     'getPowerAutoRange', 'getPeakThreshold', 'setWavelength', 'setEnergyRange',
+                     'setPowerRange', 'setPowerAutoRange', 'setPowerAutorange', 'setPeakThreshold',
+                     'measEnergy', 'measPower', 'setTimeoutValue', 'setAvgTime', 'getAvgTime',
+                     'setAvgCnt', 'getAvgCnt'):
+            funcs['TLPMX_' + name] = MagicMock()
+            funcs['TLPM_' + name] = MagicMock()
+        return SimpleNamespace(**funcs)
+
+
+class SessionSetParamsDispatchTests(unittest.TestCase):
+    """暴露真实调用参数与驱动负返回：TLPMX_ 带 channel=1、TLPM_ 无 channel、负值报错且不污染 applied。"""
+
+    def _funcs(self, atoms, ret=0):
+        funcs = {}
+        for name in ('setWavelength', 'setEnergyRange', 'setPowerRange', 'setPowerAutorange',
+                     'setAvgTime', 'setAvgCnt'):
+            m = MagicMock()
+            m.argtypes = [object] * atoms
+            m.return_value = ret
+            funcs[name] = m
+        return funcs
+
+    def test_tlpmx_set_calls_carry_channel_one(self):
+        funcs = self._funcs(3)
+        resp = em._session_set_params(funcs, 7, {'wavelength_nm': 532, 'range_value': 0.002,
+                                                'avg_count': 5}, 'TLPMX_')
+        self.assertTrue(resp['ok'])
+        wl_args = funcs['setWavelength'].call_args[0]
+        self.assertEqual(wl_args[0], 7)
+        self.assertEqual(wl_args[1].value, 532.0)
+        self.assertEqual(wl_args[2].value, 1)  # TLPM_DEFAULT_CHANNEL
+        er_args = funcs['setEnergyRange'].call_args[0]
+        self.assertEqual(er_args[0], 7)
+        self.assertEqual(er_args[1].value, 0.002)
+        self.assertEqual(er_args[2].value, 1)
+        ac_args = funcs['setAvgCnt'].call_args[0]
+        self.assertEqual(ac_args[0], 7)
+        self.assertEqual(ac_args[1].value, 5)
+        self.assertEqual(ac_args[2].value, 1)
+        self.assertEqual(resp['data'], {'wavelength_nm': 532, 'range_value': 0.002, 'avg_count': 5})
+
+    def test_tlpm_set_calls_without_channel(self):
+        funcs = self._funcs(2)
+        resp = em._session_set_params(funcs, 7, {'wavelength_nm': 532}, 'TLPM_')
+        self.assertTrue(resp['ok'])
+        wl_args = funcs['setWavelength'].call_args[0]
+        self.assertEqual(wl_args[0], 7)
+        self.assertEqual(wl_args[1].value, 532.0)
+        self.assertEqual(len(wl_args), 2)  # TLPM_ 无 channel
+
+    def test_driver_negative_returns_surface_and_do_not_pollute(self):
+        funcs = self._funcs(3, ret=-5)
+        resp = em._session_set_params(funcs, 7, {'wavelength_nm': 532}, 'TLPMX_')
+        self.assertFalse(resp['ok'])
+        self.assertIn('设置波长失败', resp['error'])
+        wl_args = funcs['setWavelength'].call_args[0]
+        self.assertEqual(wl_args[0], 7)
+        self.assertEqual(wl_args[1].value, 532.0)
+        self.assertEqual(wl_args[2].value, 1)
+        # 失败键不进 applied；后续键不再下发
+        funcs['setAvgCnt'].assert_not_called()
+
+    def test_partial_success_keeps_only_confirmed_keys(self):
+        funcs = self._funcs(3)
+        funcs['setEnergyRange'].return_value = -3
+        resp = em._session_set_params(funcs, 7, {'wavelength_nm': 532, 'range_value': 0.002}, 'TLPMX_')
+        self.assertFalse(resp['ok'])
+        self.assertIn('设置能量量程失败', resp['error'])
 
 
 class ProbeStateTests(unittest.TestCase):
@@ -762,6 +942,51 @@ class EnergyMeterManagerTests(unittest.TestCase):
         self.assertEqual(status['trigger_threshold'], 5.0)
         pushed = [args for cmd, args in client.calls if cmd == 'set_params']
         self.assertTrue(any('wavelength_nm' in a for a in pushed))
+        manager.stop()
+
+    def test_update_params_rejects_wavelength_out_of_range(self):
+        manager, client = self._manager(pulses=[])
+        manager.start()
+        manager.wavelength_min_nm = 400
+        manager.wavelength_max_nm = 1100
+        with self.assertRaises(em.EnergyMeterError):
+            manager.update_params(wavelength_nm=300)
+        with self.assertRaises(em.EnergyMeterError):
+            manager.update_params(wavelength_nm=1200)
+        manager.update_params(wavelength_nm=635)
+        self.assertEqual(manager.status()['wavelength_nm'], 635)
+        manager.stop()
+
+    def test_set_params_failure_keeps_effective_state(self):
+        class PartialClient:
+            def start(self):
+                return {}
+            def request(self, cmd, args=None, timeout=None):
+                if cmd == 'set_params':
+                    return {'wavelength_nm': args['wavelength_nm']}  # 量程未被驱动确认
+                return {}
+        manager = em.EnergyMeterManager(client_factory=lambda dll, arch: PartialClient())
+        manager.start()
+        manager.update_params(wavelength_nm=532, range_value=0.01)
+        self.assertEqual(manager.wavelength_nm, 532)   # 确认的键生效
+        self.assertEqual(manager.range_value, 'auto')  # 未确认不污染
+        manager.stop()
+
+    def test_start_stores_hardware_wavelength_range(self):
+        manager = em.EnergyMeterManager(
+            client_factory=lambda dll, arch: em.MockEnergyMeterClient(
+                pulses=[], open_info={'hardware': {'wavelength_nm': 635.0,
+                                                   'wavelength_min_nm': 400.0,
+                                                   'wavelength_max_nm': 1100.0}}))
+        manager.start()
+        self.assertEqual(manager.wavelength_min_nm, 400.0)
+        self.assertEqual(manager.wavelength_max_nm, 1100.0)
+        with self.assertRaises(em.EnergyMeterError):
+            manager.update_params(wavelength_nm=300)
+        with self.assertRaises(em.EnergyMeterError):
+            manager.start(wavelength_nm=1200)
+        manager.start(wavelength_nm=532)
+        self.assertEqual(manager.status()['wavelength_nm'], 532)
         manager.stop()
 
     def test_avg_time_and_count_validation_and_push(self):

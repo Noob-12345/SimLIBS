@@ -10,6 +10,7 @@ import { envSetup, installEnvironmentSetup, uninstallEnvironmentSetup } from './
 import SinglePage from './pages/SinglePage.vue'
 import ExperimentPage from './pages/ExperimentPage.vue'
 import SpectrumBrowserPage from './pages/SpectrumBrowserPage.vue'
+import LiveSpectrumBrowser from './components/LiveSpectrumBrowser.vue'
 import BatchPage from './pages/BatchPage.vue'
 import ScanPage from './pages/ScanPage.vue'
 import JobsPage from './pages/JobsPage.vue'
@@ -17,6 +18,7 @@ import SettingsPage from './pages/SettingsPage.vue'
 import AdvancedPage from './pages/AdvancedPage.vue'
 import LinksPage from './pages/LinksPage.vue'
 import { disposeTimers, page, tasks, refreshTasks } from './lib/workbench'
+import { spectrumBrowserSource } from './lib/workbench'
 import { operations, runningOperations } from './lib/operationStatus'
 import { appearancePhase, disposePreferences, nativeThemeError, preferences, resetUiZoom, setPalette, setThemeMode, stepUiZoom, zoomHud } from './lib/preferences'
 import { connectBackend, service } from './lib/backend'
@@ -79,6 +81,10 @@ const taskStatus = computed(() => {
   return { status: target.state, count: 0, icon: target.icon, targetPage: target.targetPage, label: target.label + '；' + target.text + '，前往' + (target.targetPage === 'spectrum-browser' ? '光谱浏览' : pages.find(item => item.id === target.targetPage)!.label) }
 })
 function goToTask() { if (taskStatus.value) page.value = taskStatus.value.targetPage }
+function navigate(id: Page) {
+  spectrumBrowserSource.value = id === 'spectrum-browser' ? 'manual' : null
+  page.value = id
+}
 const repositoryUrl = 'https://github.com/Noob-12345/SimLIBS'
 const repositoryOpening = ref(false), repositoryError = ref('')
 async function openRepository() {
@@ -106,14 +112,14 @@ onUnmounted(() => { if (autoOnboardingTimer) clearTimeout(autoOnboardingTimer); 
     <aside class="sidebar">
       <div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><path d="M3 26h6l3-12 4 17 5-26 4 21h8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" /></svg><div><strong>SimLIBS</strong><small>光谱工作台</small></div></div>
       <div class="sidebar-caption">SCNU</div>
-      <nav aria-label="主导航"><template v-for="item in pages" :key="item.id"><div v-if="item.id === 'links'" class="sidebar-caption nav-group-caption">管理与设置</div><button :data-onboarding="'nav-' + item.id" :class="['nav-item', { active: page === item.id, 'is-onboarding-highlight': onboarding.open && onboarding.activeTarget === item.id }]" :aria-label="item.label" :aria-current="page === item.id ? 'page' : undefined" :title="item.label" @click="page = item.id"><AppIcon :name="item.id" class="nav-symbol" :size="19" /><span class="nav-text">{{ item.label }}</span><AppIcon v-if="page === item.id" name="chevron" class="nav-arrow" :size="14" /></button></template></nav>
+      <nav aria-label="主导航"><template v-for="item in pages" :key="item.id"><div v-if="item.id === 'links'" class="sidebar-caption nav-group-caption">管理与设置</div><button :data-onboarding="'nav-' + item.id" :class="['nav-item', { active: page === item.id, 'is-onboarding-highlight': onboarding.open && onboarding.activeTarget === item.id }]" :aria-label="item.label" :aria-current="page === item.id ? 'page' : undefined" :title="item.label" @click="navigate(item.id)"><AppIcon :name="item.id" class="nav-symbol" :size="19" /><span class="nav-text">{{ item.label }}</span><AppIcon v-if="page === item.id" name="chevron" class="nav-arrow" :size="14" /></button></template></nav>
       <div data-onboarding="runtime" :class="{ 'is-onboarding-highlight': onboarding.open && onboarding.activeTarget === 'runtime' }"><RuntimeStatus /></div>
     </aside>
     <main class="main-shell">
       <header class="topbar"><h1 class="topbar-title"><span class="topbar-context">工作空间 <span aria-hidden="true">/</span></span><span class="topbar-current">{{ current.label }}</span></h1><div><div class="topbar-actions"><button v-if="taskStatus" type="button" :class="['icon-btn', 'task-status-button', 'task-status-' + taskStatus.status]" :title="taskStatus.label" :aria-label="taskStatus.label" @click="goToTask"><AppIcon :name="taskStatus.icon" :size="18" /><span v-if="taskStatus.count > 1" class="task-status-count" aria-hidden="true">{{ taskStatus.count > 99 ? '99+' : taskStatus.count }}</span></button><ThemeMenu :mode="preferences.mode" :palette="preferences.palette" @select="setThemeMode" @palette="setPalette" /><div class="repository-control"><button type="button" class="icon-btn theme-trigger" aria-label="打开 GitHub 项目" title="GitHub 项目" :disabled="repositoryOpening" @click="openRepository"><AppIcon name="github" :size="18" /></button><p v-if="repositoryError" class="repository-feedback" role="status">{{ repositoryError }}</p></div></div></div></header>
       <div class="workspace"><p v-if="service.error" class="error-text" role="alert">{{ service.error }}</p><p v-if="nativeThemeError" class="error-text" role="alert">{{ nativeThemeError }}</p>
         <EnvironmentSetup v-if="isTauri()" />
-        <Transition name="page" mode="out-in"><ExperimentPage v-if="page === 'experiment'" /><SpectrumBrowserPage v-else-if="page === 'spectrum-browser'" /><SinglePage v-else-if="page === 'single'" /><BatchPage v-else-if="page === 'batch'" /><ScanPage v-else-if="page === 'scan'" /><AdvancedPage v-else-if="page === 'advanced'" /><LinksPage v-else-if="page === 'links'" /><JobsPage v-else-if="page === 'jobs'" /><SettingsPage v-else /></Transition>
+        <Transition name="page" mode="out-in"><ExperimentPage v-if="page === 'experiment'" /><LiveSpectrumBrowser v-else-if="page === 'spectrum-browser' && spectrumBrowserSource === 'workbench'" /><SpectrumBrowserPage v-else-if="page === 'spectrum-browser'" /><SinglePage v-else-if="page === 'single'" /><BatchPage v-else-if="page === 'batch'" /><ScanPage v-else-if="page === 'scan'" /><AdvancedPage v-else-if="page === 'advanced'" /><LinksPage v-else-if="page === 'links'" /><JobsPage v-else-if="page === 'jobs'" /><SettingsPage v-else /></Transition>
       </div>
     </main>
   </div>

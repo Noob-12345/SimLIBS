@@ -637,6 +637,19 @@ class SpectrometerSessionClient:
     def stop_scan(self):
         return self._request('stop_scan')
 
+    def capture_dark(self, integration_time_ms=1.05, averages=1):
+        return self._request('capture_dark', {
+            'integration_time_ms': integration_time_ms, 'averages': averages,
+        })
+
+    def read_latest(self):
+        return self._request('read_latest')
+
+    def set_trigger(self, trigger_source='external', trigger_edge='rising'):
+        return self._request('set_trigger', {
+            'trigger_source': trigger_source, 'trigger_edge': trigger_edge,
+        })
+
     def disconnect(self):
         try:
             return self._request('disconnect')
@@ -733,6 +746,22 @@ class MockSpectrometerClient:
         self._stopped = True
         return {'stopped': True}
 
+    def capture_dark(self, integration_time_ms=1.05, averages=1):
+        peak = 300.0
+        return {'dark': True, 'intensities': [
+            max(0.0, peak * math.exp(-((w - 632.8) / 40.0) ** 2)) + 50.0
+            for w in self.wavelengths
+        ]}
+
+    def read_latest(self):
+        if self._frames == 0:
+            return {'ready': False}
+        peak = 300.0 + 20.0 * (self._frames % 7)
+        return {'ready': True, 'source': 'latest', 'intensities': [
+            max(0.0, peak * math.exp(-((w - 632.8) / 40.0) ** 2)) + 50.0
+            for w in self.wavelengths
+        ], 'timestamp_label': self._frames }
+
     def disconnect(self):
         self._stopped = True
         return {'disconnected': True}
@@ -782,6 +811,7 @@ class SpectrometerManager:
         self._dark_intensities = None
         self.has_dark = False
         self.dark_captured_at = None
+        self._latest_frame = None
 
     # ---- 客户端 ----
 
@@ -814,11 +844,9 @@ class SpectrometerManager:
         if not self.connected:
             self.connect()
         client = self._client
-        client.start_scan(integration_time_ms=integration_time_ms, averages=averages,
-                          trigger_mode='software')
-        data = client.poll_scan()
-        if not data.get('ready'):
-            raise SpectrometerError('暗谱采集失败：设备未在超时内返回数据')
+        data = client.capture_dark(integration_time_ms=integration_time_ms, averages=averages)
+        if not data or not data.get('dark'):
+            raise SpectrometerError('暗谱采集失败：设备未返回数据')
         self._dark_intensities = list(data.get('intensities') or [])
         with self._lock:
             self.has_dark = True
@@ -863,6 +891,7 @@ class SpectrometerManager:
             self.subtract_dark = bool(subtract_dark)
             self.acquiring = True
             self.frames_acquired = 0
+            self._latest_frame = None
             self.last_error = None
         self._thread = threading.Thread(target=self._acquire_loop, daemon=True,
                                        name='spec-acquire')
@@ -885,6 +914,13 @@ class SpectrometerManager:
                         break
                     if self.mode == 'time-series' and self.frames_acquired >= self.frame_count:
                         break
+                    # 连续/LIBS/时序：单发驱动每次 start_scan 只启动一次扫描，
+                    # 取到一帧后重新武装下一帧，确保连续模式能拿到第二帧及后续帧。
+                    if self.mode in ('continuous', 'libs', 'time-series'):
+                        client.start_scan(
+                            integration_time_ms=self.integration_time_ms, averages=self.averages,
+                            trigger_mode=self.trigger_mode, trigger_edge=self.trigger_edge,
+                            delay_us=self.delay_us)
                 if self.interval_ms > 0 and self.mode in ('time-series', 'continuous', 'libs'):
                     self._sleep_interruptible(self.interval_ms)
         except Exception as exc:
@@ -905,6 +941,7 @@ class SpectrometerManager:
             return
         with self._lock:
             raw = [float(v) for v in intensities]
+            self._latest_frame = list(raw)
             if self.subtract_dark and self._dark_intensities is not None \
                     and len(self._dark_intensities) == len(raw):
                 displayed = [max(0.0, a - b) for a, b in zip(raw, self._dark_intensities)]
@@ -951,6 +988,19 @@ class SpectrometerManager:
 
     # ---- 送入浏览器 ----
 
+    def read_latest(self):
+        """返回最近一次采集的原始帧（无需等待新帧）；无帧返回 None。"""
+        client = self._client
+        if client is None or not self.connected:
+            return None
+        try:
+            data = client.read_latest()
+        except Exception:
+            return None
+        if not data or not data.get('ready'):
+            return None
+        return data
+
     def send_to_browser(self, browser_store, name=None):
         with self._lock:
             wavelengths = list(self.wavelengths)
@@ -980,6 +1030,7 @@ class SpectrometerManager:
                 'wavelength_min_nm': self.wavelengths[0] if self.wavelengths else None,
                 'wavelength_max_nm': self.wavelengths[-1] if self.wavelengths else None,
                 'has_dark': self.has_dark,
+                'has_latest_frame': self._latest_frame is not None,
                 'dark_captured_at': self.dark_captured_at,
                 'mode': self.mode,
                 'integration_time_ms': self.integration_time_ms,

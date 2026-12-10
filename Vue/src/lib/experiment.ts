@@ -31,6 +31,8 @@ export interface StageStatus {
   soft_limit_message?: string | null
   script_running: boolean
   script_paused?: boolean
+  /** 程序停止后需先双轴回零才能再次执行（后端门禁） */
+  require_home?: boolean
   limits_enabled: boolean
   travel_limits: StageTravelLimits
   calibrating: boolean
@@ -53,6 +55,8 @@ export const state = reactive({
   ioBits16: Array(16).fill(0) as number[],
   scriptRunning: false,
   scriptPaused: false,
+  // 程序停止后需先双轴回零才能再次执行（后端门禁状态）
+  requireHome: false,
   limitsEnabled: true,
   // 默认记住实测物理极限的 40×40 mm 安全软限位（后端真实状态推来后以真实值为准）。
   travelLimits: { calibrated: true, x_min: 0, x_max: 40, y_min: 0, y_max: 40, calibrated_at: null } as StageTravelLimits,
@@ -120,6 +124,7 @@ function applyStatus(status: StageStatus) {
   const prevRunning = state.scriptRunning
   state.scriptRunning = status.script_running
   state.scriptPaused = Boolean(status.script_paused)
+  state.requireHome = status.require_home === true
   state.limitsEnabled = status.limits_enabled
   state.travelLimits = status.travel_limits ?? state.travelLimits
   state.calibrating = Boolean(status.calibrating)

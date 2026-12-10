@@ -35,6 +35,9 @@ stdin/stdout 均为 UTF-8 **JSON Lines**（每行一个 JSON 对象），支持�
 | connect | serial_number? | AVS_Init + 枚举 + AVS_Activate + 读取波长轴 |
 | start_scan | integration_time_ms, averages, trigger_mode, trigger_edge, delay_us | AVS_PrepareMeasure（41 字节配置）+ AVS_Measure（非阻塞） |
 | poll_scan | — | AVS_PollScan + AVS_GetScopeData；未就绪返回 {"ready":false} |
+| read_latest | — | 返回最近一次采集的 scope 缓存 {"ready":true,"source":"latest","intensities":[…]}；无缓存返回 {"ready":false} |
+| set_trigger | trigger_source(external/internal), trigger_edge(rising/falling) | 切换触发源（采集间隙调用，不重启采集） |
+| capture_dark | integration_time_ms, averages | 强制软件内触发单次采集，返回暗谱计数 {"dark":true,"intensities":[…]} |
 | stop_scan | — | AVS_StopMeasure，随时可发（绝不阻塞） |
 | disconnect | — | AVS_StopMeasure + AVS_Deactivate + AVS_Done |
 
@@ -43,6 +46,11 @@ stdin/stdout 均为 UTF-8 **JSON Lines**（每行一个 JSON 对象），支持�
 - **非阻塞三命令模式**：start_scan 立即返回，Python 端轮询 poll_scan，
   需要停止时随时插入 stop_scan——旧版「start→阻塞读→stop」协议在硬件
   未连接时会死锁 stdin，已废弃。
+- **触发源一致设置**：start_scan 同时设置 m_Trigger_Mode 与 m_Trigger_Source
+  （软件触发：Mode=0/Source=internal；硬件触发：Mode=1/Source=external），
+  避免硬件触发时采集不启动；采集间隙可用 set_trigger 切换。
+- **缓存最近帧**：poll_scan 成功时缓存 scope 数据，read_latest 供实时浏览页
+  立即展示最近已采到的光谱（无需等待新帧）。
 - 每个响应带 id（请求 id 原样回显）与 ok 标志，失败时 ok:false +
   error 中文描述。
 - 进程不主动退出；stdin EOF（Python 关闭管道）即结束，

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, useId, watch } from 'vue'
 import {
   state,
   initStage,
@@ -27,6 +27,13 @@ defineProps<{ hideMessages?: boolean; compactWorkbench?: boolean }>()
 
 // 需要控制卡连接的操作在未初始化时禁用，避免误点报未初始化。
 const needsConnection = computed(() => !state.initialized)
+// 按钮悬停提示的无障碍说明 id（sr-only 文本与 aria-describedby 配对）
+const controlHelpIds = {
+  exec: useId(),
+  resume: useId(),
+  stop: useId(),
+  home: useId(),
+}
 const ioTitle = computed(() => state.ioBits.map((bit, index) => 'IO' + (index + 1) + ':' + bit).join(' '))
 const isMoving = computed(() => state.xState === 1 || state.yState === 1)
 
@@ -147,12 +154,6 @@ function scriptViolationMessage(curX: number, curY: number, targetText: string):
   return '当前位置 (X ' + formatNumber(curX) + ', Y ' + formatNumber(curY)
     + ') mm，执行本程序将到达 ' + targetText + '，请先双轴回零或调小行程'
 }
-
-// 计划/自定义脚本从当前实时硬件位置执行的超界提示（无论空闲还是暂停态都校验）。
-const trajectoryViolation = computed<string | null>(() => {
-  if (!customScript.value && patternScript.value.error) return patternScript.value.error
-  return checkScriptBounds(state.scriptText, state.xPos, state.yPos)
-})
 
 // 实时位置超界（屏幕亮点转红提示）
 const liveOutOfRange = computed(() => {
@@ -404,7 +405,7 @@ const boundsLabelMax = computed(() => {
 })
 const boundsLabelMin = computed(() => '0, 0')
 // 边界框或轨迹/手动目标超界时变红预警
-const boundsViolation = computed(() => Boolean(trajectoryViolation.value || manualViolation.value))
+const boundsViolation = computed(() => Boolean(manualViolation.value))
 
 const screenRange = computed(() => trajectory.value.range)
 
@@ -585,7 +586,6 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
       :calibrating="state.calibrating"
       :calibration-stage="state.calibrationStage || ''"
       :bounds-violation="boundsViolation"
-      :trajectory-violation="!!trajectoryViolation"
       :live-out-of-range="liveOutOfRange"
       :compact="compactWorkbench"
     />
@@ -627,7 +627,6 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
     </div>
 
     <!-- 第 3 层：左参数 + 右实体按键 -->
-    <p v-if="trajectoryViolation" class="limit-violation" role="alert">{{ trajectoryViolation }}</p>
     <div class="console-controls">
       <StageTrajectoryControls
         :patterns="STAGE_PATTERNS"
@@ -650,18 +649,33 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
       />
 
       <div class="console-keys">
-        <button type="button" class="console-key is-run" :disabled="state.scriptRunning || state.busy || needsConnection || state.calibrating || !!trajectoryViolation" @click="onExec">
+        <!-- 执行程序：置灰（待回零）时由可悬停/可聚焦包裹元素说明，不依赖 disabled 按钮自身 title -->
+        <span class="exec-gate" :class="{ 'is-blocked': state.requireHome }" tabindex="0" role="button"
+          :title="state.requireHome ? '程序已停止：需先双轴回零，才能执行程序' : '启动后按脚本逐点运动'"
+          :aria-describedby="controlHelpIds.exec">
+          <button type="button" class="console-key is-run"
+            :disabled="state.scriptRunning || state.busy || needsConnection || state.calibrating || state.requireHome"
+            @click="onExec">
           执行程序
         </button>
-        <button type="button" class="console-key is-stop" @click="onStop">
+        </span>
+        <span :id="controlHelpIds.exec" class="sr-only">启动后按脚本逐点运动；程序停止后需先双轴回零才能再次执行</span>
+        <button type="button" class="console-key is-stop" :title="'立即中断当前运动与脚本执行；之后需双轴回零才能执行新程序'"
+          :aria-describedby="controlHelpIds.stop" @click="onStop">
           终止程序
         </button>
-        <button type="button" class="console-key is-resume" :disabled="!state.scriptPaused || state.scriptRunning || state.busy || needsConnection || state.calibrating" @click="onResume">
+        <span :id="controlHelpIds.stop" class="sr-only">立即中断当前运动与脚本执行；之后需双轴回零才能执行新程序</span>
+        <button type="button" class="console-key is-resume" :disabled="!state.scriptPaused || state.scriptRunning || state.busy || needsConnection || state.calibrating"
+          :title="'从上次停止的断点继续执行原程序（无需回零）'"
+          :aria-describedby="controlHelpIds.resume" @click="onResume">
           继续运行
         </button>
-        <button type="button" class="console-key is-estop" @click="onStop">
+        <span :id="controlHelpIds.resume" class="sr-only">从上次停止的断点继续执行原程序（无需回零）</span>
+        <button type="button" class="console-key is-estop" :title="'立即急停并中断当前运动与脚本执行'"
+          :aria-describedby="controlHelpIds.home" @click="onStop">
           急停
         </button>
+        <span :id="controlHelpIds.home" class="sr-only">立即急停并中断当前运动与脚本执行</span>
       </div>
     </div>
 
@@ -769,6 +783,10 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 /* 第 3 层：左参数 + 右实体键 */
 .console-controls { display: grid; grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr); gap: 10px; align-items: stretch }
 .console-keys { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0 }
+/* 程序停止待双轴回零提示 */
+/* 执行程序置灰包裹：待回零时可悬停/可聚焦说明 */
+.exec-gate { display: inline-flex; min-width: 0 }
+.exec-gate.is-blocked { cursor: help }
 .console-key { position: relative; display: flex; align-items: center; justify-content: center; min-width: 0; min-height: 44px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-weight: 600; line-height: 1.2; white-space: nowrap; cursor: pointer; box-shadow: 0 2px 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 1px 3px #00000018; transition: transform .07s ease, box-shadow .07s ease, background .15s ease }
 .console-key:active:not(:disabled) { transform: translateY(2px); box-shadow: 0 0 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 0 0 #0000 }
 .console-key:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px }

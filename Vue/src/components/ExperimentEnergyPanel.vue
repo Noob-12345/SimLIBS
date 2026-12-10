@@ -214,6 +214,19 @@ const wavelengthHint = computed(() => {
   return ''
 })
 
+// 自由输入校验：超出探头波长范围时拒绝下发并提示（后端 setWavelength 同样会拒绝）
+const wavelengthError = ref('')
+const effectiveWavelength = computed(() => {
+  const wl = parseNumber(wavelength.value)
+  const min = presets.value?.wavelength_min_nm
+  const max = presets.value?.wavelength_max_nm
+  if (wl == null) return null
+  if (min != null && max != null && (wl < min || wl > max)) {
+    return null
+  }
+  return wl
+})
+
 // ---- 按钮状态 ----
 const canStart = computed(() => !energyState.monitoring && !energyState.busy && state.value !== 'error' && state.value !== 'warning')
 const canPause = computed(() => energyState.monitoring && !energyState.busy)
@@ -226,7 +239,7 @@ const startLabel = computed(() => isPaused.value ? '继续监控' : '开始监�
 // ---- 参数下发 ----
 async function pushParams() {
   const params: { wavelength_nm?: number | null; range_value?: string | number | null; trigger_threshold?: number | null; avg_time_ms?: number | null; avg_count?: number | null } = {}
-  const wl = parseNumber(wavelength.value)
+  const wl = effectiveWavelength.value
   if (wl != null) params.wavelength_nm = wl
   if (range.value && range.value !== 'auto') {
     const rv = parseNumber(range.value)
@@ -254,7 +267,18 @@ function parseThreshold(raw: string): number | null {
   return Number.isFinite(n) ? n : null
 }
 
-function onWavelengthBlur() { userModified.value.wavelength = true; if (energyState.connected) void pushParams() }
+function onWavelengthBlur() {
+  userModified.value.wavelength = true
+  const wl = parseNumber(wavelength.value)
+  const min = presets.value?.wavelength_min_nm
+  const max = presets.value?.wavelength_max_nm
+  if (wl != null && min != null && max != null && (wl < min || wl > max)) {
+    wavelengthError.value = `波长 ${wl} nm 超出探头范围 ${min}–${max} nm，已忽略该输入`
+    return
+  }
+  wavelengthError.value = ''
+  if (energyState.connected) void pushParams()
+}
 function onRangeChange() { userModified.value.range = true; if (energyState.connected) void pushParams() }
 function onThresholdBlur() { userModified.value.threshold = true; if (energyState.connected) void pushParams() }
 function onAvgTimeBlur() { userModified.value.avgTime = true; if (energyState.connected) void pushParams() }
@@ -262,8 +286,13 @@ function onAvgCountBlur() { userModified.value.avgCount = true; if (energyState.
 
 async function onStart() {
   userModified.value = { wavelength: false, range: false, threshold: false, avgTime: false, avgCount: false }
+  if (wavelength.value.trim() !== '' && effectiveWavelength.value == null) {
+    wavelengthError.value = '波长超出探头范围，已忽略；请调整波长或更换探头'
+  } else {
+    wavelengthError.value = ''
+  }
   const options: { wavelength_nm?: number; range_value?: string | number; trigger_threshold?: number; mode?: 'energy' | 'power'; avg_time_ms?: number; avg_count?: number } = {}
-  const wl = parseNumber(wavelength.value)
+  const wl = effectiveWavelength.value
   if (wl != null) options.wavelength_nm = wl
   if (range.value && range.value !== 'auto') {
     const rv = parseNumber(range.value)
@@ -364,7 +393,7 @@ onBeforeUnmount(() => { disposeEnergyStream() })
         </div>
         <div class="energy-fields">
           <label class="ctl">波长 (nm)
-            <input v-model="wavelength" type="text" inputmode="decimal" list="wavelength-options" aria-label="波长" @blur="onWavelengthBlur" @keyup.enter="onWavelengthBlur" />
+            <input v-model="wavelength" type="text" inputmode="decimal" list="wavelength-options" aria-label="波长" :class="{ 'is-error': wavelengthError }" @blur="onWavelengthBlur" @keyup.enter="onWavelengthBlur" />
             <datalist id="wavelength-options">
               <option v-for="w in wavelengthOptions" :key="w" :value="w">{{ w }} nm</option>
             </datalist>
@@ -388,7 +417,8 @@ onBeforeUnmount(() => { disposeEnergyStream() })
           </label>
         </div>
         <div class="energy-hint-line">
-          <span v-if="wavelengthHint">{{ wavelengthHint }}</span>
+          <span v-if="wavelengthError" class="hint-error">{{ wavelengthError }}</span>
+          <span v-else-if="wavelengthHint">{{ wavelengthHint }}</span>
           <span v-if="wavelengthHint && triggerRangeHint"> · </span>
           <span v-if="triggerRangeHint && triggerSupported">阈值范围 {{ triggerRangeHint }}</span>
           <span v-if="triggerRangeHint && !triggerSupported">当前探头不支持触发阈值</span>
@@ -443,6 +473,8 @@ onBeforeUnmount(() => { disposeEnergyStream() })
 .ctl input, .ctl select { width: 100%; min-width: 0; box-sizing: border-box; min-height: 32px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--text); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-size: var(--text-body) }
 .ctl.disabled { opacity: .5 }
 .energy-hint-line { display: flex; flex-wrap: wrap; gap: 2px; align-items: center; font-size: var(--text-aux); color: var(--muted); padding: 0 2px; opacity: .85 }
+.energy-hint-line .hint-error { color: var(--bad); opacity: 1; font-weight: 600 }
+.ctl input.is-error { border-color: color-mix(in srgb, var(--bad) 60%, var(--border)); background: color-mix(in srgb, var(--bad) 8%, var(--panel)) }
 .energy-trend { flex: 1 1 auto; min-height: 92px }
 .trend-grid { position: relative; height: 110px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background-color: var(--panel-soft); background-image: repeating-linear-gradient(to right, color-mix(in srgb, var(--border) 55%, transparent) 0 1px, transparent 1px 25%), repeating-linear-gradient(to bottom, color-mix(in srgb, var(--border) 55%, transparent) 0 1px, transparent 1px 25%) }
 .axis-y { position: absolute; top: 6px; left: 8px; font-size: var(--text-aux); color: var(--faint) }

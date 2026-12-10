@@ -34,6 +34,7 @@ export interface SpectrometerStatus {
   intensities: number[]
   last_acquired_at: number | null
   last_error: string | null
+  has_latest_frame?: boolean
 }
 
 export const specState = reactive({
@@ -64,6 +65,7 @@ export const specState = reactive({
   intensities: [] as number[],
   lastAcquiredAt: null as number | null,
   lastError: null as string | null,
+  hasLatestFrame: false,
   streamConnected: false,
   busy: false,
   notice: '',
@@ -99,11 +101,30 @@ function applyStatus(status: SpectrometerStatus | null | undefined) {
   if (Array.isArray(status.intensities)) specState.intensities = status.intensities
   specState.lastAcquiredAt = status.last_acquired_at
   specState.lastError = status.last_error
+  specState.hasLatestFrame = status.has_latest_frame === true
 }
 
 export async function refreshSpecStatus() {
   const status = await request<SpectrometerStatus>('/experiment/spectrometer/status')
   applyStatus(status)
+}
+
+export async function readLatestSpecFrame(): Promise<{ ready: boolean; intensities: number[]; source?: string } | null> {
+  try {
+    const data = await request<{ ready: boolean; intensities: number[]; source?: string }>('/experiment/spectrometer/latest')
+    if (data && data.ready) return data
+  } catch {
+    // 旧后端无 latest 端点时静默降级
+  }
+  return null
+}
+
+export async function loadLatestSpecFrame() {
+  const frame = await readLatestSpecFrame()
+  if (frame && Array.isArray(frame.intensities) && frame.intensities.length > 0) {
+    specState.intensities = frame.intensities
+    specState.hasLatestFrame = true
+  }
 }
 
 export async function ensureSpecConnected() {

@@ -94,6 +94,8 @@ namespace SimLIBS.StageBridge
         // ---- 回零执行状态 ----
         private Thread _homeThread;
         private CancellationTokenSource _homeCts;
+        private string _homeError;
+        private bool _homeCompleted;
 
         // ================= 换算与读取 =================
 
@@ -345,6 +347,8 @@ namespace SimLIBS.StageBridge
                     return "回零正在执行，请稍候再试";
                 }
                 _homeCts = new CancellationTokenSource();
+                _homeCompleted = false;
+                _homeError = null;
                 CancellationToken ct = _homeCts.Token;
                 _homeThread = new Thread(() =>
                 {
@@ -358,10 +362,20 @@ namespace SimLIBS.StageBridge
                         {
                             GoHomeY(ct);
                         }
+                        // 双轴回零全部成功完成（未被取消）才标记完成
+                        if (axis == "both" && !ct.IsCancellationRequested)
+                        {
+                            lock (_lock) { _homeCompleted = true; }
+                        }
                     }
                     catch (OperationCanceledException)
                     {
-                        // 回零被 Stop() 取消：正常结束
+                        // 回零被 Stop() 取消：正常结束，不标记完成
+                    }
+                    catch (Exception ex)
+                    {
+                        // 回零失败（如找不到负限位）：不标记完成，记录错误供状态查询
+                        lock (_lock) { _homeError = ex.Message; }
                     }
                 });
                 _homeThread.IsBackground = true;
@@ -1072,6 +1086,10 @@ namespace SimLIBS.StageBridge
             bool scriptRunning, scriptPaused;
             int scriptStep, scriptTotal;
             bool calibrating;
+            // 回零进行中标志（后台线程存活）：Python 侧据此判断双轴回零是否真正完成
+            bool homing = _homeThread != null && _homeThread.IsAlive;
+            string homeError;
+            bool homeCompleted;
             string calibrationStage, calibrationError;
             Dictionary<string, object> calibratedLimits;
             lock (_lock)
@@ -1085,6 +1103,8 @@ namespace SimLIBS.StageBridge
                 calibrationStage = _calibrationStage;
                 calibrationError = _calibrationError;
                 calibratedLimits = _calibratedLimits;
+                homeCompleted = _homeCompleted;
+                homeError = _homeError;
             }
             return new Dictionary<string, object>
             {
@@ -1099,6 +1119,9 @@ namespace SimLIBS.StageBridge
                 { "script_paused", scriptPaused },
                 { "script_step", scriptStep },
                 { "script_total", scriptTotal },
+                { "homing", homing },
+                { "home_completed", homeCompleted },
+                { "home_error", homeError },
                 { "calibrating", calibrating },
                 { "calibration_stage", calibrationStage },
                 { "calibration_error", calibrationError },

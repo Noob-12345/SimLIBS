@@ -111,6 +111,7 @@ class Bridge9030Client:
         self._pending = {}
         self._pending_lock = threading.Lock()
         self._reader = None
+        self._homing = False
 
     # ---- 进程生命周期 ----
 
@@ -228,7 +229,11 @@ class Bridge9030Client:
         return self._request('exit')
 
     def home(self, axis):
-        return self._request('home', {'axis': axis})
+        self._homing = True
+        try:
+            return self._request('home', {'axis': axis})
+        finally:
+            self._homing = False
 
     def zero(self, axis):
         return self._request('zero', {'axis': axis})
@@ -266,7 +271,9 @@ class Bridge9030Client:
             return {'ok': False, 'ignored': True}
 
     def read_status(self):
-        return self._request('status')
+        data = self._request('status') or {}
+        data.setdefault('homing', self._homing)
+        return data
 
     def close(self):
         """发送 exit 停机并回收进程；桥接进程 stdin EOF 时自身也会安全退出。"""
@@ -313,6 +320,9 @@ class MockStageClient:
         self._animator = None
         self._animator_stop = threading.Event()
         self._home_thread = None
+        self._homing = False
+        self._home_completed = False
+        self._home_done = {'x': False, 'y': False}
         # ---- 限位标定状态（与桥接 TurntableController 对齐） ----
         self._calibrating = False
         self._calibration_stage = ''
@@ -439,12 +449,29 @@ class MockStageClient:
         if axis not in ('x', 'y', 'both'):
             raise StageError('axis 必须为 x、y 或 both')
         names = ('x',) if axis == 'x' else (('y',) if axis == 'y' else ('x', 'y'))
+        with self._lock:
+            self._homing = True
+            self._script_stop.clear()
+            self._home_done = {name: False for name in names}
+            self._homing = True
+            self._home_completed = False
 
         def _run_home():
-            for name in names:
-                if self._script_stop.is_set():
-                    return
-                self._go_home(name)
+            try:
+                for name in names:
+                    if self._script_stop.is_set():
+                        return
+                    self._go_home(name)
+                    with self._lock:
+                        self._home_done[name] = True
+                with self._lock:
+                    # 双轴均回零完成才标记 home_completed（单轴/被中断不标记）
+                    if names == ['x', 'y']:
+                        self._homing = False
+                        self._home_completed = True
+            finally:
+                with self._lock:
+                    self._homing = False
 
         self._home_thread = threading.Thread(target=_run_home, daemon=True)
         self._home_thread.start()
@@ -454,9 +481,19 @@ class MockStageClient:
         if self._script_stop.is_set():
             return
         with self._lock:
+            # 回零加速（仅测试模拟：真实硬件速度由用户参数决定）
+            saved = dict(self._params)
+            self._params['x_speed'] = 120.0
+            self._params['y_speed'] = 120.0
             self._set_target(name, -60)
+        if self._script_stop.is_set():
+            with self._lock:
+                self._params = saved
+            return
         self._wait_settled(name)
         if self._script_stop.is_set():
+            with self._lock:
+                self._params = saved
             return
         with self._lock:
             if name == 'x':
@@ -467,12 +504,15 @@ class MockStageClient:
                 self._y_state = 1
         self._wait_settled(name)
         if self._script_stop.is_set():
+            with self._lock:
+                self._params = saved
             return
         with self._lock:
             if name == 'x':
                 self._x_pos, self._x_target, self._x_state = 0.0, 0.0, 0
             else:
                 self._y_pos, self._y_target, self._y_state = 0.0, 0.0, 0
+            self._params = saved
 
     def zero(self, axis):
         if axis not in ('x', 'y'):
@@ -721,6 +761,8 @@ class MockStageClient:
                 'script_paused': self._script_paused,
                 'script_step': self._resume_index,
                 'script_total': len(self._script_steps),
+                'homing': self._homing,
+                'home_completed': self._home_completed,
                 'limits_enabled': self._limits,
                 'calibrating': self._calibrating,
                 'calibration_stage': self._calibration_stage,
@@ -787,7 +829,9 @@ class StageManager:
         self._dll_path = None
         self._last_error = None
         self._travel_limits = dict(DEFAULT_TRAVEL_LIMITS)
+        self._require_home = False
         self._user_exited = False
+        self._home_seq = 0
         self._auto_init_attempted = False
         self._load_params()
 
@@ -886,6 +930,8 @@ class StageManager:
             return
         try:
             client.stop()
+            with self._lock:
+                self._require_home = True
         except StageError:
             pass
         with self._lock:
@@ -1034,10 +1080,58 @@ class StageManager:
         if not self._initialized:
             return
         self._client.stop()
+        # 停机后执行程序需先双轴回零：防止从中断点直接跑新程序造成坐标错位
+        with self._lock:
+            self._require_home = True
+            # 作废在途回零回调（序号递增），防止 stop 后旧回调解锁
+            self._home_seq += 1
 
     def home(self, axis):
         self._require_initialized()
-        self._client.home(axis)
+        with self._lock:
+            # 序号递增 + 捕获本次请求的客户端：换 client/stop 后旧回调作废
+            self._home_seq += 1
+            seq = self._home_seq
+            client = self._client
+        result = client.home(axis)
+        # 桥接回零失败（如「回零正在执行」）不解锁门禁
+        if isinstance(result, str) and result:
+            raise StageError(result)
+        thread = getattr(client, '_home_thread', None)
+        if thread is not None and thread.is_alive():
+            # 后台回零（mock）：线程结束后确认双轴均完成才解锁
+            def _clear_after_home():
+                thread.join(timeout=10.0)
+                with self._lock:
+                    home_done = dict(getattr(client, '_home_done', {}) or {})
+                self._finish_home(seq, axis, home_done.get('x') and home_done.get('y'))
+
+            threading.Thread(target=_clear_after_home, daemon=True).start()
+        else:
+            # 桥接非阻塞回零：轮询显式 homing/home_completed 直到真正完成
+            def _poll_after_home():
+                deadline = time.monotonic() + 30.0
+                completed = False
+                while time.monotonic() < deadline:
+                    try:
+                        status = client.read_status() or {}
+                    except StageError:
+                        break
+                    if not status.get('homing'):
+                        completed = bool(status.get('home_completed'))
+                        break
+                    time.sleep(0.05)
+                self._finish_home(seq, axis, completed)
+
+            threading.Thread(target=_poll_after_home, daemon=True).start()
+
+    def _finish_home(self, seq, axis, completed):
+        """回零真正完成后才解锁；仅双轴回零解锁；序号防旧回零完成误解锁。"""
+        with self._lock:
+            if self._home_seq != seq:
+                return
+            if axis == 'both' and completed:
+                self._require_home = False
 
     def zero(self, axis):
         if axis not in ('x', 'y'):
@@ -1089,6 +1183,10 @@ class StageManager:
         if not lines:
             raise StageError('脚本不能为空')
         self._require_initialized()
+        with self._lock:
+            require_home = self._require_home
+        if require_home:
+            raise StageError('程序已停止，请先双轴回零，再执行程序')
         self._validate_script_within_limits(lines)
         self._client.exec(list(lines))
 
@@ -1326,6 +1424,10 @@ class StageManager:
             'script_paused': data.get('script_paused', False),
             'script_step': data.get('script_step', 0),
             'script_total': data.get('script_total', 0),
+            'homing': bool(data.get('homing', False)),
+            'home_completed': bool(data.get('home_completed', False)),
+            'home_error': data.get('home_error') or '',
+            'require_home': self._require_home,
             'limits_enabled': data.get('limits_enabled', True),
             'params': params,
             'dll_path': dll_path,
@@ -1359,6 +1461,10 @@ class StageManager:
             'script_paused': False,
             'script_step': 0,
             'script_total': 0,
+            'homing': False,
+            'home_completed': False,
+            'home_error': '',
+            'require_home': self._require_home,
             'limits_enabled': True,
             'params': params,
             'dll_path': dll_path,

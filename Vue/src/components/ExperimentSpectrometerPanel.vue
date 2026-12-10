@@ -6,7 +6,7 @@ import {
 } from '../lib/experimentWatch'
 import {
   specState, ensureSpecConnected,
-  captureSpecDark, startSpecMeasure, stopSpecMeasure, disconnectSpec, sendSpecToBrowser,
+  captureSpecDark, startSpecMeasure, stopSpecMeasure, disconnectSpec, sendSpecToBrowser, loadLatestSpecFrame,
   type SpectrometerMode,
 } from '../lib/experimentSpectrometer'
 
@@ -122,6 +122,7 @@ watch(triggerEdge, () => { specState.triggerEdge = triggerEdgeValue.value })
 
 onMounted(() => {
   void ensureSpecConnected()
+  void loadLatestSpecFrame()
   void ensureWatchConnected()
 })
 
@@ -326,8 +327,8 @@ function onSendToBrowser() {
       </div>
 
       <div class="spec-canvas">
-        <span class="axis-y">强度 Intensity (counts)</span>
-        <span class="axis-x">波长 λ (nm)</span>
+        <span class="axis-y" title="强度 Intensity (counts)">计数</span>
+        <span class="axis-x" title="波长 λ (nm)">λ (nm)</span>
 
         <div v-if="specState.acquiring" class="acquiring-pill">{{ acquiringPillText }}</div>
 

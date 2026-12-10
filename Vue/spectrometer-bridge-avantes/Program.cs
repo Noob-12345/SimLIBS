@@ -116,6 +116,10 @@ namespace SimLIBS.AvantesBridge
             public string SerialNumber = "";
             public string UserName = "";
             public bool Measuring = false;
+            public byte TriggerSource = 0;          // 0=外部触发, 1=内部(软件触发)
+            public string TriggerEdge = "rising";  // rising / falling
+            public double[] LastScopeData;        // 最近一次采集的 scope 缓存（read_latest 用）
+            public uint LastTimeLabel;
 
         internal string HandleLine(string line)
         {
@@ -141,9 +145,21 @@ namespace SimLIBS.AvantesBridge
                     data = PollScan();
                     ok = data != null;
                     break;
+                case "read_latest":
+                    data = ReadLatest();
+                    ok = data != null;
+                    break;
+                case "set_trigger":
+                    data = SetTrigger(line);
+                    ok = data != null;
+                    break;
                 case "stop_scan":
                 case "stop":
                     data = StopScan();
+                    ok = data != null;
+                    break;
+                case "capture_dark":
+                    data = CaptureDark(line);
                     ok = data != null;
                     break;
                 case "disconnect":
@@ -251,35 +267,11 @@ namespace SimLIBS.AvantesBridge
         internal string StartScan(string line)
         {
             if (Handle < 0) return "{\"error\":\"未连接，请先 connect\"}";
-            double integrationTime = ParseDouble(ReadJsonValue(line, "integration_time_ms"), 1.05);
-            uint averages = Math.Max(1, ParseUint(ReadJsonValue(line, "averages"), 1));
-            string triggerMode = ReadJsonValue(line, "trigger_mode") ?? "software";
-            string triggerEdge = ReadJsonValue(line, "trigger_edge") ?? "rising";
-            double delayUs = ParseDouble(ReadJsonValue(line, "delay_us"), 0);
-            if (integrationTime <= 0) return "{\"error\":\"integration_time_ms 必须为正\"}";
-            if (delayUs < 0) return "{\"error\":\"delay_us 不能为负\"}";
-
-            var cfg = new MeasConfigType
-            {
-                m_StartPixel = 0,
-                m_StopPixel = NumPixels > 0 ? (ushort)(NumPixels - 1) : (ushort)0,
-                m_IntegrationTime = (float)integrationTime,
-                m_IntegrationDelay = (uint)Math.Round(delayUs * 48.0),
-                m_NrAverages = averages,
-                m_CorDynDark_Enable = 0,
-                m_CorDynDark_ForgetPercentage = 100,
-                m_SmoothPix = 0,
-                m_SmoothModel = 0,
-                m_SaturationDetection = 1,
-                m_Trigger_Mode = triggerMode == "hardware" ? (byte)1 : (byte)0,
-                m_Trigger_Source = 0,
-                m_Trigger_SourceType = triggerEdge == "falling" ? (byte)1 : (byte)0,
-                m_StrobeControl = 0,
-                m_LaserDelay = 0,
-                m_LaserWidth = 0,
-                m_LaserWaveLength = 0f,
-                m_StoreToRam = 0,
-            };
+            string triggerSourceRaw = ReadJsonValue(line, "trigger_source") ?? "";
+            TriggerSource = triggerSourceRaw == "internal" ? (byte)1 : (byte)0;
+            TriggerEdge = ReadJsonValue(line, "trigger_edge") ?? "rising";
+            var cfg = BuildConfig(line);
+            if (cfg == null) return "{\"error\":\"采集参数非法\"}";
             IntPtr pCfg = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(MeasConfigType)));
             try
             {
@@ -292,6 +284,98 @@ namespace SimLIBS.AvantesBridge
                 return "{\"started\":true}";
             }
             finally { Marshal.FreeHGlobal(pCfg); }
+        }
+
+        /// <summary>构建 41 字节采集配置（校验参数，非法返回 null）。触发源按 TriggerSource 一致设置。</summary>
+        internal MeasConfigType? BuildConfig(string line)
+        {
+            double integrationTime = ParseDouble(ReadJsonValue(line, "integration_time_ms"), 1.05);
+            uint averages = Math.Max(1, ParseUint(ReadJsonValue(line, "averages"), 1));
+            string triggerMode = ReadJsonValue(line, "trigger_mode") ?? "software";
+            string triggerEdge = TriggerEdge;
+            double delayUs = ParseDouble(ReadJsonValue(line, "delay_us"), 0);
+            if (integrationTime <= 0 || delayUs < 0) return null;
+            return new MeasConfigType
+            {
+                m_StartPixel = 0,
+                m_StopPixel = NumPixels > 0 ? (ushort)(NumPixels - 1) : (ushort)0,
+                m_IntegrationTime = (float)integrationTime,
+                m_IntegrationDelay = (uint)Math.Round(delayUs * 48.0),
+                m_NrAverages = averages,
+                m_CorDynDark_Enable = 0,
+                m_CorDynDark_ForgetPercentage = 100,
+                m_SmoothPix = 0,
+                m_SmoothModel = 0,
+                m_SaturationDetection = 1,
+                m_Trigger_Mode = triggerMode == "hardware" ? (byte)1 : (byte)0,
+                m_Trigger_Source = TriggerSource,
+                m_Trigger_SourceType = triggerEdge == "falling" ? (byte)1 : (byte)0,
+                m_StrobeControl = 0,
+                m_LaserDelay = 0,
+                m_LaserWidth = 0,
+                m_LaserWaveLength = 0f,
+                m_StoreToRam = 0,
+            };
+        }
+
+        /// <summary>暗谱：强制软件内触发单次采集，返回暗谱计数。</summary>
+        internal string CaptureDark(string line)
+        {
+            if (Handle < 0) return "{\"error\":\"未连接，请先 connect\"}";
+            string darkLine = line + ",\"trigger_mode\":\"software\",\"trigger_source\":\"internal\"";
+            var cfg = BuildConfig(darkLine);
+            if (cfg == null) return "{\"error\":\"暗谱采集参数非法\"}";
+            IntPtr pCfg = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(MeasConfigType)));
+            try
+            {
+                Marshal.StructureToPtr(cfg, pCfg, false);
+                int ret = PrepareMeasure(Handle, pCfg);
+                if (ret < 0) return "{\"error\":\"AVS_PrepareMeasure 返回 " + ret + "\"}";
+                ret = MeasureFn(Handle, IntPtr.Zero, 1);
+                if (ret < 0) return "{\"error\":\"AVS_Measure 返回 " + ret + "\"}";
+                string intensities = PollIntensities();
+                if (intensities == null) return "{\"error\":\"暗谱采集失败：设备未返回数据\"}";
+                return "{\"dark\":true,\"intensities\":[" + intensities + "]}";
+            }
+            finally { Marshal.FreeHGlobal(pCfg); }
+        }
+
+        /// <summary>读取最近一次采集的 scope 缓存（无需等待新帧）。</summary>
+        internal string ReadLatest()
+        {
+            if (Handle < 0) return "{\"error\":\"未连接\"}";
+            var data = LastScopeData;
+            if (data == null || data.Length == 0) return "{\"ready\":false}";
+            var sb = new StringBuilder();
+            for (int i = 0; i < data.Length; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(JsonNum(data[i]));
+            }
+            return "{\"ready\":true,\"source\":\"latest\",\"intensities\":[" + sb.ToString() + "],\"timestamp_label\":" + JsonNum(LastTimeLabel) + "}";
+        }
+
+        /// <summary>切换触发源（采集间隙调用，不重启采集）。</summary>
+        internal string SetTrigger(string line)
+        {
+            if (Handle < 0) return "{\"error\":\"未连接，请先 connect\"}";
+            string source = ReadJsonValue(line, "trigger_source") ?? "external";
+            string edge = ReadJsonValue(line, "trigger_edge") ?? TriggerEdge;
+            TriggerSource = source == "internal" ? (byte)1 : (byte)0;
+            TriggerEdge = edge;
+            return "{\"trigger_source\":\"" + (TriggerSource == 1 ? "internal" : "external") + "\",\"trigger_edge\":\"" + TriggerEdge + "\"}";
+        }
+
+        /// <summary>轮询一次并返回纯 intensities 数组字符串（未就绪返回 null）。</summary>
+        internal string PollIntensities()
+        {
+            string data = PollScan();
+            if (data == null) return null;
+            int idx = data.IndexOf("\"intensities\":[");
+            if (idx < 0) return null;
+            int end = data.IndexOf(']', idx);
+            if (end < 0) return null;
+            return data.Substring(idx + "\"intensities\":[".Length, end - idx - "\"intensities\":[".Length);
         }
 
         internal string PollScan()
@@ -308,6 +392,8 @@ namespace SimLIBS.AvantesBridge
                 if (ret < 0) return "{\"error\":\"AVS_GetScopeData 返回 " + ret + "\"}";
                 double[] data = new double[NumPixels];
                 if (NumPixels > 0) Marshal.Copy(pSpectrum, data, 0, NumPixels);
+                LastScopeData = data;
+                LastTimeLabel = timeLabel;
                 var sb = new StringBuilder();
                 for (int i = 0; i < data.Length; i++)
                 {
@@ -324,6 +410,7 @@ namespace SimLIBS.AvantesBridge
             if (Handle < 0) return "{\"stopped\":true}";
             try { StopMeasure(Handle); } catch { }
             Measuring = false;
+            LastScopeData = null;
             return "{\"stopped\":true}";
         }
 

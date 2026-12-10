@@ -60,6 +60,21 @@ namespace SimLIBS.EnergyMeterBridge
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int GetPeakThresholdDelegate(uint session, ushort attr, ref double value);
 
+        // TLPMX_ 导出带 channel 参数；TLPM_ 旧版无 channel
+        // 官方顺序：get*(session, attribute, ref value, channel)——channel 在指针之后
+        private delegate int GetDoubleAttrXDelegate(uint session, ushort attr, ref double value, ushort channel);
+        private delegate int GetShortAttrXDelegate(uint session, ref short value, ushort channel);
+        // TLPMX_ 写入带 channel（官方 TLPMX.py：setWavelength(session, double, channel)）；TLPM_ 旧版无 channel
+        private delegate int SetDoubleAttrXDelegate(uint session, double value, ushort channel);
+        private delegate int SetShortAttrXDelegate(uint session, short value, ushort channel);
+        // TLPMX_ meas/avg 读写带 channel；TLPM_ 旧版无 channel
+        private delegate int MeasEnergyXDelegate(uint session, ref double energy, ushort channel);
+        private delegate int MeasPowerXDelegate(uint session, ref double power, ushort channel);
+        private delegate int SetAvgTimeXDelegate(uint session, double avgTimeSec, ushort channel);
+        private delegate int GetAvgTimeXDelegate(uint session, ushort attr, ref double avgTimeSec, ushort channel);
+        private delegate int SetAvgCntXDelegate(uint session, short avgCount, ushort channel);
+        private delegate int GetAvgCntXDelegate(uint session, ref short avgCount, ushort channel);
+
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int SetWavelengthDelegate(uint session, double wavelength);
 
@@ -224,7 +239,8 @@ namespace SimLIBS.EnergyMeterBridge
             IntPtr p = GetProcAddress(hModule, plain);
             if (p == IntPtr.Zero) p = GetProcAddress(hModule, decorated);
             if (p == IntPtr.Zero) return null;
-            return Marshal.GetDelegateForFunctionPointer(p, delegateType);
+            try { return Marshal.GetDelegateForFunctionPointer(p, delegateType); }
+            catch { return null; }  // 签名不匹配（如旧 TLPM_ 无 channel）时静默降级
         }
 
         // ---------------- persistent session state ----------------
@@ -239,23 +255,40 @@ namespace SimLIBS.EnergyMeterBridge
             public InitDelegate init;
             public GetSensorInfoDelegate getSensorInfo;
             public CloseDelegate close;
-            public GetWavelengthDelegate getWavelength;
-            public GetEnergyRangeDelegate getEnergyRange;
-            public GetPowerRangeDelegate getPowerRange;
-            public GetPowerAutorangeDelegate getPowerAutorange;
-            public GetPeakThresholdDelegate getPeakThreshold;
-            public SetWavelengthDelegate setWavelength;
-            public SetEnergyRangeDelegate setEnergyRange;
-            public SetPowerRangeDelegate setPowerRange;
-            public SetPowerAutoRangeDelegate setPowerAutoRange;
-            public SetPeakThresholdDelegate setPeakThreshold;
+            public GetDoubleAttrXDelegate getWavelength;
+            public GetDoubleAttrXDelegate getEnergyRange;
+            public GetDoubleAttrXDelegate getPowerRange;
+            public GetShortAttrXDelegate getPowerAutorange;
+            public GetDoubleAttrXDelegate getPeakThreshold;
+            // TLPM_ 旧版回退（无 channel 签名），与 X 委托并存
+            public GetWavelengthDelegate getWavelengthLegacy;
+            public GetEnergyRangeDelegate getEnergyRangeLegacy;
+            public GetPowerRangeDelegate getPowerRangeLegacy;
+            public GetPowerAutorangeDelegate getPowerAutorangeLegacy;
+            public GetPeakThresholdDelegate getPeakThresholdLegacy;
+            public SetDoubleAttrXDelegate setWavelength;
+            public SetWavelengthDelegate setWavelengthLegacy;
+            public SetDoubleAttrXDelegate setEnergyRange;
+            public SetEnergyRangeDelegate setEnergyRangeLegacy;
+            public SetDoubleAttrXDelegate setPowerRange;
+            public SetPowerRangeDelegate setPowerRangeLegacy;
+            public SetDoubleAttrXDelegate setPeakThreshold;
+            public SetPeakThresholdDelegate setPeakThresholdLegacy;
+            public SetShortAttrXDelegate setPowerAutoRange;
+            public SetPowerAutoRangeDelegate setPowerAutoRangeLegacy;
             public MeasEnergyDelegate measEnergy;
+            public MeasEnergyXDelegate measEnergyX;
             public MeasPowerDelegate measPower;
+            public MeasPowerXDelegate measPowerX;
             public SetTimeoutValueDelegate setTimeoutValue;
             public SetAvgTimeDelegate setAvgTime;
+            public SetAvgTimeXDelegate setAvgTimeX;
             public GetAvgTimeDelegate getAvgTime;
+            public GetAvgTimeXDelegate getAvgTimeX;
             public SetAvgCntDelegate setAvgCnt;
+            public SetAvgCntXDelegate setAvgCntX;
             public GetAvgCntDelegate getAvgCnt;
+            public GetAvgCntXDelegate getAvgCntX;
             public uint session;
             public bool sessionOpen;
             public Dictionary<string, object> hardware = new Dictionary<string, object>();
@@ -324,28 +357,44 @@ namespace SimLIBS.EnergyMeterBridge
             if (pClose == IntPtr.Zero) throw new InvalidOperationException("close 导出未找到");
             s.close = (CloseDelegate)Marshal.GetDelegateForFunctionPointer(pClose, typeof(CloseDelegate));
 
-            s.getWavelength = ResolveOptional(hModule, "TLPMX_getWavelength", "_TLPMX_getWavelength@12", typeof(GetWavelengthDelegate)) as GetWavelengthDelegate;
-            s.getEnergyRange = ResolveOptional(hModule, "TLPMX_getEnergyRange", "_TLPMX_getEnergyRange@12", typeof(GetEnergyRangeDelegate)) as GetEnergyRangeDelegate;
-            s.getPowerRange = ResolveOptional(hModule, "TLPMX_getPowerRange", "_TLPMX_getPowerRange@12", typeof(GetPowerRangeDelegate)) as GetPowerRangeDelegate;
-            s.getPowerAutorange = ResolveOptional(hModule, "TLPMX_getPowerAutorange", "_TLPMX_getPowerAutorange@8", typeof(GetPowerAutorangeDelegate)) as GetPowerAutorangeDelegate;
-            s.getPeakThreshold = ResolveOptional(hModule, "TLPMX_getPeakThreshold", "_TLPMX_getPeakThreshold@12", typeof(GetPeakThresholdDelegate)) as GetPeakThresholdDelegate;
-            s.setWavelength = ResolveOptional(hModule, "TLPMX_setWavelength", "_TLPMX_setWavelength@12", typeof(SetWavelengthDelegate)) as SetWavelengthDelegate;
-            s.setEnergyRange = ResolveOptional(hModule, "TLPMX_setEnergyRange", "_TLPMX_setEnergyRange@12", typeof(SetEnergyRangeDelegate)) as SetEnergyRangeDelegate;
-            s.setPowerRange = ResolveOptional(hModule, "TLPMX_setPowerRange", "_TLPMX_setPowerRange@12", typeof(SetPowerRangeDelegate)) as SetPowerRangeDelegate;
-            s.setPowerAutoRange = ResolveOptional(hModule, "TLPMX_setPowerAutoRange", "_TLPMX_setPowerAutoRange@8", typeof(SetPowerAutoRangeDelegate)) as SetPowerAutoRangeDelegate;
-            if (s.setPowerAutoRange == null) s.setPowerAutoRange = ResolveOptional(hModule, "TLPMX_setPowerAutorange", "_TLPMX_setPowerAutorange@8", typeof(SetPowerAutoRangeDelegate)) as SetPowerAutoRangeDelegate;
-            s.setPeakThreshold = ResolveOptional(hModule, "TLPMX_setPeakThreshold", "_TLPMX_setPeakThreshold@12", typeof(SetPeakThresholdDelegate)) as SetPeakThresholdDelegate;
-            s.measEnergy = ResolveOptional(hModule, "TLPMX_measEnergy", "_TLPMX_measEnergy@8", typeof(MeasEnergyDelegate)) as MeasEnergyDelegate;
-            s.measPower = ResolveOptional(hModule, "TLPMX_measPower", "_TLPMX_measPower@8", typeof(MeasPowerDelegate)) as MeasPowerDelegate;
+            // TLPMX_ 导出带 channel（@16/@12）；旧 TLPM_ 无 channel（@12/@8）——两种都尝试
+            s.getWavelength = ResolveOptional(hModule, "TLPMX_getWavelength", "_TLPMX_getWavelength@16", typeof(GetDoubleAttrXDelegate)) as GetDoubleAttrXDelegate;
+            if (s.getWavelength == null) s.getWavelength = ResolveOptional(hModule, "TLPM_getWavelength", "_TLPM_getWavelength@12", typeof(GetDoubleAttrXDelegate)) as GetDoubleAttrXDelegate;
+            s.getEnergyRange = ResolveOptional(hModule, "TLPMX_getEnergyRange", "_TLPMX_getEnergyRange@16", typeof(GetDoubleAttrXDelegate)) as GetDoubleAttrXDelegate;
+            if (s.getEnergyRange == null) s.getEnergyRange = ResolveOptional(hModule, "TLPM_getEnergyRange", "_TLPM_getEnergyRange@12", typeof(GetDoubleAttrXDelegate)) as GetDoubleAttrXDelegate;
+            s.getPowerRange = ResolveOptional(hModule, "TLPMX_getPowerRange", "_TLPMX_getPowerRange@16", typeof(GetDoubleAttrXDelegate)) as GetDoubleAttrXDelegate;
+            if (s.getPowerRange == null) s.getPowerRange = ResolveOptional(hModule, "TLPM_getPowerRange", "_TLPM_getPowerRange@12", typeof(GetDoubleAttrXDelegate)) as GetDoubleAttrXDelegate;
+            s.getPowerAutorange = ResolveOptional(hModule, "TLPMX_getPowerAutorange", "_TLPMX_getPowerAutorange@12", typeof(GetShortAttrXDelegate)) as GetShortAttrXDelegate;
+            if (s.getPowerAutorange == null) s.getPowerAutorangeLegacy = ResolveOptional(hModule, "TLPM_getPowerAutorange", "_TLPM_getPowerAutorange@8", typeof(GetPowerAutorangeDelegate)) as GetPowerAutorangeDelegate;
+            s.getPeakThreshold = ResolveOptional(hModule, "TLPMX_getPeakThreshold", "_TLPMX_getPeakThreshold@16", typeof(GetDoubleAttrXDelegate)) as GetDoubleAttrXDelegate;
+            if (s.getPeakThreshold == null) s.getPeakThreshold = ResolveOptional(hModule, "TLPM_getPeakThreshold", "_TLPM_getPeakThreshold@12", typeof(GetDoubleAttrXDelegate)) as GetDoubleAttrXDelegate;
+            // TLPMX_ 写入带 channel（与官方 TLPMX.py 一致：setWavelength(session, double, channel)）；旧 TLPM_ 无 channel 回退
+            s.setWavelength = ResolveOptional(hModule, "TLPMX_setWavelength", "_TLPMX_setWavelength@16", typeof(SetDoubleAttrXDelegate)) as SetDoubleAttrXDelegate;
+            if (s.setWavelength == null) s.setWavelengthLegacy = ResolveOptional(hModule, "TLPM_setWavelength", "_TLPM_setWavelength@12", typeof(SetWavelengthDelegate)) as SetWavelengthDelegate;
+            s.setEnergyRange = ResolveOptional(hModule, "TLPMX_setEnergyRange", "_TLPMX_setEnergyRange@16", typeof(SetDoubleAttrXDelegate)) as SetDoubleAttrXDelegate;
+            if (s.setEnergyRange == null) s.setEnergyRangeLegacy = ResolveOptional(hModule, "TLPM_setEnergyRange", "_TLPM_setEnergyRange@12", typeof(SetEnergyRangeDelegate)) as SetEnergyRangeDelegate;
+            s.setPowerRange = ResolveOptional(hModule, "TLPMX_setPowerRange", "_TLPMX_setPowerRange@16", typeof(SetDoubleAttrXDelegate)) as SetDoubleAttrXDelegate;
+            if (s.setPowerRange == null) s.setPowerRangeLegacy = ResolveOptional(hModule, "TLPM_setPowerRange", "_TLPM_setPowerRange@12", typeof(SetPowerRangeDelegate)) as SetPowerRangeDelegate;
+            s.setPowerAutoRange = ResolveOptional(hModule, "TLPMX_setPowerAutoRange", "_TLPMX_setPowerAutoRange@12", typeof(SetShortAttrXDelegate)) as SetShortAttrXDelegate;
+            if (s.setPowerAutoRange == null) s.setPowerAutoRange = ResolveOptional(hModule, "TLPMX_setPowerAutorange", "_TLPMX_setPowerAutorange@12", typeof(SetShortAttrXDelegate)) as SetShortAttrXDelegate;
+            if (s.setPowerAutoRange == null) s.setPowerAutoRangeLegacy = ResolveOptional(hModule, "TLPM_setPowerAutoRange", "_TLPM_setPowerAutoRange@8", typeof(SetPowerAutoRangeDelegate)) as SetPowerAutoRangeDelegate;
+            s.setPeakThreshold = ResolveOptional(hModule, "TLPMX_setPeakThreshold", "_TLPMX_setPeakThreshold@16", typeof(SetDoubleAttrXDelegate)) as SetDoubleAttrXDelegate;
+            if (s.setPeakThreshold == null) s.setPeakThresholdLegacy = ResolveOptional(hModule, "TLPM_setPeakThreshold", "_TLPM_setPeakThreshold@12", typeof(SetPeakThresholdDelegate)) as SetPeakThresholdDelegate;
+            // x86 stdcall 核算：measEnergy/measPower TLPMX @12、TLPM @8
+            s.measEnergyX = ResolveOptional(hModule, "TLPMX_measEnergy", "_TLPMX_measEnergy@12", typeof(MeasEnergyXDelegate)) as MeasEnergyXDelegate;
+            if (s.measEnergyX == null) s.measEnergy = ResolveOptional(hModule, "TLPM_measEnergy", "_TLPM_measEnergy@8", typeof(MeasEnergyDelegate)) as MeasEnergyDelegate;
+            s.measPowerX = ResolveOptional(hModule, "TLPMX_measPower", "_TLPMX_measPower@12", typeof(MeasPowerXDelegate)) as MeasPowerXDelegate;
+            if (s.measPowerX == null) s.measPower = ResolveOptional(hModule, "TLPM_measPower", "_TLPM_measPower@8", typeof(MeasPowerDelegate)) as MeasPowerDelegate;
             s.setTimeoutValue = ResolveOptional(hModule, "TLPMX_setTimeoutValue", "_TLPMX_setTimeoutValue@8", typeof(SetTimeoutValueDelegate)) as SetTimeoutValueDelegate;
-            s.setAvgTime = ResolveOptional(hModule, "TLPMX_setAvgTime", "_TLPMX_setAvgTime@12", typeof(SetAvgTimeDelegate)) as SetAvgTimeDelegate;
-            if (s.setAvgTime == null) s.setAvgTime = ResolveOptional(hModule, "TLPM_setAvgTime", "_TLPM_setAvgTime@12", typeof(SetAvgTimeDelegate)) as SetAvgTimeDelegate;
-            s.getAvgTime = ResolveOptional(hModule, "TLPMX_getAvgTime", "_TLPMX_getAvgTime@12", typeof(GetAvgTimeDelegate)) as GetAvgTimeDelegate;
-            if (s.getAvgTime == null) s.getAvgTime = ResolveOptional(hModule, "TLPM_getAvgTime", "_TLPM_getAvgTime@12", typeof(GetAvgTimeDelegate)) as GetAvgTimeDelegate;
-            s.setAvgCnt = ResolveOptional(hModule, "TLPMX_setAvgCnt", "_TLPMX_setAvgCnt@8", typeof(SetAvgCntDelegate)) as SetAvgCntDelegate;
-            if (s.setAvgCnt == null) s.setAvgCnt = ResolveOptional(hModule, "TLPM_setAvgCnt", "_TLPM_setAvgCnt@8", typeof(SetAvgCntDelegate)) as SetAvgCntDelegate;
-            s.getAvgCnt = ResolveOptional(hModule, "TLPMX_getAvgCnt", "_TLPMX_getAvgCnt@8", typeof(GetAvgCntDelegate)) as GetAvgCntDelegate;
-            if (s.getAvgCnt == null) s.getAvgCnt = ResolveOptional(hModule, "TLPM_getAvgCnt", "_TLPM_getAvgCnt@8", typeof(GetAvgCntDelegate)) as GetAvgCntDelegate;
+            s.setAvgTimeX = ResolveOptional(hModule, "TLPMX_setAvgTime", "_TLPMX_setAvgTime@16", typeof(SetAvgTimeXDelegate)) as SetAvgTimeXDelegate;
+            if (s.setAvgTimeX == null) s.setAvgTime = ResolveOptional(hModule, "TLPM_setAvgTime", "_TLPM_setAvgTime@12", typeof(SetAvgTimeDelegate)) as SetAvgTimeDelegate;
+            s.getAvgTimeX = ResolveOptional(hModule, "TLPMX_getAvgTime", "_TLPMX_getAvgTime@16", typeof(GetAvgTimeXDelegate)) as GetAvgTimeXDelegate;
+            if (s.getAvgTimeX == null) s.getAvgTime = ResolveOptional(hModule, "TLPM_getAvgTime", "_TLPM_getAvgTime@12", typeof(GetAvgTimeDelegate)) as GetAvgTimeDelegate;
+            // setAvgCnt/getAvgCnt TLPMX @12、TLPM @8
+            s.setAvgCntX = ResolveOptional(hModule, "TLPMX_setAvgCnt", "_TLPMX_setAvgCnt@12", typeof(SetAvgCntXDelegate)) as SetAvgCntXDelegate;
+            if (s.setAvgCntX == null) s.setAvgCnt = ResolveOptional(hModule, "TLPM_setAvgCnt", "_TLPM_setAvgCnt@8", typeof(SetAvgCntDelegate)) as SetAvgCntDelegate;
+            s.getAvgCntX = ResolveOptional(hModule, "TLPMX_getAvgCnt", "_TLPMX_getAvgCnt@12", typeof(GetAvgCntXDelegate)) as GetAvgCntXDelegate;
+            if (s.getAvgCntX == null) s.getAvgCnt = ResolveOptional(hModule, "TLPM_getAvgCnt", "_TLPM_getAvgCnt@8", typeof(GetAvgCntDelegate)) as GetAvgCntDelegate;
             return s;
         }
 
@@ -532,53 +581,53 @@ namespace SimLIBS.EnergyMeterBridge
                 if (s.getWavelength != null)
                 {
                     double cur = 0, mn = 0, mx = 0;
-                    if (s.getWavelength(sess, 0, ref cur) >= 0) hw["wavelength_nm"] = cur;
-                    if (s.getWavelength(sess, 1, ref mn) >= 0) hw["wavelength_min_nm"] = mn;
-                    if (s.getWavelength(sess, 2, ref mx) >= 0) hw["wavelength_max_nm"] = mx;
+                    if (CallGetWavelength(s, sess, 0, ref cur) >= 0) hw["wavelength_nm"] = cur;
+                    if (CallGetWavelength(s, sess, 1, ref mn) >= 0) hw["wavelength_min_nm"] = mn;
+                    if (CallGetWavelength(s, sess, 2, ref mx) >= 0) hw["wavelength_max_nm"] = mx;
                 }
                 if (s.getEnergyRange != null)
                 {
                     double cur = 0, mn = 0, mx = 0;
                     hw["measurement_mode"] = "energy";
                     hw["range_unit"] = "J";
-                    if (s.getEnergyRange(sess, 0, ref cur) >= 0) hw["range_current"] = cur;
-                    if (s.getEnergyRange(sess, 1, ref mn) >= 0) hw["range_min"] = mn;
-                    if (s.getEnergyRange(sess, 2, ref mx) >= 0) hw["range_max"] = mx;
+                    if (CallGetEnergyRange(s, sess, 0, ref cur) >= 0) hw["range_current"] = cur;
+                    if (CallGetEnergyRange(s, sess, 1, ref mn) >= 0) hw["range_min"] = mn;
+                    if (CallGetEnergyRange(s, sess, 2, ref mx) >= 0) hw["range_max"] = mx;
                 }
                 else if (s.getPowerRange != null)
                 {
                     double cur = 0, mn = 0, mx = 0;
                     hw["measurement_mode"] = "power";
                     hw["range_unit"] = "W";
-                    if (s.getPowerRange(sess, 0, ref cur) >= 0) hw["range_current"] = cur;
-                    if (s.getPowerRange(sess, 1, ref mn) >= 0) hw["range_min"] = mn;
-                    if (s.getPowerRange(sess, 2, ref mx) >= 0) hw["range_max"] = mx;
+                    if (CallGetPowerRange(s, sess, 0, ref cur) >= 0) hw["range_current"] = cur;
+                    if (CallGetPowerRange(s, sess, 1, ref mn) >= 0) hw["range_min"] = mn;
+                    if (CallGetPowerRange(s, sess, 2, ref mx) >= 0) hw["range_max"] = mx;
                 }
                 if (s.getPowerAutorange != null)
                 {
                     short autoR = 0;
-                    if (s.getPowerAutorange(sess, ref autoR) >= 0) hw["autorange"] = autoR != 0;
+                    if (CallGetPowerAutorange(s, sess, ref autoR) >= 0) hw["autorange"] = autoR != 0;
                     else hw["autorange"] = null;
                 }
                 else hw["autorange"] = null;
                 if (s.getPeakThreshold != null)
                 {
                     double cur = 0, mn = 0, mx = 0;
-                    if (s.getPeakThreshold(sess, 0, ref cur) >= 0) hw["trigger_threshold"] = cur;
-                    if (s.getPeakThreshold(sess, 1, ref mn) >= 0) hw["trigger_threshold_min"] = mn;
-                    if (s.getPeakThreshold(sess, 2, ref mx) >= 0) hw["trigger_threshold_max"] = mx;
+                    if (CallGetPeakThreshold(s, sess, 0, ref cur) >= 0) hw["trigger_threshold"] = cur;
+                    if (CallGetPeakThreshold(s, sess, 1, ref mn) >= 0) hw["trigger_threshold_min"] = mn;
+                    if (CallGetPeakThreshold(s, sess, 2, ref mx) >= 0) hw["trigger_threshold_max"] = mx;
                 }
             if (s.getAvgTime != null)
             {
                 double tCur = 0, tMin = 0, tMax = 0;
-                if (s.getAvgTime(sess, 0, ref tCur) >= 0) hw["avg_time_ms"] = tCur * 1000.0;
-                if (s.getAvgTime(sess, 1, ref tMin) >= 0) hw["avg_time_min_ms"] = tMin * 1000.0;
-                if (s.getAvgTime(sess, 2, ref tMax) >= 0) hw["avg_time_max_ms"] = tMax * 1000.0;
+                if (CallGetAvgTime(s, sess, 0, ref tCur) >= 0) hw["avg_time_ms"] = tCur * 1000.0;
+                if (CallGetAvgTime(s, sess, 1, ref tMin) >= 0) hw["avg_time_min_ms"] = tMin * 1000.0;
+                if (CallGetAvgTime(s, sess, 2, ref tMax) >= 0) hw["avg_time_max_ms"] = tMax * 1000.0;
             }
             if (s.getAvgCnt != null)
             {
                 short cnt = 0;
-                if (s.getAvgCnt(sess, ref cnt) >= 0) hw["avg_count"] = cnt;
+                if (CallGetAvgCnt(s, sess, ref cnt) >= 0) hw["avg_count"] = cnt;
             }
             }
             catch { }
@@ -586,6 +635,74 @@ namespace SimLIBS.EnergyMeterBridge
             hw["sensor_type"] = s.sensorType;
             hw["is_energy_sensor"] = s.isEnergySensor;
             return hw;
+        }
+
+        // TLPMX_ meas/avg 读写带 channel；TLPM_ 旧版无 channel——按解析结果分发
+        private static int CallMeasEnergy(SessionState s, uint sess, ref double value)
+        {
+            if (s.measEnergyX != null) return s.measEnergyX(sess, ref value, 1);
+            return s.measEnergy(sess, ref value);
+        }
+
+        private static int CallMeasPower(SessionState s, uint sess, ref double value)
+        {
+            if (s.measPowerX != null) return s.measPowerX(sess, ref value, 1);
+            return s.measPower(sess, ref value);
+        }
+
+        private static int CallSetAvgTime(SessionState s, uint sess, double sec)
+        {
+            if (s.setAvgTimeX != null) return s.setAvgTimeX(sess, sec, 1);
+            return s.setAvgTime(sess, sec);
+        }
+
+        private static int CallGetAvgTime(SessionState s, uint sess, ushort attr, ref double sec)
+        {
+            if (s.getAvgTimeX != null) return s.getAvgTimeX(sess, attr, ref sec, 1);
+            return s.getAvgTime(sess, attr, ref sec);
+        }
+
+        private static int CallSetAvgCnt(SessionState s, uint sess, short cnt)
+        {
+            if (s.setAvgCntX != null) return s.setAvgCntX(sess, cnt, 1);
+            return s.setAvgCnt(sess, cnt);
+        }
+
+        private static int CallGetAvgCnt(SessionState s, uint sess, ref short cnt)
+        {
+            if (s.getAvgCntX != null) return s.getAvgCntX(sess, ref cnt, 1);
+            return s.getAvgCnt(sess, ref cnt);
+        }
+
+        // 官方顺序 get*(session, attribute, ref value, channel)：X 委托 channel 在指针之后；TLPM_ 回退无 channel
+        private static int CallGetWavelength(SessionState s, uint sess, ushort attr, ref double value)
+        {
+            if (s.getWavelength != null) return s.getWavelength(sess, attr, ref value, 1);
+            return s.getWavelengthLegacy(sess, attr, ref value);
+        }
+
+        private static int CallGetEnergyRange(SessionState s, uint sess, ushort attr, ref double value)
+        {
+            if (s.getEnergyRange != null) return s.getEnergyRange(sess, attr, ref value, 1);
+            return s.getEnergyRangeLegacy(sess, attr, ref value);
+        }
+
+        private static int CallGetPowerRange(SessionState s, uint sess, ushort attr, ref double value)
+        {
+            if (s.getPowerRange != null) return s.getPowerRange(sess, attr, ref value, 1);
+            return s.getPowerRangeLegacy(sess, attr, ref value);
+        }
+
+        private static int CallGetPeakThreshold(SessionState s, uint sess, ushort attr, ref double value)
+        {
+            if (s.getPeakThreshold != null) return s.getPeakThreshold(sess, attr, ref value, 1);
+            return s.getPeakThresholdLegacy(sess, attr, ref value);
+        }
+
+        private static int CallGetPowerAutorange(SessionState s, uint sess, ref short mode)
+        {
+            if (s.getPowerAutorange != null) return s.getPowerAutorange(sess, ref mode, 1);
+            return s.getPowerAutorangeLegacy(sess, ref mode);
         }
 
         private static string CmdSetParams(SessionState s, string id, Dictionary<string, object> args)
@@ -596,8 +713,8 @@ namespace SimLIBS.EnergyMeterBridge
             if (args != null && args.TryGetValue("wavelength_nm", out wlRaw) && wlRaw != null &&
                 double.TryParse(Convert.ToString(wlRaw, CultureInfo.InvariantCulture), out wl))
             {
-                if (s.setWavelength == null) return SessionErr(id, "当前 DLL 未导出 setWavelength，无法设置波长");
-                int st = s.setWavelength(s.session, wl);
+                if (s.setWavelength == null && s.setWavelengthLegacy == null) return SessionErr(id, "当前 DLL 未导出 setWavelength，无法设置波长");
+                int st = s.setWavelength != null ? s.setWavelength(s.session, wl, 1) : s.setWavelengthLegacy(s.session, wl);
                 if (st < 0) return SessionErr(id, "设置波长失败（0x" + ((uint)st).ToString("X8") + "）");
                 applied["wavelength_nm"] = wl;
             }
@@ -608,8 +725,8 @@ namespace SimLIBS.EnergyMeterBridge
                 double rangeVal;
                 if (rangeStr == "auto")
                 {
-                    if (s.setPowerAutoRange == null) return SessionErr(id, "当前 DLL 未导出 setPowerAutoRange，无法切换自动量程");
-                    int st = s.setPowerAutoRange(s.session, 1);
+                    if (s.setPowerAutoRange == null && s.setPowerAutoRangeLegacy == null) return SessionErr(id, "当前 DLL 未导出 setPowerAutoRange，无法切换自动量程");
+                    int st = s.setPowerAutoRange != null ? s.setPowerAutoRange(s.session, 1, 1) : s.setPowerAutoRangeLegacy(s.session, 1);
                     if (st < 0) return SessionErr(id, "切换自动量程失败（0x" + ((uint)st).ToString("X8") + "）");
                     applied["range_value"] = "auto";
                 }
@@ -620,14 +737,14 @@ namespace SimLIBS.EnergyMeterBridge
                     if (args.TryGetValue("mode", out modeRaw) && Convert.ToString(modeRaw, CultureInfo.InvariantCulture) == "power") energy = false;
                     if (energy)
                     {
-                        if (s.setEnergyRange == null) return SessionErr(id, "当前 DLL 未导出 setEnergyRange，无法设置能量量程");
-                        int st = s.setEnergyRange(s.session, rangeVal);
+                        if (s.setEnergyRange == null && s.setEnergyRangeLegacy == null) return SessionErr(id, "当前 DLL 未导出 setEnergyRange，无法设置能量量程");
+                        int st = s.setEnergyRange != null ? s.setEnergyRange(s.session, rangeVal, 1) : s.setEnergyRangeLegacy(s.session, rangeVal);
                         if (st < 0) return SessionErr(id, "设置能量量程失败（0x" + ((uint)st).ToString("X8") + "）");
                     }
                     else
                     {
-                        if (s.setPowerRange == null) return SessionErr(id, "当前 DLL 未导出 setPowerRange，无法设置功率量程");
-                        int st = s.setPowerRange(s.session, rangeVal);
+                        if (s.setPowerRange == null && s.setPowerRangeLegacy == null) return SessionErr(id, "当前 DLL 未导出 setPowerRange，无法设置功率量程");
+                        int st = s.setPowerRange != null ? s.setPowerRange(s.session, rangeVal, 1) : s.setPowerRangeLegacy(s.session, rangeVal);
                         if (st < 0) return SessionErr(id, "设置功率量程失败（0x" + ((uint)st).ToString("X8") + "）");
                     }
                     applied["range_value"] = rangeVal;
@@ -638,8 +755,8 @@ namespace SimLIBS.EnergyMeterBridge
             if (args != null && args.TryGetValue("trigger_threshold", out thrRaw) && thrRaw != null &&
                 double.TryParse(Convert.ToString(thrRaw, CultureInfo.InvariantCulture), out thr))
             {
-                if (s.setPeakThreshold == null) return SessionErr(id, "当前 DLL 未导出 setPeakThreshold，无法设置触发阈值");
-                int st = s.setPeakThreshold(s.session, thr);
+                if (s.setPeakThreshold == null && s.setPeakThresholdLegacy == null) return SessionErr(id, "当前 DLL 未导出 setPeakThreshold，无法设置触发阈值");
+                int st = s.setPeakThreshold != null ? s.setPeakThreshold(s.session, thr, 1) : s.setPeakThresholdLegacy(s.session, thr);
                 if (st < 0) return SessionErr(id, "设置触发阈值失败（0x" + ((uint)st).ToString("X8") + "）");
                 applied["trigger_threshold"] = thr;
             }
@@ -649,9 +766,9 @@ namespace SimLIBS.EnergyMeterBridge
                 double.TryParse(Convert.ToString(avgMsRaw, CultureInfo.InvariantCulture), out avgMsVal))
             {
                 if (avgMsVal <= 0) return SessionErr(id, "avg_time_ms 必须为正数");
-                if (s.setAvgTime == null) return SessionErr(id, "当前 DLL 未导出 setAvgTime，无法设置平均时间");
+                if (s.setAvgTime == null && s.setAvgTimeX == null) return SessionErr(id, "当前 DLL 未导出 setAvgTime，无法设置平均时间");
                 double sec = avgMsVal / 1000.0;
-                int st = s.setAvgTime(s.session, sec);
+                int st = CallSetAvgTime(s, s.session, sec);
                 if (st < 0) return SessionErr(id, "设置平均时间失败（0x" + ((uint)st).ToString("X8") + "）");
                 applied["avg_time_ms"] = avgMsVal;
             }
@@ -662,9 +779,9 @@ namespace SimLIBS.EnergyMeterBridge
                 if (int.TryParse(Convert.ToString(avgCntRaw, CultureInfo.InvariantCulture), out cntVal))
                 {
                     if (cntVal < 1) return SessionErr(id, "avg_count 必须为正整数");
-                    if (s.setAvgCnt == null) return SessionErr(id, "当前 DLL 未导出 setAvgCnt，无法设置平均次数");
+                    if (s.setAvgCnt == null && s.setAvgCntX == null) return SessionErr(id, "当前 DLL 未导出 setAvgCnt，无法设置平均次数");
                     short cnt = (short)cntVal;
-                    int st = s.setAvgCnt(s.session, cnt);
+                    int st = CallSetAvgCnt(s, s.session, cnt);
                     if (st < 0) return SessionErr(id, "设置平均次数失败（0x" + ((uint)st).ToString("X8") + "）");
                     applied["avg_count"] = cntVal;
                 }
@@ -683,13 +800,13 @@ namespace SimLIBS.EnergyMeterBridge
             int status;
             if (energy)
             {
-                if (s.measEnergy == null) return SessionErr(id, "当前 DLL 未导出 measEnergy，无法测量能量");
-                status = s.measEnergy(s.session, ref value);
+                if (s.measEnergy == null && s.measEnergyX == null) return SessionErr(id, "当前 DLL 未导出 measEnergy，无法测量能量");
+                status = CallMeasEnergy(s, s.session, ref value);
             }
             else
             {
-                if (s.measPower == null) return SessionErr(id, "当前 DLL 未导出 measPower，无法测量功率");
-                status = s.measPower(s.session, ref value);
+                if (s.measPower == null && s.measPowerX == null) return SessionErr(id, "当前 DLL 未导出 measPower，无法测量功率");
+                status = CallMeasPower(s, s.session, ref value);
             }
             if (status == VIsaTimeout)
             {
@@ -834,59 +951,59 @@ namespace SimLIBS.EnergyMeterBridge
                                     var hw = new Dictionary<string, object>();
                                     try
                                     {
-                                        IntPtr pWl = GetProc(hModule, "TLPMX_getWavelength", "_TLPMX_getWavelength@12");
+                                        IntPtr pWl = GetProc(hModule, "TLPMX_getWavelength", "_TLPMX_getWavelength@16");
                                         if (pWl == IntPtr.Zero) pWl = GetProc(hModule, "TLPM_getWavelength", "_TLPM_getWavelength@12");
                                         if (pWl != IntPtr.Zero)
                                         {
-                                            var wl = (GetWavelengthDelegate)Marshal.GetDelegateForFunctionPointer(pWl, typeof(GetWavelengthDelegate));
+                                            var wl = (GetDoubleAttrXDelegate)Marshal.GetDelegateForFunctionPointer(pWl, typeof(GetDoubleAttrXDelegate));
                                             double cur = 0, mn = 0, mx = 0;
-                                            if (wl(session, 0, ref cur) >= 0) hw["wavelength_nm"] = cur;
-                                            if (wl(session, 1, ref mn) >= 0) hw["wavelength_min_nm"] = mn;
-                                            if (wl(session, 2, ref mx) >= 0) hw["wavelength_max_nm"] = mx;
+                                            if (wl(session, 0, ref cur, 1) >= 0) hw["wavelength_nm"] = cur;
+                                            if (wl(session, 1, ref mn, 1) >= 0) hw["wavelength_min_nm"] = mn;
+                                            if (wl(session, 2, ref mx, 1) >= 0) hw["wavelength_max_nm"] = mx;
                                         }
-                                        IntPtr pEr = GetProc(hModule, "TLPMX_getEnergyRange", "_TLPMX_getEnergyRange@12");
+                                        IntPtr pEr = GetProc(hModule, "TLPMX_getEnergyRange", "_TLPMX_getEnergyRange@16");
                                         if (pEr == IntPtr.Zero) pEr = GetProc(hModule, "TLPM_getEnergyRange", "_TLPM_getEnergyRange@12");
-                                        IntPtr pPr = GetProc(hModule, "TLPMX_getPowerRange", "_TLPMX_getPowerRange@12");
+                                        IntPtr pPr = GetProc(hModule, "TLPMX_getPowerRange", "_TLPMX_getPowerRange@16");
                                         if (pPr == IntPtr.Zero) pPr = GetProc(hModule, "TLPM_getPowerRange", "_TLPM_getPowerRange@12");
                                         if (pEr != IntPtr.Zero)
                                         {
-                                            var er = (GetEnergyRangeDelegate)Marshal.GetDelegateForFunctionPointer(pEr, typeof(GetEnergyRangeDelegate));
+                                            var er = (GetDoubleAttrXDelegate)Marshal.GetDelegateForFunctionPointer(pEr, typeof(GetDoubleAttrXDelegate));
                                             double cur = 0, mn = 0, mx = 0;
                                             hw["measurement_mode"] = "energy";
                                             hw["range_unit"] = "J";
-                                            if (er(session, 0, ref cur) >= 0) hw["range_current"] = cur;
-                                            if (er(session, 1, ref mn) >= 0) hw["range_min"] = mn;
-                                            if (er(session, 2, ref mx) >= 0) hw["range_max"] = mx;
+                                            if (er(session, 0, ref cur, 1) >= 0) hw["range_current"] = cur;
+                                            if (er(session, 1, ref mn, 1) >= 0) hw["range_min"] = mn;
+                                            if (er(session, 2, ref mx, 1) >= 0) hw["range_max"] = mx;
                                         }
                                         else if (pPr != IntPtr.Zero)
                                         {
-                                            var pr = (GetPowerRangeDelegate)Marshal.GetDelegateForFunctionPointer(pPr, typeof(GetPowerRangeDelegate));
+                                            var pr = (GetDoubleAttrXDelegate)Marshal.GetDelegateForFunctionPointer(pPr, typeof(GetDoubleAttrXDelegate));
                                             double cur = 0, mn = 0, mx = 0;
                                             hw["measurement_mode"] = "power";
                                             hw["range_unit"] = "W";
-                                            if (pr(session, 0, ref cur) >= 0) hw["range_current"] = cur;
-                                            if (pr(session, 1, ref mn) >= 0) hw["range_min"] = mn;
-                                            if (pr(session, 2, ref mx) >= 0) hw["range_max"] = mx;
+                                            if (pr(session, 0, ref cur, 1) >= 0) hw["range_current"] = cur;
+                                            if (pr(session, 1, ref mn, 1) >= 0) hw["range_min"] = mn;
+                                            if (pr(session, 2, ref mx, 1) >= 0) hw["range_max"] = mx;
                                         }
-                                        IntPtr pAr = GetProc(hModule, "TLPMX_getPowerAutorange", "_TLPMX_getPowerAutorange@8");
+                                        IntPtr pAr = GetProc(hModule, "TLPMX_getPowerAutorange", "_TLPMX_getPowerAutorange@12");
                                         if (pAr == IntPtr.Zero) pAr = GetProc(hModule, "TLPM_getPowerAutorange", "_TLPM_getPowerAutorange@8");
                                         if (pAr != IntPtr.Zero)
                                         {
-                                            var ar = (GetPowerAutorangeDelegate)Marshal.GetDelegateForFunctionPointer(pAr, typeof(GetPowerAutorangeDelegate));
+                                            var ar = (GetShortAttrXDelegate)Marshal.GetDelegateForFunctionPointer(pAr, typeof(GetShortAttrXDelegate));
                                             short autoR = 0;
-                                            if (ar(session, ref autoR) >= 0) hw["autorange"] = autoR != 0;
+                                            if (ar(session, ref autoR, 1) >= 0) hw["autorange"] = autoR != 0;
                                             else hw["autorange"] = null;
                                         }
                                         else hw["autorange"] = null;
-                                        IntPtr pPt = GetProc(hModule, "TLPMX_getPeakThreshold", "_TLPMX_getPeakThreshold@12");
+                                        IntPtr pPt = GetProc(hModule, "TLPMX_getPeakThreshold", "_TLPMX_getPeakThreshold@16");
                                         if (pPt == IntPtr.Zero) pPt = GetProc(hModule, "TLPM_getPeakThreshold", "_TLPM_getPeakThreshold@12");
                                         if (pPt != IntPtr.Zero)
                                         {
-                                            var pt = (GetPeakThresholdDelegate)Marshal.GetDelegateForFunctionPointer(pPt, typeof(GetPeakThresholdDelegate));
+                                            var pt = (GetDoubleAttrXDelegate)Marshal.GetDelegateForFunctionPointer(pPt, typeof(GetDoubleAttrXDelegate));
                                             double cur = 0, mn = 0, mx = 0;
-                                            if (pt(session, 0, ref cur) >= 0) hw["trigger_threshold"] = cur;
-                                            if (pt(session, 1, ref mn) >= 0) hw["trigger_threshold_min"] = mn;
-                                            if (pt(session, 2, ref mx) >= 0) hw["trigger_threshold_max"] = mx;
+                                            if (pt(session, 0, ref cur, 1) >= 0) hw["trigger_threshold"] = cur;
+                                            if (pt(session, 1, ref mn, 1) >= 0) hw["trigger_threshold_min"] = mn;
+                                            if (pt(session, 2, ref mx, 1) >= 0) hw["trigger_threshold_max"] = mx;
                                         }
                                     }
                                     catch { }

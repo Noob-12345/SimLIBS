@@ -17,6 +17,7 @@ import { coordinatorState, ensureCoordinatorConnected, startOneClickAcquisition,
 import { specState } from '../lib/experimentSpectrometer'
 import { energyState } from '../lib/experimentEnergy'
 import { page } from '../lib/workbench'
+import { spectrumBrowserSource } from '../lib/workbench'
 import { useWorkbenchResize } from '../lib/useWorkbenchResize'
 
 type ExperimentView = 'hub' | 'workbench' | 'stage' | 'spectrometer' | 'energymeter'
@@ -208,6 +209,49 @@ const deviceCapsules = computed<DeviceCapsule[]>(() => [
   { view: 'energymeter', label: '能量计', cls: capsuleClass(energymeterDiagnostic.value), title: capsuleTitle(energymeterDiagnostic.value, '能量计') },
 ])
 
+// ---- 工作台按设备置灰：仅真正不可用（断开 / 驱动错误 / 被占用）才淡化并阻断提交 ----
+// 位移平台 warning = 驱动就绪但未初始化（可启动），不算不可用；光谱仪/能量计 warning = 被占用，不可提交。
+// 探测中（runtime.checking 且尚无报告）与「已检测可启动但尚未打开采集会话」均保持入口可达，不置灰。
+const stageUnavailable = computed(() => stageDiagnostic.value?.state === 'error')
+const spectrometerUnavailable = computed(() => {
+  const deviceState = spectrometerDiagnostic.value?.state
+  return deviceState === 'error' || deviceState === 'warning'
+})
+const energymeterUnavailable = computed(() => {
+  const deviceState = energymeterDiagnostic.value?.state
+  return deviceState === 'error' || deviceState === 'warning'
+})
+
+interface WorkbenchDeviceIssue { view: ExperimentView; label: string; cls: string; reason: string }
+// 顶部集中诊断：受影响设备 + 现有诊断中的具体原因。
+const workbenchDeviceIssues = computed<WorkbenchDeviceIssue[]>(() => {
+  const issues: WorkbenchDeviceIssue[] = []
+  if (stageUnavailable.value) {
+    issues.push({ view: 'stage', label: '位移平台', cls: 'is-error', reason: stageDiagnostic.value?.summary || '位移平台不可用' })
+  }
+  if (spectrometerUnavailable.value) {
+    issues.push({
+      view: 'spectrometer',
+      label: '光谱仪',
+      cls: spectrometerDiagnostic.value?.state === 'warning' ? 'is-warning' : 'is-error',
+      reason: spectrometerDiagnostic.value?.summary || '光谱仪不可用',
+    })
+  }
+  if (energymeterUnavailable.value) {
+    issues.push({
+      view: 'energymeter',
+      label: '能量计',
+      cls: energymeterDiagnostic.value?.state === 'warning' ? 'is-warning' : 'is-error',
+      reason: energymeterDiagnostic.value?.summary || '能量计不可用',
+    })
+  }
+  return issues
+})
+const workbenchProbing = computed(() => runtime.checking && !runtime.report)
+const workbenchNoReport = computed(() => !runtime.checking && !runtime.report)
+// 联合采集按所需设备（位移平台）的实际可用性判断：平台真正不可用时禁止开始。
+const oneClickStartBlocked = computed(() => stageUnavailable.value)
+
 // ---- 单设备详情视图的分层文案 ----
 function detailState(diagnostic: ExperimentDeviceDiagnostic | null, fallback: 'is-warning' | 'is-error') {
   if (!diagnostic) return fallback
@@ -261,7 +305,8 @@ function onReconnect() { void runAction('已重新连接', () => initStage()) }
 function onSaveParams() { void runAction('参数已设置', () => saveStageParams()) }
 function onSaveSpectrometer() { void runAction('光谱仪 DLL 配置已保存', () => saveSpectrometerConfig()) }
 function onSaveEnergymeter() { void runAction('能量计 DLL 配置已保存', () => saveEnergymeterConfig()) }
-function gotoSpectrumBrowser() { page.value = 'spectrum-browser' }
+function gotoLiveSpectrumBrowser() { spectrumBrowserSource.value = 'workbench'; page.value = 'spectrum-browser' }
+function openSavedSpectrumBrowser() { spectrumBrowserSource.value = 'manual'; page.value = 'spectrum-browser' }
 function clearStageDll() { state.dllPath = ''; void runAction('参数已设置', () => saveStageParams()) }
 function clearSpectrometerDll() { state.spectrometerDllPath = ''; void runAction('光谱仪 DLL 配置已保存', () => saveSpectrometerConfig()) }
 function clearEnergymeterDll() { state.energymeterDllPath = ''; void runAction('能量计 DLL 配置已保存', () => saveEnergymeterConfig()) }
@@ -299,6 +344,10 @@ const oneClickError = computed(() => coordinatorState.error || coordinatorState.
 
 function onStartOneClick() {
   oneClickDismissed.value = false
+  if (oneClickStartBlocked.value) {
+    state.error = '位移平台不可用：' + (stageDiagnostic.value?.summary || '驱动错误') + '，请先修复后再开始联合采集'
+    return
+  }
   if (!state.initialized) { state.error = '位移平台尚未初始化，请先初始化平台'; return }
   const script = state.scriptText.trim()
   if (!script) { state.error = '位移台脚本为空，请先填写运动脚本'; return }
@@ -361,7 +410,7 @@ onMounted(() => {
           <button type="button" class="btn" @click="openRuntimeDiagnostics">
             <AppIcon name="settings" :size="15" />运行诊断
           </button>
-          <button type="button" class="btn" @click="gotoSpectrumBrowser">
+          <button type="button" class="btn" @click="gotoLiveSpectrumBrowser">
             <AppIcon name="external-link" :size="15" />前往光谱浏览
           </button>
         </div>
@@ -421,11 +470,11 @@ onMounted(() => {
           </div>
         </div>
         <div class="detail-topbar-actions">
-          <button type="button" class="btn sm" :class="oneClickRunning ? 'danger' : 'primary'" :disabled="coordinatorState.busy && !oneClickRunning" @click="oneClickRunning ? onStopOneClick() : onStartOneClick()">{{ oneClickRunning ? '停止一键采集' : '一键采集' }}</button>
+          <button type="button" class="btn sm" :class="oneClickRunning ? 'danger' : 'primary'" :disabled="(!oneClickRunning && oneClickStartBlocked) || (coordinatorState.busy && !oneClickRunning)" :title="!oneClickRunning && oneClickStartBlocked ? '位移平台不可用：' + (stageDiagnostic?.summary || '驱动错误') + '，请先修复' : ''" @click="oneClickRunning ? onStopOneClick() : onStartOneClick()">{{ oneClickRunning ? '停止一键采集' : '一键采集' }}</button>
           <span class="detail-topbar-divider" aria-hidden="true"></span>
           <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime"><AppIcon name="refresh" :size="14" />重新检测</button>
           <button type="button" class="btn sm ghost" @click="openRuntimeDiagnostics"><AppIcon name="settings" :size="14" />查看运行诊断</button>
-          <button type="button" class="btn sm ghost" @click="gotoSpectrumBrowser"><AppIcon name="external-link" :size="14" />前往光谱浏览</button>
+          <button type="button" class="btn sm ghost" @click="gotoLiveSpectrumBrowser"><AppIcon name="external-link" :size="14" />前往光谱浏览</button>
         </div>
       </div>
       <div v-if="oneClickBannerVisible" class="oneclick-statusbar" :class="oneClickPhaseBadge.cls" role="status">
@@ -434,6 +483,29 @@ onMounted(() => {
         <span v-if="coordinatorState.message" class="oneclick-message">{{ coordinatorState.message }}</span>
         <span v-else-if="oneClickError" class="oneclick-message">{{ oneClickError }}</span>
         <button v-if="!oneClickRunning" type="button" class="oneclick-close" title="关闭提示" aria-label="关闭提示" @click="oneClickDismissed = true">×</button>
+      </div>
+
+      <!-- 顶部集中诊断：受影响设备与现有诊断中的具体原因；检测 / 连接 / 修复入口保持可达 -->
+      <div class="workbench-diagnostics" role="status" aria-live="polite">
+        <div v-if="workbenchProbing" class="workbench-diagnostics-item is-probing">
+          <span class="workbench-diagnostics-probe">正在检测实验硬件连接状态…</span>
+          <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
+        </div>
+        <template v-else>
+          <div v-for="issue in workbenchDeviceIssues" :key="issue.view" class="workbench-diagnostics-item" :class="issue.cls">
+            <span class="workbench-diagnostics-name">{{ issue.label }}</span>
+            <span class="workbench-diagnostics-reason">{{ issue.reason }}</span>
+            <button type="button" class="btn sm" @click="openModule(issue.view)">去修复</button>
+            <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
+          </div>
+          <div v-if="!workbenchDeviceIssues.length && workbenchNoReport" class="workbench-diagnostics-item is-muted">
+            <span>尚未取得实验硬件检测结果</span>
+            <button type="button" class="btn sm ghost" @click="recheckRuntime">重新检测</button>
+          </div>
+          <div v-else-if="!workbenchDeviceIssues.length" class="workbench-diagnostics-item is-ok">
+            <span>{{ readyCount }} / 3 台设备已就绪</span>
+          </div>
+        </template>
       </div>
 
         <div
@@ -446,13 +518,20 @@ onMounted(() => {
           class="workbench-left"
         >
           <div class="workbench-module-card workbench-spec-card">
+            <div v-if="spectrometerUnavailable" class="workbench-unavailable-bar" :class="spectrometerDiagnostic?.state === 'warning' ? 'is-warning' : 'is-error'" role="status">
+              <span>光谱仪不可用：{{ spectrometerDiagnostic?.summary || '连接异常' }}</span>
+              <button type="button" class="btn sm" @click="openModule('spectrometer')">去修复</button>
+              <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
+            </div>
+            <div class="workbench-device-content" :class="{ 'is-unavailable': spectrometerUnavailable }" :inert="spectrometerUnavailable">
             <ExperimentSpectrometerPanel
             :diagnostic="spectrometerDiagnostic"
             :checking="runtime.checking"
             @repair="openModule('spectrometer')"
             @recheck="recheckRuntime"
-            @open-browser="gotoSpectrumBrowser"
+            @open-browser="openSavedSpectrumBrowser"
           />
+            </div>
           </div>
           <div
             class="wb-splitter is-row"
@@ -466,6 +545,12 @@ onMounted(() => {
             @keydown="resize.onRowKeydown"
           ></div>
           <div class="workbench-module-card workbench-energy-card">
+            <div v-if="energymeterUnavailable" class="workbench-unavailable-bar" :class="energymeterDiagnostic?.state === 'warning' ? 'is-warning' : 'is-error'" role="status">
+              <span>能量计不可用：{{ energymeterDiagnostic?.summary || '连接异常' }}</span>
+              <button type="button" class="btn sm" @click="openModule('energymeter')">去修复</button>
+              <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
+            </div>
+            <div class="workbench-device-content" :class="{ 'is-unavailable': energymeterUnavailable }" :inert="energymeterUnavailable">
             <ExperimentEnergyPanel
             horizontal
             :diagnostic="energymeterDiagnostic"
@@ -473,6 +558,7 @@ onMounted(() => {
             @repair="openModule('energymeter')"
             @recheck="recheckRuntime"
           />
+            </div>
           </div>
         </div>
         <div
@@ -488,11 +574,18 @@ onMounted(() => {
         ></div>
         <div class="workbench-right">
           <div class="workbench-module-card workbench-stage-card">
-            <div v-if="stageNeedsAttention" class="workbench-alert" :class="stageBannerClass" role="alert">
+            <div v-if="stageUnavailable" class="workbench-unavailable-bar is-error" role="status">
+              <span>位移平台不可用：{{ stageDiagnostic?.summary || '连接异常' }}</span>
+              <button type="button" class="btn sm" @click="openModule('stage')">去修复</button>
+              <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
+            </div>
+            <div v-else-if="stageNeedsAttention" class="workbench-alert" :class="stageBannerClass" role="alert">
               <span>{{ stageDiagnostic?.summary ?? '尚未取得位移平台检测结果' }}</span>
               <button type="button" class="btn sm" @click="openModule('stage')">去修复</button>
             </div>
+            <div class="workbench-device-content" :class="{ 'is-unavailable': stageUnavailable }" :inert="stageUnavailable">
             <ExperimentStagePanel hide-messages compact-workbench />
+            </div>
           </div>
         </div>
       </div>
@@ -910,6 +1003,25 @@ onMounted(() => {
 .workbench-alert span { min-width: 0; overflow-wrap: anywhere }
 .workbench-alert.is-error { border-color: color-mix(in srgb, var(--bad) 55%, var(--border)); background: color-mix(in srgb, var(--bad) 8%, var(--panel)); color: var(--bad) }
 .workbench-alert.is-warning { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 8%, var(--panel)); color: var(--runtime-warning) }
+
+/* 工作台顶部集中诊断：受影响设备与具体原因 */
+.workbench-diagnostics { display: flex; flex-direction: column; gap: 6px; width: min(1280px, 100%); margin: 0 auto }
+.workbench-diagnostics-item { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; padding: 6px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft); font-size: var(--text-aux); line-height: 1.5 }
+.workbench-diagnostics-item.is-probing { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 6%, var(--panel)) }
+.workbench-diagnostics-item.is-error { border-color: color-mix(in srgb, var(--bad) 55%, var(--border)); background: color-mix(in srgb, var(--bad) 7%, var(--panel)); color: var(--bad) }
+.workbench-diagnostics-item.is-warning { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 7%, var(--panel)); color: var(--runtime-warning) }
+.workbench-diagnostics-item.is-ok { color: var(--good) }
+.workbench-diagnostics-item.is-muted { color: var(--muted) }
+.workbench-diagnostics-probe { color: var(--accent-text) }
+.workbench-diagnostics-name { flex: none; font-weight: 600 }
+.workbench-diagnostics-reason { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; opacity: .92 }
+
+/* 不可用设备控制面板：整卡视觉淡化，inert 阻断鼠标点击与键盘提交 */
+.workbench-device-content { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto }
+.workbench-device-content.is-unavailable { opacity: .45; filter: grayscale(.75) }
+.workbench-unavailable-bar { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; padding: 6px 10px; border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--border)); border-radius: 9px; background: color-mix(in srgb, var(--bad) 8%, var(--panel)); font-size: var(--text-aux); color: var(--bad); line-height: 1.5 }
+.workbench-unavailable-bar.is-warning { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 8%, var(--panel)); color: var(--runtime-warning) }
+.workbench-unavailable-bar span { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere }
 
 @media (max-width: 720px) { .module-grid { grid-template-columns: 1fr } }
 @media (max-width: 520px) { .module-card { gap: 10px; padding: 15px } }

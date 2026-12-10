@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { buildArrowPath, computeScreenGeometry, SCREEN_VIEW_BOX } from '../lib/stageTrajectory'
 
 const props = defineProps<{
@@ -20,7 +20,6 @@ const props = defineProps<{
   calibrating: boolean
   calibrationStage: string
   boundsViolation: boolean
-  trajectoryViolation: boolean
   liveOutOfRange: boolean
   traveledTrail?: Array<[number, number]>
   compact?: boolean
@@ -88,11 +87,58 @@ const boundsRect = computed(() => {
 const hasTrajectory = computed(() => geom.value.mapped.length > 1)
 
 const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
+// ---- 滚轮缩放：指针为锚点，兼容 preserveAspectRatio 留白 ----
+const VB_W = 1000
+const VB_H = 560
+const MIN_ZOOM = 1
+const MAX_ZOOM = 8
+const zoom = ref(1)
+const panX = ref(0)
+const panY = ref(0)
+
+const contentTransform = computed(() =>
+  `translate(${panX.value.toFixed(2)} ${panY.value.toFixed(2)}) scale(${zoom.value.toFixed(4)})`)
+
+function pointerToViewBox(event: WheelEvent): { x: number; y: number } | null {
+  const svg = event.currentTarget as SVGSVGElement | null
+  if (!svg) return null
+  const rect = svg.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return null
+  const fitted = Math.min(rect.width / VB_W, rect.height / VB_H)
+  const offsetX = (rect.width - VB_W * fitted) / 2
+  const offsetY = (rect.height - VB_H * fitted) / 2
+  return {
+    x: (event.clientX - rect.left - offsetX) / fitted,
+    y: (event.clientY - rect.top - offsetY) / fitted,
+  }
+}
+
+function resetView() {
+  zoom.value = MIN_ZOOM
+  panX.value = 0
+  panY.value = 0
+}
+
+function onWheel(event: WheelEvent) {
+  const pointer = pointerToViewBox(event)
+  if (!pointer) return
+  const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15
+  const next = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom.value * factor))
+  if (next === zoom.value) return
+  const worldX = (pointer.x - panX.value) / zoom.value
+  const worldY = (pointer.y - panY.value) / zoom.value
+  panX.value = pointer.x - worldX * next
+  panY.value = pointer.y - worldY * next
+  zoom.value = next
+  event.preventDefault()
+}
 </script>
+
 
 <template>
   <div class="console-screen stage-trajectory-screen" :class="{ 'is-moving': isMoving, 'is-compact': compact }">
-    <svg class="screen-art" :viewBox="SCREEN_VIEW_BOX" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+    <svg class="screen-art" :viewBox="SCREEN_VIEW_BOX" preserveAspectRatio="xMidYMid meet" aria-hidden="true" @wheel="onWheel" @dblclick="resetView">
+      <g :transform="contentTransform">
       <g v-if="boundsRect" class="bounds" :class="{ 'is-out-of-range': boundsViolation }">
         <rect :x="boundsRect.x" :y="boundsRect.y" :width="boundsRect.w" :height="boundsRect.h" />
         <text class="bounds-label" :x="boundsRect.x + boundsRect.w" :y="boundsRect.y - 3" text-anchor="end">{{ boundsLabelMinText }}</text>
@@ -100,7 +146,7 @@ const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
         <text class="bounds-axis-hint" :x="boundsRect.x + boundsRect.w / 2" :y="boundsRect.y - 8" text-anchor="middle">← +X</text>
         <text class="bounds-axis-hint" :x="boundsRect.x + boundsRect.w + 16" :y="boundsRect.y + boundsRect.h / 2" text-anchor="start">↓ +Y</text>
       </g>
-      <path v-if="screenPath" class="trace" :class="{ 'is-out-of-range': trajectoryViolation }" :d="screenPath" />
+      <path v-if="screenPath" class="trace" :d="screenPath" />
       <path v-if="traveledPath" class="trace-traveled" :d="traveledPath" />
       <path v-if="arrowEnd" class="trace-arrow" :d="arrowEnd" />
       <path v-if="arrowStart" class="trace-arrow" :d="arrowStart" />
@@ -109,6 +155,7 @@ const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
         <circle class="live-halo" :cx="livePoint.cx" :cy="livePoint.cy" r="11" />
         <path class="live-cross" :d="liveCross" />
         <circle class="live-core" :cx="livePoint.cx" :cy="livePoint.cy" r="3.4" />
+      </g>
       </g>
     </svg>
     <div class="hud hud-tl" :title="instructionPreview">
@@ -158,7 +205,7 @@ const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
   stroke-linejoin: round;
   filter: drop-shadow(0 0 3px color-mix(in srgb, var(--accent) 40%, transparent));
 }
-:global(:root[data-theme='dark']) .stage-trajectory-screen .trace { stroke: #facc15 }
+:global(:root[data-theme='dark'] .stage-trajectory-screen .trace) { stroke: #facc15 }
 .trace-traveled {
   fill: none;
   stroke: var(--bad);
@@ -212,7 +259,6 @@ const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
 .bounds-axis-hint { fill: color-mix(in srgb, var(--bad) 40%, transparent); font-weight: 500; font-size: 9px; font-family: var(--font-ui); font-variant-numeric: tabular-nums }
 .bounds.is-out-of-range rect { fill: color-mix(in srgb, var(--bad) 14%, transparent); stroke: var(--bad); stroke-width: 1.9; stroke-dasharray: none }
 .bounds.is-out-of-range text { fill: var(--bad) }
-.trace.is-out-of-range { stroke: var(--bad); filter: drop-shadow(0 0 3px color-mix(in srgb, var(--bad) 53%, transparent)) }
 .live.is-out-of-range .live-core { fill: var(--bad); stroke: var(--panel); filter: drop-shadow(0 0 5px var(--bad)) }
 .live.is-out-of-range .live-cross { stroke: var(--bad) }
 /* 已走路程图例：黄点计划 / 红点已走 */
@@ -220,7 +266,7 @@ const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
 .legend-item { display: inline-flex; align-items: center; gap: 4px }
 .legend-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block }
 .legend-plan { background: #d97706 }
-:global(:root[data-theme='dark']) .stage-trajectory-screen .legend-plan { background: #facc15 }
+:global(:root[data-theme='dark'] .stage-trajectory-screen .legend-plan) { background: #facc15 }
 .legend-traveled { background: var(--bad) }
 .hud-tr.calibrating-hud {
   display: flex;
