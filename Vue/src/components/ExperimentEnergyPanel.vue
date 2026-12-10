@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { EnergyMeterDeviceInfo, ExperimentDeviceDiagnostic } from '../lib/backend'
 import {
   energyState,
+  energyDraft,
   ensureEnergyConnected,
   startEnergyMonitor,
   pauseEnergyMonitor,
@@ -11,13 +12,16 @@ import {
   applyEnergyParams,
   disposeEnergyStream,
   formatReadout,
+  toDisplayUnit,
   persistDisplayDigits,
+  digitsForResolution,
 } from '../lib/experimentEnergy'
+import EnergyTrendChart from './EnergyTrendChart.vue'
 
-const props = defineProps<{ diagnostic: ExperimentDeviceDiagnostic | null; checking?: boolean; horizontal?: boolean }>()
+const props = defineProps<{ diagnostic: ExperimentDeviceDiagnostic | null; checking?: boolean; horizontal?: boolean; standalone?: boolean }>()
 const emit = defineEmits<{ (e: 'repair'): void; (e: 'recheck'): void }>()
 
-// ---- 诊断状态（保留原有诊断展示）----
+// ---- 诊断状态 ----
 const state = computed(() => {
   if (props.diagnostic) return props.diagnostic.state
   return props.checking ? 'checking' : 'unknown'
@@ -72,132 +76,121 @@ const meanReadout = computed(() => {
 const rsdReadout = computed(() => energyState.rsdPercent != null ? energyState.rsdPercent.toFixed(2) + '%' : '-- %')
 const shotReadout = computed(() => String(energyState.shotCount))
 
-// ---- 趋势图 SVG ----
-const trendPoints = computed(() => {
-  const history = energyState.history
-  if (history.length === 0) return []
-  const values = history.map(p => formatReadout(p.value).text === '--.-' ? 0 : Number(formatReadout(p.value).text))
-  const min = energyState.minValue != null ? energyState.minValue : Math.min(...values)
-  const max = energyState.maxValue != null ? energyState.maxValue : Math.max(...values)
-  const range = (max - min) || Math.abs(max) || 1
-  const pad = range * 0.1
-  const lo = min - pad
-  const hi = max + pad
-  const w = 300, h = 80, padL = 4, padR = 4, padT = 8, padB = 8
-  const plotW = w - padL - padR
-  const plotH = h - padT - padB
-  return values.map((v, i) => {
-    const x = padL + (history.length === 1 ? plotW / 2 : (i / (history.length - 1)) * plotW)
-    const y = padT + plotH - ((v - lo) / (hi - lo)) * plotH
-    return { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10, value: v, raw: history[i].value }
-  })
+// ---- 趋势图：固定轴域、横轴真实时间、纵轴能量、满刻度取设备应答量程 ----
+const chartPoints = computed(() => energyState.history.map(point => ({
+  index: point.index, value: toDisplayUnit(point.value) ?? 0, timestamp: point.timestamp, phase: point.phase,
+})))
+const chartFullScale = computed(() => {
+  const rawRange = energyState.rangeValue
+  if (typeof rawRange === 'number' && rawRange > 0) {
+    const converted = toDisplayUnit(rawRange)
+    if (converted != null && converted > 0) return converted
+  }
+  const historyMax = energyState.history.reduce((max, point) => Math.max(max, point.value), 0)
+  const convertedMax = toDisplayUnit(historyMax > 0 ? historyMax : 1)
+  return convertedMax && convertedMax > 0 ? convertedMax : 1
 })
-const trendPath = computed(() => {
-  const pts = trendPoints.value
-  if (pts.length === 0) return ''
-  if (pts.length === 1) return `M${pts[0].x} ${pts[0].y}`
-  return 'M' + pts.map(p => `${p.x} ${p.y}`).join(' L')
+const chartAxisLabel = computed(() => energyState.mode === 'power' ? '功率' : '能量')
+
+// Resolution：Low/Medium/High 统一控制主读数与统计的显示位数，并持久化兼容旧值。
+function onResolutionChange() {
+  persistDisplayDigits(digitsForResolution(energyDraft.resolution))
+}
+
+// 波长：四个固定预设 + 明确的「自定义 Edit…」入口
+const wavelengthMode = ref<'preset' | 'edit'>('preset')
+const wavelengthOptions = computed(() => {
+  const fromPresets = presets.value?.wavelength_options ?? []
+  const required = [193, 532, 633, 1064]
+  const set = new Set<number>()
+  for (const w of required) set.add(w)
+  for (const w of fromPresets) if (Number.isFinite(w)) set.add(w)
+  return Array.from(set).sort((a, b) => a - b)
 })
-const trendMeanY = computed(() => {
-  const pts = trendPoints.value
-  if (pts.length === 0 || energyState.mean == null) return null
-  const values = pts.map(p => p.value)
-  const min = energyState.minValue != null ? energyState.minValue : Math.min(...values)
-  const max = energyState.maxValue != null ? energyState.maxValue : Math.max(...values)
-  const range = (max - min) || Math.abs(max) || 1
-  const pad = range * 0.1
-  const lo = min - pad
-  const hi = max + pad
-  const h = 80, padT = 8, padB = 8
-  const plotH = h - padT - padB
-  const meanDisplay = Number(formatReadout(energyState.mean).text) || 0
-  const y = padT + plotH - ((meanDisplay - lo) / (hi - lo)) * plotH
-  return Math.round(y * 10) / 10
+// 设备回读值不在预设列表时，单独显示原值，避免下拉空白。
+const deviceWavelengthOption = computed(() => {
+  const raw = energyState.wavelength
+  if (raw == null || !Number.isFinite(raw)) return null
+  const value = Number(raw)
+  return wavelengthOptions.value.includes(value) ? null : value
 })
-const trendYMaxLabel = computed(() => {
-  const pts = trendPoints.value
-  if (pts.length === 0) return ''
-  const { text, unit } = formatReadout(energyState.maxValue ?? pts[pts.length - 1].raw)
-  return `${text} ${unit}`
-})
-const trendLastLabel = computed(() => {
-  const pts = trendPoints.value
-  if (pts.length === 0) return ''
-  const { text, unit } = formatReadout(pts[pts.length - 1].raw)
-  return `#${energyState.shotCount} ${text} ${unit}`
-})
-const trendAxisY = computed(() => {
-  const mode = presets.value?.mode ?? energyState.mode
-  return mode === 'power' ? '功率' : '能量'
+// 下拉与草稿同步：预设选择即时写回；自定义 Edit 保留设备原值。
+const wavelengthSelect = computed<string>({
+  get: () => energyDraft.wavelength,
+  set: (value) => {
+    if (value === 'edit') {
+      wavelengthMode.value = 'edit'
+      const raw = energyState.wavelength
+      if (raw != null && Number.isFinite(raw)) energyDraft.wavelength = String(raw)
+      return
+    }
+    wavelengthMode.value = 'preset'
+    energyDraft.wavelength = value
+    if (energyState.connected) void pushWavelength()
+  },
 })
 
-// ---- 表单草稿 ----
-const wavelength = ref('')
-const range = ref('auto')
-const threshold = ref('')
-const avgTimeMs = ref('')
-const avgCount = ref('1')
-const displayDigits = ref<3 | 4 | 5>(energyState.displayDigits)
-const userModified = ref({ wavelength: false, range: false, threshold: false, avgTime: false, avgCount: false })
+// ---- 草稿初始化：只在探头身份变化时回填，SSE 不覆盖草稿 ----
 const lastSensorKey = ref('')
-
 watch(() => presets.value, (p) => {
   if (!p) return
   const sensorKey = `${device.value?.model_name ?? ''}-${device.value?.sensor_name ?? ''}-${device.value?.serial_number ?? ''}`
   if (lastSensorKey.value === sensorKey) return
   lastSensorKey.value = sensorKey
-  userModified.value = { wavelength: false, range: false, threshold: false, avgTime: false, avgCount: false }
-  if (p.wavelength_nm != null) wavelength.value = String(p.wavelength_nm)
-  if (p.range_default != null) range.value = String(p.range_default)
-  if (p.trigger_threshold != null) threshold.value = `${p.trigger_threshold}%`
+  energyDraft.wavelength = p.wavelength_nm != null ? String(p.wavelength_nm) : ''
+  wavelengthMode.value = 'preset'
+  energyDraft.range = p.range_default != null ? String(p.range_default) : 'auto'
+  // 用户指定默认 10%；连接后另显驱动实际回读，不把旧阈值抄进草稿。
+  energyDraft.threshold = '10%'
 }, { immediate: true })
 
-// 同步 energyState 到表单（后端推送后回填）
-watch(() => energyState.wavelength, (v) => {
-  if (!userModified.value.wavelength && v != null) wavelength.value = String(v)
-})
-watch(() => energyState.rangeValue, (v) => {
-  if (!userModified.value.range && v != null) range.value = String(v)
-})
-watch(() => energyState.triggerThreshold, (v) => {
-  if (!userModified.value.threshold && v != null) threshold.value = `${v}%`
-})
-watch(() => energyState.avgTimeMs, (v) => {
-  if (!userModified.value.avgTime && v != null) avgTimeMs.value = String(v)
-})
-watch(() => energyState.avgCount, (v) => {
-  if (!userModified.value.avgCount && v != null) avgCount.value = String(v)
-})
 
-// 显示位数切换：实时持久化并同步主读数与均值精度
-function onDisplayDigitsChange() {
-  const next = displayDigits.value
-  energyState.displayDigits = next
-  persistDisplayDigits(next)
+
+const energyRangeLabels: Record<number, string> = {
+  0.0068: '6.8 mJ', 0.068: '68 mJ', 0.68: '680 mJ', 6.8: '6.8 J',
 }
-
-// 波长 datalist 选项
-const wavelengthOptions = computed(() => {
-  const fromPresets = presets.value?.wavelength_options ?? []
-  const fallback = [266, 355, 532, 1064]
-  const set = new Set<number>()
-  for (const w of fromPresets) if (Number.isFinite(w)) set.add(w)
-  for (const w of fallback) set.add(w)
-  return Array.from(set).sort((a, b) => a - b)
-})
-
-// 量程选项
+function rangeLabel(value: string | number): string {
+  if (value === 'auto') return '自动'
+  const numeric = Number(value)
+  if (Number.isFinite(numeric) && energyRangeLabels[numeric]) return energyRangeLabels[numeric]
+  const converted = toDisplayUnit(numeric)
+  return converted != null ? `${converted} ${energyState.displayUnit}` : String(value)
+}
+// 量程：API 选项 + 用户要求的四档标称量程（去重）
 const rangeOptions = computed(() => {
-  if (presets.value && presets.value.range_options.length > 0) return presets.value.range_options
-  // 兜底：设备就绪但 presets 为空时提供常用档位
-  return [
-    { label: '自动', value: 'auto' },
-    { label: '3 µJ', value: 3 },
-    { label: '30 µJ', value: 30 },
-    { label: '300 µJ', value: 300 },
-    { label: '3 mJ', value: 3000 },
-  ]
+  const api = presets.value?.range_options ?? []
+  const seen = new Set<string>()
+  const out: Array<{ label: string; value: string | number }> = []
+  for (const opt of api) {
+    const key = String(opt.value)
+    if (!seen.has(key)) { seen.add(key); out.push({ label: opt.label || rangeLabel(opt.value), value: opt.value }) }
+  }
+  if (presets.value?.mode === 'energy') {
+    for (const [value, label] of Object.entries(energyRangeLabels)) {
+      const step = Number(value)
+      if (!seen.has(String(step))) { seen.add(String(step)); out.push({ label, value: step }) }
+    }
+  }
+  return out
 })
+
+// 确认后端实际回读量程；Select 仍保留用户选中的名义档位。
+const confirmedRangeReadout = computed(() => {
+  const raw = energyState.rangeValue
+  if (raw == null) return ''
+  if (typeof raw === 'number') {
+    const converted = toDisplayUnit(raw)
+    return converted != null ? converted.toFixed(Math.abs(converted) >= 100 ? 0 : 3) + ' ' + energyState.displayUnit : String(raw)
+  }
+  return String(raw)
+})
+
+// Resolution：Low=1 / Medium=2 / High=3
+const resolutionOptions = [
+  { label: 'Low', value: 1 },
+  { label: 'Medium', value: 2 },
+  { label: 'High', value: 3 },
+]
 
 // 触发阈值
 const triggerSupported = computed(() => presets.value?.trigger_supported ?? energyState.mode === 'energy')
@@ -205,7 +198,6 @@ const triggerRangeHint = computed(() => {
   if (!presets.value || !triggerSupported.value) return ''
   return `${presets.value.trigger_min ?? 1}–${presets.value.trigger_max ?? 99}%`
 })
-
 const wavelengthHint = computed(() => {
   if (!presets.value) return ''
   const min = presets.value.wavelength_min_nm
@@ -214,96 +206,122 @@ const wavelengthHint = computed(() => {
   return ''
 })
 
-// 自由输入校验：超出探头波长范围时拒绝下发并提示（后端 setWavelength 同样会拒绝）
+// 自由输入校验：超出探头波长范围时拒绝下发并提示
 const wavelengthError = ref('')
 const effectiveWavelength = computed(() => {
-  const wl = parseNumber(wavelength.value)
+  const wl = parseNumber(energyDraft.wavelength)
   const min = presets.value?.wavelength_min_nm
   const max = presets.value?.wavelength_max_nm
   if (wl == null) return null
-  if (min != null && max != null && (wl < min || wl > max)) {
-    return null
-  }
+  if (min != null && max != null && (wl < min || wl > max)) return null
   return wl
 })
 
 // ---- 按钮状态 ----
-const canStart = computed(() => !energyState.monitoring && !energyState.busy && state.value !== 'error' && state.value !== 'warning')
-const canPause = computed(() => energyState.monitoring && !energyState.busy)
+const canStart = computed(() => !energyState.busy && state.value !== 'error' && state.value !== 'warning' && (energyState.paused || !energyState.monitoring))
+const canPause = computed(() => energyState.monitoring && !energyState.paused && !energyState.busy)
 const canStop = computed(() => energyState.monitoring && !energyState.busy)
 const canClear = computed(() => energyState.shotCount > 0 && !energyState.busy)
 const isPaused = computed(() => energyState.paused && energyState.monitoring)
-
 const startLabel = computed(() => isPaused.value ? '继续监控' : '开始监控')
 
-// ---- 参数下发 ----
-async function pushParams() {
-  const params: { wavelength_nm?: number | null; range_value?: string | number | null; trigger_threshold?: number | null; avg_time_ms?: number | null; avg_count?: number | null } = {}
-  const wl = effectiveWavelength.value
-  if (wl != null) params.wavelength_nm = wl
-  if (range.value && range.value !== 'auto') {
-    const rv = parseNumber(range.value)
-    if (rv != null) params.range_value = rv
-  } else {
-    params.range_value = 'auto'
-  }
-  const tl = parseThreshold(threshold.value)
-  if (tl != null && triggerSupported.value) params.trigger_threshold = tl
-  const at = parseNumber(avgTimeMs.value)
-  if (at != null && at > 0) params.avg_time_ms = at
-  const ac = parseNumber(avgCount.value)
-  if (ac != null && ac > 0) params.avg_count = Math.floor(ac)
-  await applyEnergyParams(params)
-}
-
+// ---- 参数下发：只发送刚确认编辑的字段，避免改阈值时重写波长/量程 ----
 function parseNumber(raw: string): number | null {
-  const n = Number(raw.trim())
+  const trimmed = raw.trim()
+  if (trimmed === '') return null
+  const n = Number(trimmed)
   return Number.isFinite(n) ? n : null
 }
-
 function parseThreshold(raw: string): number | null {
   const cleaned = raw.replace('%', '').trim()
+  if (cleaned === '') return null
   const n = Number(cleaned)
-  return Number.isFinite(n) ? n : null
+  return Number.isFinite(n) && n > 0 && n <= 100 ? n : null
 }
-
+function wavelengthInRange(wl: number | null): boolean {
+  if (wl == null) return true
+  const min = presets.value?.wavelength_min_nm
+  const max = presets.value?.wavelength_max_nm
+  return min != null && max != null ? wl >= min && wl <= max : true
+}
+function validateEnergyDraft(): string {
+  const wl = parseNumber(energyDraft.wavelength)
+  if (energyDraft.wavelength.trim() !== '' && (!wl || !wavelengthInRange(wl))) return '波长 ' + energyDraft.wavelength + ' nm 超出探头范围，已忽略'
+  if (energyDraft.range !== 'auto') {
+    const rv = parseNumber(energyDraft.range)
+    if (!rv || rv <= 0) return '量程需为正数'
+  }
+  const tl = parseThreshold(energyDraft.threshold)
+  if (triggerSupported.value && !tl) return '触发阈值需为 1–100%'
+  if (energyDraft.avgTimeMs.trim() !== '') {
+    const at = parseNumber(energyDraft.avgTimeMs)
+    if (!at || at <= 0) return '采集时间需为正数'
+  }
+  if (energyDraft.avgCount.trim() !== '') {
+    const ac = parseNumber(energyDraft.avgCount)
+    if (!ac || ac <= 0) return '平均次数需为正整数'
+  }
+  return ''
+}
+async function pushWavelength() {
+  const wl = effectiveWavelength.value
+  if (wl == null) { wavelengthError.value = '波长超出探头范围，已忽略'; return }
+  wavelengthError.value = ''
+  await applyEnergyParams({ wavelength_nm: wl })
+}
+async function pushRange() {
+  const rv = energyDraft.range === 'auto' ? 'auto' : parseNumber(energyDraft.range)
+  if (rv == null) return
+  await applyEnergyParams({ range_value: rv })
+}
+async function pushThreshold() {
+  const tl = parseThreshold(energyDraft.threshold)
+  if (tl == null || !triggerSupported.value) return
+  await applyEnergyParams({ trigger_threshold: tl })
+}
+async function pushAvg() {
+  const params: { avg_time_ms?: number; avg_count?: number } = {}
+  const at = parseNumber(energyDraft.avgTimeMs)
+  if (at != null && at > 0) params.avg_time_ms = at
+  const ac = parseNumber(energyDraft.avgCount)
+  if (ac != null && ac > 0) params.avg_count = Math.floor(ac)
+  if (params.avg_time_ms == null && params.avg_count == null) return
+  await applyEnergyParams(params)
+}
 function onWavelengthBlur() {
-  userModified.value.wavelength = true
-  const wl = parseNumber(wavelength.value)
+  const wl = parseNumber(energyDraft.wavelength)
   const min = presets.value?.wavelength_min_nm
   const max = presets.value?.wavelength_max_nm
   if (wl != null && min != null && max != null && (wl < min || wl > max)) {
-    wavelengthError.value = `波长 ${wl} nm 超出探头范围 ${min}–${max} nm，已忽略该输入`
+    wavelengthError.value = '波长 ' + wl + ' nm 超出探头范围 ' + min + '–' + max + ' nm，已忽略该输入'
     return
   }
   wavelengthError.value = ''
-  if (energyState.connected) void pushParams()
+  if (energyState.connected) void pushWavelength()
 }
-function onRangeChange() { userModified.value.range = true; if (energyState.connected) void pushParams() }
-function onThresholdBlur() { userModified.value.threshold = true; if (energyState.connected) void pushParams() }
-function onAvgTimeBlur() { userModified.value.avgTime = true; if (energyState.connected) void pushParams() }
-function onAvgCountBlur() { userModified.value.avgCount = true; if (energyState.connected) void pushParams() }
+function onRangeChange() { if (energyState.connected) void pushRange() }
+function onThresholdBlur() { if (energyState.connected) void pushThreshold() }
+function onAvgTimeBlur() { if (energyState.connected) void pushAvg() }
+function onAvgCountBlur() { if (energyState.connected) void pushAvg() }
 
 async function onStart() {
-  userModified.value = { wavelength: false, range: false, threshold: false, avgTime: false, avgCount: false }
-  if (wavelength.value.trim() !== '' && effectiveWavelength.value == null) {
-    wavelengthError.value = '波长超出探头范围，已忽略；请调整波长或更换探头'
-  } else {
-    wavelengthError.value = ''
-  }
-  const options: { wavelength_nm?: number; range_value?: string | number; trigger_threshold?: number; mode?: 'energy' | 'power'; avg_time_ms?: number; avg_count?: number } = {}
+  const invalid = validateEnergyDraft()
+  if (invalid) { wavelengthError.value = invalid; return }
+  wavelengthError.value = ''
+  const options: { wavelength_nm?: number; range_value?: string | number; trigger_threshold?: number; mode?: 'energy' | 'power'; avg_time_ms?: number; avg_count?: number; resolution?: 1 | 2 | 3 } = {}
   const wl = effectiveWavelength.value
   if (wl != null) options.wavelength_nm = wl
-  if (range.value && range.value !== 'auto') {
-    const rv = parseNumber(range.value)
+  if (energyDraft.range !== 'auto') {
+    const rv = parseNumber(energyDraft.range)
     if (rv != null) options.range_value = rv
   }
-  const tl = parseThreshold(threshold.value)
+  const tl = parseThreshold(energyDraft.threshold)
   if (tl != null && triggerSupported.value) options.trigger_threshold = tl
-  const at = parseNumber(avgTimeMs.value)
+  const at = parseNumber(energyDraft.avgTimeMs)
   if (at != null && at > 0) options.avg_time_ms = at
-  const ac = parseNumber(avgCount.value)
+  const ac = parseNumber(energyDraft.avgCount)
   if (ac != null && ac > 0) options.avg_count = Math.floor(ac)
+  options.resolution = energyDraft.resolution
   if (presets.value?.mode) options.mode = presets.value.mode
   await startEnergyMonitor(options)
 }
@@ -326,14 +344,6 @@ onBeforeUnmount(() => { disposeEnergyStream() })
         <span v-if="archTag" class="arch-tag">{{ archTag }}</span>
       </div>
       <div class="energy-actions">
-        <label class="energy-digits">
-          <span>显示位数</span>
-          <select v-model="displayDigits" aria-label="显示位数" @change="onDisplayDigitsChange">
-            <option :value="3">3 位</option>
-            <option :value="4">4 位</option>
-            <option :value="5">5 位</option>
-          </select>
-        </label>
         <button v-if="needsAttention" type="button" class="btn sm" :class="state === 'error' ? 'danger' : 'warn'" @click="emit('repair')">去修复</button>
         <button type="button" class="btn sm ghost" @click="emit('recheck')">重检</button>
       </div>
@@ -345,9 +355,20 @@ onBeforeUnmount(() => { disposeEnergyStream() })
     <div v-if="energyState.error || energyState.lastError || (state === 'error' && !diagnostic)" class="energy-alert is-error" role="alert">
       <span>{{ energyState.error || energyState.lastError || '能量计连接异常' }}</span>
     </div>
+    <p v-if="energyState.notice" class="energy-notice" role="status">{{ energyState.notice }}</p>
 
-    <div class="energy-body" :class="{ 'is-horizontal': horizontal }">
-      <div class="energy-col energy-col-readout">
+    <div class="energy-body" :class="{ 'is-horizontal': horizontal, 'is-standalone': standalone }">
+      <div class="energy-chart-card">
+        <div class="energy-chart-head">
+          <strong>实时能量趋势</strong>
+          <span>{{ chartAxisLabel }} · 满刻度 {{ chartFullScale.toFixed(chartFullScale >= 100 ? 0 : 1) }} {{ energyState.displayUnit }} · 横轴真实时间</span>
+        </div>
+        <div class="energy-chart-wrap">
+          <EnergyTrendChart :points="chartPoints" :unit-label="energyState.displayUnit" :full-scale="chartFullScale" :axis-label="chartAxisLabel" />
+        </div>
+      </div>
+
+      <div class="energy-side">
         <div class="energy-readout">
           <div class="energy-main">
             <span class="energy-value mono">{{ mainReadout }}</span>
@@ -363,57 +384,42 @@ onBeforeUnmount(() => { disposeEnergyStream() })
         </div>
         <div class="energy-buttons">
           <button type="button" class="btn primary" :disabled="!canStart" :title="!canStart ? (state === 'error' ? '设备连接异常' : state === 'warning' ? '设备被占用' : '请先检测设备') : ''" @click="onStart">{{ startLabel }}</button>
-          <button type="button" class="btn" :disabled="!canPause" :title="!canPause ? (energyState.monitoring ? '监控中无法暂停' : '未开始监控') : ''" @click="onPause">暂停监控</button>
+          <button type="button" class="btn" :disabled="!canPause" :title="!canPause ? (energyState.monitoring ? (energyState.paused ? '已暂停' : '监控中无法暂停') : '未开始监控') : ''" @click="onPause">暂停监控</button>
           <button type="button" class="btn" :disabled="!canStop" :title="!canStop ? '未开始监控' : ''" @click="onStop">停止释放</button>
           <button type="button" class="btn" :disabled="!canClear" :title="!canClear ? (energyState.shotCount === 0 ? '暂无数据' : '统计中无法清零') : ''" @click="onClear">清零统计</button>
         </div>
-      </div>
-      <div class="energy-col energy-col-trend">
-        <div class="energy-trend">
-          <div class="trend-grid">
-            <span class="axis-y">{{ trendAxisY }}</span>
-            <span class="axis-x">脉冲序号 #</span>
-            <svg v-if="energyState.history.length > 0" class="trend-svg" viewBox="0 0 300 80" preserveAspectRatio="none" aria-hidden="true">
-              <line v-if="trendMeanY != null" :x1="0" :x2="300" :y1="trendMeanY" :y2="trendMeanY" stroke="var(--accent)" stroke-width="1" stroke-dasharray="4 4" opacity="0.6" />
-              <path :d="trendPath" fill="none" stroke="var(--good)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
-              <circle v-for="(p, i) in trendPoints" :key="i" :cx="p.x" :cy="p.y" r="2" fill="var(--good)" />
-            </svg>
-            <div v-if="energyState.history.length > 0" class="trend-labels">
-              <span class="trend-max">{{ trendYMaxLabel }}</span>
-              <span class="trend-last">{{ trendLastLabel }}</span>
-            </div>
-            <div v-else class="trend-hint">
-              <template v-if="state === 'error'">能量计连接异常，点击「去修复」检查驱动与占用情况</template>
-              <template v-else-if="state === 'warning'">能量计被其他程序占用，请先释放或前往修复</template>
-              <template v-else-if="energyState.connected">点击「开始监控」后实时绘制逐发脉冲能量趋势</template>
-              <template v-else-if="state === 'checking'">正在检测能量计连接…</template>
-              <template v-else>等待能量计检测结果</template>
-            </div>
-          </div>
-        </div>
+
         <div class="energy-fields">
           <label class="ctl">波长 (nm)
-            <input v-model="wavelength" type="text" inputmode="decimal" list="wavelength-options" aria-label="波长" :class="{ 'is-error': wavelengthError }" @blur="onWavelengthBlur" @keyup.enter="onWavelengthBlur" />
-            <datalist id="wavelength-options">
-              <option v-for="w in wavelengthOptions" :key="w" :value="w">{{ w }} nm</option>
-            </datalist>
+            <select v-model="wavelengthSelect" aria-label="波长选择">
+              <option v-for="w in wavelengthOptions" :key="w" :value="String(w)">{{ w }} nm</option>
+              <option v-if="deviceWavelengthOption != null" :key="'device-' + deviceWavelengthOption" :value="String(deviceWavelengthOption)">{{ deviceWavelengthOption }} nm（当前）</option>
+              <option value="edit">自定义 Edit…</option>
+            </select>
+            <input v-if="wavelengthMode === 'edit'" v-model="energyDraft.wavelength" type="text" inputmode="decimal" aria-label="自定义波长" :class="{ 'is-error': wavelengthError }" @blur="onWavelengthBlur" @keyup.enter="onWavelengthBlur" />
           </label>
           <label class="ctl">量程
-            <select v-model="range" aria-label="量程" @change="onRangeChange">
+            <select v-model="energyDraft.range" aria-label="量程" @change="onRangeChange">
               <option v-for="opt in rangeOptions" :key="String(opt.value)" :value="String(opt.value)">{{ opt.label }}</option>
+            </select>
+            <span v-if="confirmedRangeReadout" class="range-readout">实际 {{ confirmedRangeReadout }}</span>
+          </label>
+          <label class="ctl">Resolution
+            <select v-model="energyDraft.resolution" aria-label="Resolution" @change="onResolutionChange">
+              <option v-for="opt in resolutionOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
             </select>
           </label>
           <label class="ctl" :class="{ disabled: !triggerSupported }">触发阈值
-            <input v-model="threshold" type="text" aria-label="触发阈值" :disabled="!triggerSupported" @blur="onThresholdBlur" @keyup.enter="onThresholdBlur" />
+            <input v-model="energyDraft.threshold" type="text" aria-label="触发阈值" :disabled="!triggerSupported" @blur="onThresholdBlur" @keyup.enter="onThresholdBlur" />
           </label>
           <label class="ctl">采集时间 (ms)
-            <input v-model="avgTimeMs" type="text" inputmode="decimal" list="avgtime-options" aria-label="采集时间" :placeholder="energyState.avgTimeMs != null ? String(energyState.avgTimeMs) : '沿用硬件默认'" @blur="onAvgTimeBlur" @keyup.enter="onAvgTimeBlur" />
+            <input v-model="energyDraft.avgTimeMs" type="text" inputmode="decimal" list="avgtime-options" aria-label="采集时间" :placeholder="energyState.avgTimeMs != null ? String(energyState.avgTimeMs) : '沿用硬件默认'" @blur="onAvgTimeBlur" @keyup.enter="onAvgTimeBlur" />
             <datalist id="avgtime-options">
               <option v-for="v in [1, 10, 50, 100, 500, 1000]" :key="v" :value="v">{{ v }} ms</option>
             </datalist>
           </label>
           <label class="ctl">平均次数
-            <input v-model="avgCount" type="text" inputmode="numeric" aria-label="平均次数" @blur="onAvgCountBlur" @keyup.enter="onAvgCountBlur" />
+            <input v-model="energyDraft.avgCount" type="text" inputmode="numeric" aria-label="平均次数" @blur="onAvgCountBlur" @keyup.enter="onAvgCountBlur" />
           </label>
         </div>
         <div class="energy-hint-line">
@@ -431,7 +437,7 @@ onBeforeUnmount(() => { disposeEnergyStream() })
 </template>
 
 <style scoped>
-.energy-panel { --runtime-warning: #94600d; display: flex; flex-direction: column; gap: 10px }
+.energy-panel { --runtime-warning: #94600d; display: flex; flex-direction: column; gap: 10px; min-height: 0 }
 :global(:root[data-theme=dark] .energy-panel) { --runtime-warning: #efbe66 }
 .energy-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; padding-bottom: 8px; border-bottom: 1px solid var(--border) }
 .energy-title { display: flex; align-items: center; gap: 8px; min-width: 0 }
@@ -452,9 +458,19 @@ onBeforeUnmount(() => { disposeEnergyStream() })
 .energy-alert.is-error { border-color: color-mix(in srgb, var(--bad) 55%, var(--border)); background: color-mix(in srgb, var(--bad) 8%, var(--panel)); color: var(--bad) }
 .energy-alert.is-warning { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 8%, var(--panel)); color: var(--runtime-warning) }
 .energy-alert span { overflow-wrap: anywhere }
-.energy-body { display: flex; flex-direction: column; gap: 10px }
-.energy-body.is-horizontal { display: grid; grid-template-columns: minmax(240px, 0.92fr) minmax(280px, 1.35fr); gap: 14px; align-items: stretch }
-.energy-col { display: flex; flex-direction: column; gap: 10px; min-width: 0 }
+.energy-notice { margin: 0; font-size: var(--text-aux); color: var(--good) }
+.energy-body { display: flex; flex-direction: column; gap: 10px; min-height: 0; flex: 1 1 auto }
+.energy-body.is-horizontal { display: grid; grid-template-columns: minmax(280px, 1.6fr) minmax(300px, 1fr); grid-template-rows: minmax(260px, 1fr); gap: 12px; align-items: stretch }
+/* 独立页：组件层明确控左图右，右列更宽；联合工作台仍用 is-horizontal。 */
+.energy-body.is-standalone { display: grid; grid-template-columns: minmax(300px, 1fr) minmax(380px, 1.7fr); grid-template-areas: 'controls chart'; gap: 12px; align-items: stretch }
+.energy-body.is-standalone .energy-side { grid-area: controls }
+.energy-body.is-standalone .energy-chart-card { grid-area: chart }
+.energy-chart-card { display: flex; flex-direction: column; gap: 8px; min-height: 0; border: 1px solid var(--border); border-radius: 12px; padding: 10px; background: var(--panel-soft) }
+.energy-chart-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap }
+.energy-chart-head strong { font-size: var(--text-body); font-weight: 600 }
+.energy-chart-head span { font-size: var(--text-aux); color: var(--muted); font-variant-numeric: tabular-nums }
+.energy-chart-wrap { flex: 1 1 auto; min-height: 220px; position: relative }
+.energy-side { display: flex; flex-direction: column; gap: 10px; min-width: 0 }
 .energy-readout { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); border-radius: 10px; background: var(--panel-soft) }
 .energy-main { display: flex; flex-direction: column; gap: 2px; min-width: 0 }
 .energy-value { font-size: 26px; font-weight: 600; color: var(--text); font-family: var(--font-ui); font-variant-numeric: tabular-nums }
@@ -468,24 +484,16 @@ onBeforeUnmount(() => { disposeEnergyStream() })
 .stat-value { font-size: var(--text-body); font-weight: 600; color: var(--text) }
 .energy-buttons { display: flex; gap: 6px; flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 8px }
 .energy-buttons .btn { white-space: nowrap; flex: 1; min-width: 0 }
-.energy-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 8px; align-items: end }
+.energy-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 8px; align-items: end }
 .ctl { display: flex; flex-direction: column; gap: 3px; min-width: 0; font-size: var(--text-aux); color: var(--muted); white-space: nowrap }
 .ctl input, .ctl select { width: 100%; min-width: 0; box-sizing: border-box; min-height: 32px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--text); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-size: var(--text-body) }
 .ctl.disabled { opacity: .5 }
 .energy-hint-line { display: flex; flex-wrap: wrap; gap: 2px; align-items: center; font-size: var(--text-aux); color: var(--muted); padding: 0 2px; opacity: .85 }
 .energy-hint-line .hint-error { color: var(--bad); opacity: 1; font-weight: 600 }
+.range-readout { font-size: var(--text-aux); color: var(--muted); font-variant-numeric: tabular-nums }
 .ctl input.is-error { border-color: color-mix(in srgb, var(--bad) 60%, var(--border)); background: color-mix(in srgb, var(--bad) 8%, var(--panel)) }
-.energy-trend { flex: 1 1 auto; min-height: 92px }
-.trend-grid { position: relative; height: 110px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background-color: var(--panel-soft); background-image: repeating-linear-gradient(to right, color-mix(in srgb, var(--border) 55%, transparent) 0 1px, transparent 1px 25%), repeating-linear-gradient(to bottom, color-mix(in srgb, var(--border) 55%, transparent) 0 1px, transparent 1px 25%) }
-.axis-y { position: absolute; top: 6px; left: 8px; font-size: var(--text-aux); color: var(--faint) }
-.axis-x { position: absolute; bottom: 6px; right: 8px; font-size: var(--text-aux); color: var(--faint) }
-.trend-svg { position: absolute; inset: 0; width: 100%; height: 100% }
-.trend-labels { position: absolute; top: 4px; right: 8px; display: flex; flex-direction: column; align-items: flex-end; gap: 1px; font-size: var(--text-aux); color: var(--faint); pointer-events: none }
-.trend-max { color: var(--good) }
-.trend-last { color: var(--accent-text) }
-.trend-hint { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 0 14px; text-align: center; font-size: var(--text-aux); color: var(--muted); line-height: 1.6 }
 @media (max-width: 900px) {
-  .energy-body.is-horizontal { grid-template-columns: minmax(0, 1fr) }
-  .energy-fields { grid-template-columns: repeat(auto-fit, minmax(90px, 1fr)) }
+  .energy-body.is-horizontal, .energy-body.is-standalone { grid-template-columns: minmax(0, 1fr); grid-template-areas: 'chart' 'controls' }
+  .energy-fields { grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)) }
 }
 </style>

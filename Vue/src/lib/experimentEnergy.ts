@@ -1,10 +1,12 @@
 import { reactive, watch } from 'vue'
 import { request, service } from './backend'
 
+// 后端 EnergyMeterManager.history.timestamp 是 ISO 8601 字符串；兼容模拟 epoch 秒/毫秒。
 export interface EnergyMeterHistoryPoint {
   index: number
   value: number
-  timestamp: number
+  timestamp: number | string
+  phase?: string
 }
 
 export interface EnergyMeterStatus {
@@ -35,6 +37,7 @@ export interface EnergyMeterStatus {
   avg_count?: number | null
 }
 
+// confirmed 状态：只由 REST/SSE 应答写入，不作为用户编辑表单。
 export const energyState = reactive({
   connected: false,
   monitoring: false,
@@ -68,6 +71,16 @@ export const energyState = reactive({
   error: '',
 })
 
+// 可编辑草稿：联合采集与开始监控使用这份值，SSE 不覆盖。
+export const energyDraft = reactive({
+  wavelength: '',
+  range: 'auto',
+  threshold: '',
+  avgTimeMs: '',
+  avgCount: '1',
+  resolution: 2 as 1 | 2 | 3,
+})
+
 // 显示位数持久化（有效数字位数 3 / 4 / 5）
 const DIGITS_KEY = 'simlibs.energymeter.digits.v1'
 function loadDisplayDigits(): 3 | 4 | 5 {
@@ -78,10 +91,11 @@ function loadDisplayDigits(): 3 | 4 | 5 {
   } catch { /* ignore */ }
   return 4
 }
-function persistDisplayDigits(digits: 3 | 4 | 5) {
+export function persistDisplayDigits(digits: 3 | 4 | 5) {
   try { localStorage.setItem(DIGITS_KEY, String(digits)) } catch { /* ignore */ }
 }
 energyState.displayDigits = loadDisplayDigits()
+energyDraft.resolution = ({ 3: 1, 4: 2, 5: 3 } as Record<3 | 4 | 5, 1 | 2 | 3>)[energyState.displayDigits] ?? 2
 
 function applyStatus(status: EnergyMeterStatus | null | undefined) {
   if (!status || typeof status !== 'object') return
@@ -113,29 +127,26 @@ function applyStatus(status: EnergyMeterStatus | null | undefined) {
 }
 
 // ---- 单位换算：国际单位 J/W -> 显示单位 ----
-function toDisplayUnit(value: number | null): number | null {
+export function toDisplayUnit(value: number | null): number | null {
   if (value == null || !Number.isFinite(value)) return null
   const unit = energyState.displayUnit
   if (unit === 'mJ' || unit === 'mW') return value * 1e3
-  if (unit === '\u00b5J' || unit === '\u00b5W') return value * 1e6
+  if (unit === 'µJ' || unit === 'µW') return value * 1e6
   if (unit === 'nJ' || unit === 'nW') return value * 1e9
   return value
 }
 
-function formatReadout(value: number | null): { text: string; unit: string } {
+const RESOLUTION_DIGITS: Record<1 | 2 | 3, 3 | 4 | 5> = { 1: 3, 2: 4, 3: 5 }
+export function digitsForResolution(resolution: 1 | 2 | 3): 3 | 4 | 5 {
+  return RESOLUTION_DIGITS[resolution] ?? 4
+}
+
+export function formatReadout(value: number | null): { text: string; unit: string } {
   const converted = toDisplayUnit(value)
   if (converted == null || !Number.isFinite(converted)) return { text: '--.-', unit: energyState.displayUnit }
-  const abs = Math.abs(converted)
-  let text: string
-  // 按有效数字位数格式化，避免跳科学计数法，数值整洁
-  const digits = energyState.displayDigits
-  if (abs !== 0 && (abs >= 1e-4 || abs >= 1)) {
-    text = converted.toPrecision(digits).replace(/\.?0+$/, '')
-    if (/e[+-]/i.test(text)) text = converted.toFixed(Math.max(0, digits - 1 - Math.floor(Math.log10(abs))))
-  } else {
-    text = converted.toPrecision(digits)
-  }
-  return { text, unit: energyState.displayUnit }
+  // 显示层直接按 Resolution 1/2/3 控制小数位数；旧 3/4/5 仅保留给存储迁移。
+  const decimals = energyDraft.resolution
+  return { text: converted.toFixed(decimals), unit: energyState.displayUnit }
 }
 
 // ---- REST 封装 ----
@@ -146,7 +157,10 @@ export async function refreshEnergyStatus() {
   return status
 }
 
-export async function startEnergyMonitor(options?: { wavelength_nm?: number; range_value?: string | number; trigger_threshold?: number; mode?: 'energy' | 'power'; avg_time_ms?: number; avg_count?: number }) {
+export async function startEnergyMonitor(options?: {
+  wavelength_nm?: number; range_value?: string | number; trigger_threshold?: number;
+  mode?: 'energy' | 'power'; avg_time_ms?: number; avg_count?: number; resolution?: 1 | 2 | 3;
+}) {
   if (energyState.busy) return
   energyState.busy = true; energyState.error = ''; energyState.notice = ''
   try {
@@ -201,7 +215,10 @@ export async function clearEnergyStats() {
   } finally { energyState.busy = false }
 }
 
-export async function applyEnergyParams(params: { wavelength_nm?: number | null; range_value?: string | number | null; trigger_threshold?: number | null; avg_time_ms?: number | null; avg_count?: number | null }) {
+export async function applyEnergyParams(params: {
+  wavelength_nm?: number | null; range_value?: string | number | null; trigger_threshold?: number | null;
+  avg_time_ms?: number | null; avg_count?: number | null;
+}) {
   if (energyState.busy) return
   energyState.busy = true; energyState.error = ''
   try {
@@ -315,5 +332,3 @@ export function disposeEnergyStream() {
   energyDisposed = true
   stopEnergyStream()
 }
-
-export { formatReadout, toDisplayUnit, persistDisplayDigits }

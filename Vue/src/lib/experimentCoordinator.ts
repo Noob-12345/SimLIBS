@@ -3,7 +3,7 @@ import { request, service } from './backend'
 import { ensureEnergyConnected } from './experimentEnergy'
 import { ensureSpecConnected } from './experimentSpectrometer'
 
-export type OneClickPhase = 'idle' | 'waiting_spectrum' | 'running' | 'completed' | 'stopped' | 'error'
+export type OneClickPhase = 'idle' | 'pre_roll' | 'waiting_spectrum' | 'running' | 'completed' | 'stopped' | 'error'
 
 export interface OneClickStatus {
   phase: OneClickPhase

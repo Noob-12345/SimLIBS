@@ -15,7 +15,7 @@ import {
 import { checkRuntime, openRuntimeDiagnostics, recheckRuntime, runtime, service, type ExperimentDeviceDiagnostic } from '../lib/backend'
 import { coordinatorState, ensureCoordinatorConnected, startOneClickAcquisition, stopOneClickAcquisition } from '../lib/experimentCoordinator'
 import { specState } from '../lib/experimentSpectrometer'
-import { energyState } from '../lib/experimentEnergy'
+import { energyState, energyDraft } from '../lib/experimentEnergy'
 import { page } from '../lib/workbench'
 import { spectrumBrowserSource } from '../lib/workbench'
 import { useWorkbenchResize } from '../lib/useWorkbenchResize'
@@ -327,6 +327,7 @@ const oneClickBannerVisible = computed(() =>
 )
 const oneClickPhaseBadge = computed(() => {
   const phase = coordinatorState.phase
+  if (phase === 'pre_roll') return { text: '准备中 · 预采集 1 秒', cls: 'is-prep' }
   if (phase === 'waiting_spectrum') return { text: '等待光谱仪首帧触发…', cls: 'is-waiting' }
   if (phase === 'running') return { text: '联合采集中 · 位移台已启动', cls: 'is-running' }
   if (phase === 'completed') return { text: '联合采集完成', cls: 'is-done' }
@@ -352,6 +353,31 @@ function onStartOneClick() {
   const script = state.scriptText.trim()
   if (!script) { state.error = '位移台脚本为空，请先填写运动脚本'; return }
   state.error = ''
+  function positiveNumber(raw: string): number | null {
+    const trimmed = raw.trim()
+    if (trimmed === '') return null
+    const n = Number(trimmed)
+    return Number.isFinite(n) && n > 0 ? n : null
+  }
+  const energyPresets = energymeterDiagnostic.value?.presets ?? null
+  const wlRaw = energyDraft.wavelength.trim()
+  const wl = wlRaw ? positiveNumber(wlRaw) : null
+  if (wlRaw && (wl == null || (energyPresets?.wavelength_min_nm != null && energyPresets?.wavelength_max_nm != null && (wl < energyPresets.wavelength_min_nm || wl > energyPresets.wavelength_max_nm)))) {
+    state.error = '波长输入无效或超出探头范围，请修正后再开始联合采集'
+    return
+  }
+  const rangeValue = energyDraft.range === 'auto' ? 'auto' : positiveNumber(energyDraft.range)
+  if (energyDraft.range !== 'auto' && rangeValue == null) {
+    state.error = '量程输入无效，请选择自动或填写正数'
+    return
+  }
+  const thresholdValue = Number(energyDraft.threshold.replace('%', '').trim())
+  if (!Number.isFinite(thresholdValue) || thresholdValue <= 0 || thresholdValue > 100) {
+    state.error = '触发阈值需为 1–100%'
+    return
+  }
+  const avgTimeValue = positiveNumber(energyDraft.avgTimeMs)
+  const avgCountValue = positiveNumber(energyDraft.avgCount)
   const useSpectrometer = spectrometerDiagnostic.value?.state === 'ok'
   const useEnergymeter = energymeterDiagnostic.value?.state === 'ok'
   const payload = {
@@ -359,7 +385,8 @@ function onStartOneClick() {
     use_energymeter: useEnergymeter,
     use_spectrometer: useSpectrometer,
     spec_params: {
-      mode: specState.mode,
+      // 一键联合采集直接光谱模式：后端强制 LIBS，前端提交与状态显示保持一致。
+      mode: 'libs',
       integration_time_ms: specState.integrationTimeMs,
       averages: specState.averages,
       trigger_mode: specState.triggerMode,
@@ -370,12 +397,12 @@ function onStartOneClick() {
       subtract_dark: specState.subtractDark,
     },
     energy_params: {
-      wavelength_nm: energyState.wavelength,
-      range_value: energyState.rangeValue,
-      trigger_threshold: energyState.triggerThreshold,
+      wavelength_nm: wl ?? undefined,
+      range_value: rangeValue ?? undefined,
+      trigger_threshold: thresholdValue,
       mode: energyState.mode,
-      avg_time_ms: energyState.avgTimeMs,
-      avg_count: energyState.avgCount,
+      avg_time_ms: avgTimeValue ?? undefined,
+      avg_count: avgCountValue ?? undefined,
     },
   }
   void startOneClickAcquisition(payload)
@@ -785,6 +812,18 @@ onMounted(() => {
           </div>
         </div>
 
+        <!-- 能量计独立页：设备就绪时以图表为主视图，桌面图右/控左且大；诊断与修复入口保持可达。 -->
+        <div v-if="energymeterDiagnostic?.state === 'ok'" class="energy-detail-shell">
+          <ExperimentEnergyPanel
+            standalone
+            horizontal
+            :diagnostic="energymeterDiagnostic"
+            :checking="runtime.checking"
+            @repair="openModule('energymeter')"
+            @recheck="recheckRuntime"
+          />
+        </div>
+
         <section class="panel repair-panel" :class="energymeterDetailClass" role="alert">
           <header class="repair-head">
             <div class="repair-head-main">
@@ -894,6 +933,8 @@ onMounted(() => {
 
 /* 详情子视图 */
 .detail-shell { display: flex; flex-direction: column; gap: 20px; width: min(1040px, 100%); margin: 0 auto }
+/* 独立能量计图表主视图：桌面保证大图高度，窄屏由面板内部媒体查询降为单列。 */
+.energy-detail-shell { min-height: 560px; width: min(1280px, 100%); margin: 0 auto }
 .detail-shell.is-stage { width: min(1180px, 100%) }
 /* 联合实验工作台顶栏：清爽左右两区 */
 .detail-topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap; padding: 10px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel) }
@@ -903,6 +944,7 @@ onMounted(() => {
 .detail-topbar-divider { width: 1px; align-self: stretch; background: color-mix(in srgb, var(--border) 70%, transparent); margin: 0 2px }
 .detail-topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap }
  .oneclick-statusbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 2px 0 8px; padding: 6px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft); font-size: var(--text-aux); color: var(--muted) }
+.oneclick-statusbar.is-prep { background: rgba(212,160,23,.12); border-color: rgba(212,160,23,.35); color: #8a650f }
 .oneclick-statusbar.is-waiting { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 8%, var(--panel)) }
 .oneclick-statusbar.is-running, .oneclick-statusbar.is-done { border-color: color-mix(in srgb, var(--good) 45%, var(--border)); background: color-mix(in srgb, var(--good) 8%, var(--panel)) }
 .oneclick-statusbar.is-error { border-color: color-mix(in srgb, var(--bad) 55%, var(--border)); background: color-mix(in srgb, var(--bad) 9%, var(--panel)); color: var(--bad) }

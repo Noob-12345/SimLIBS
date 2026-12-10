@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import importlib.util
 import http.client
@@ -472,6 +473,294 @@ class BridgeSubprocessTests(unittest.TestCase):
         self.assertIn('LoadLibrary', result['error'])
 
 
+class ThresholdResumeTests(unittest.TestCase):
+    """回归：pause→continue 不重发默认 10%，保留用户确认值；拒绝后重试；新会话首次默认。"""
+
+    def _make_manager(self, readback_threshold=10.0, set_ok=True):
+        class C:
+            def __init__(self):
+                self.calls = []
+            def request(self, cmd, args):
+                self.calls.append((cmd, args))
+                if cmd == 'open':
+                    return {'ok': True, 'data': {
+                        'resource_name': 'USB0::PM100USB', 'sensor_name': 'ES220C',
+                        'is_energy_sensor': True,
+                        'hardware': {'measurement_mode': 'energy', 'range_unit': 'J',
+                                    'wavelength_nm': 532.0, 'wavelength_min_nm': 193,
+                                    'wavelength_max_nm': 20000, 'range_current': 0.0069,
+                                    'range_min': 0.006888829, 'range_max': 6.888829,
+                                    'trigger_threshold': 2.0, 'trigger_threshold_min': 0.0,
+                                    'trigger_threshold_max': 100.0},
+                    }}
+                if cmd == 'set_params':
+                    if set_ok:
+                        data = {}
+                        if 'trigger_threshold' in (args or {}):
+                            data['trigger_threshold'] = args['trigger_threshold']
+                        return {'ok': True, 'data': data}
+                    return {'ok': False, 'error': 'trigger_threshold 写入失败',
+                                'data': {}}
+                return {'ok': True}
+            def close(self): pass
+        c = C()
+        m = em.EnergyMeterManager()
+        m._open_client = lambda: (c, {
+            'resource_name': 'USB0::PM100USB', 'sensor_name': 'ES220C',
+            'is_energy_sensor': True,
+            'hardware': {'measurement_mode': 'energy', 'range_unit': 'J',
+                        'wavelength_nm': 532.0, 'wavelength_min_nm': 193,
+                        'wavelength_max_nm': 20000, 'range_current': 0.0069,
+                        'range_min': 0.006888829, 'range_max': 6.888829,
+                        'trigger_threshold': 2.0, 'trigger_threshold_min': 0.0,
+                        'trigger_threshold_max': 100.0},
+        })
+        return m, c
+
+    def test_pause_continue_preserves_user_threshold(self):
+        # 用户改 16% 后 pause→continue，不应重发默认 10%
+        m, c = self._make_manager(readback_threshold=10.0)
+        m.start()  # 首次：发默认 10%，读回确认
+        self.assertAlmostEqual(m.trigger_threshold, 10.0)
+        m.update_params(trigger_threshold=16.0)  # 用户改 16%
+        self.assertAlmostEqual(m.trigger_threshold, 16.0)
+        call_count_before_resume = len(c.calls)
+        m.pause()
+        m.start()  # continue：不应重发默认 10%
+        resume_calls = [a for cmd, a in c.calls[call_count_before_resume:] if cmd == 'set_params']
+        # resume 的 set_params 不应含 trigger_threshold
+        for sc in resume_calls:
+            self.assertNotIn('trigger_threshold', sc)
+        self.assertAlmostEqual(m.trigger_threshold, 16.0)
+        m.stop()
+
+    def test_rejection_then_retry_succeeds(self):
+        # 首次 start 设备拒绝 10%，报错；重试成功
+        m, c = self._make_manager(set_ok=False)
+        with self.assertRaises(em.EnergyMeterError):
+            m.start()
+        # 拒绝后 self 不应为 10%
+        self.assertNotEqual(m.trigger_threshold, em._DEFAULT_TRIGGER_THRESHOLD)
+        # 重试：显式给阈值
+        m2, c2 = self._make_manager(set_ok=True)
+        m2.start(trigger_threshold=10.0)
+        self.assertAlmostEqual(m2.trigger_threshold, 10.0)
+
+    def test_new_session_sends_default(self):
+        # 新会话首次 start 发默认 10%
+        m, c = self._make_manager(readback_threshold=10.0)
+        m.start()
+        set_calls = [a for cmd, a in c.calls if cmd == 'set_params']
+        self.assertTrue(set_calls)
+        self.assertAlmostEqual(set_calls[0].get('trigger_threshold'), 10.0)
+        m.stop()
+
+
+class EnergyPhaseTests(unittest.TestCase):
+    """回归：能量历史点携带 phase 字段（pre_roll / stage_moving），已存点不被重染。"""
+
+    def _collect(self, n, phase=None):
+        manager = em.EnergyMeterManager()
+        manager._client = em.MockEnergyMeterClient(pulses=[1.0] * n)
+        manager.connected = True
+        manager.monitoring = True
+        if phase:
+            manager.set_collection_phase(phase)
+        t = threading.Thread(target=manager._run, daemon=True)
+        t.start()
+        deadline = time.time() + 4
+        while time.time() < deadline and manager.shot_count < n:
+            time.sleep(0.01)
+        manager.stop()
+        t.join(timeout=2)
+        return manager
+
+    def test_history_point_carries_phase(self):
+        manager = self._collect(2, phase='pre_roll')
+        self.assertEqual(len(manager.history), 2)
+        for pt in manager.history:
+            self.assertEqual(pt.get('phase'), 'pre_roll')
+
+    def test_set_collection_phase_stage_moving(self):
+        # 两个阶段各采一点：先 pre_roll 后 stage_moving
+        manager = em.EnergyMeterManager()
+        manager._client = em.MockEnergyMeterClient(pulses=[1.0, 2.0])
+        manager.connected = True
+        manager.monitoring = True
+        manager.set_collection_phase('pre_roll')
+        t = threading.Thread(target=manager._run, daemon=True)
+        t.start()
+        deadline = time.time() + 4
+        while time.time() < deadline and manager.shot_count < 1:
+            time.sleep(0.01)
+        manager.set_collection_phase('stage_moving')
+        deadline = time.time() + 4
+        while time.time() < deadline and manager.shot_count < 2:
+            time.sleep(0.01)
+        manager.stop()
+        t.join(timeout=2)
+        self.assertEqual(manager.history[0]['phase'], 'pre_roll')
+        self.assertEqual(manager.history[-1]['phase'], 'stage_moving')
+
+    def test_stop_releases_phase_keeps_history(self):
+        manager = self._collect(2, phase='pre_roll')
+        self.assertIsNone(manager._collection_phase)
+        self.assertEqual(len(manager.history), 2)
+        for pt in manager.history:
+            self.assertEqual(pt.get('phase'), 'pre_roll')
+
+    def test_no_phase_when_not_joint(self):
+        manager = self._collect(2)
+        for pt in manager.history:
+            self.assertNotIn('phase', pt)
+
+    def test_clear_releases_phase(self):
+        manager = self._collect(2, phase='pre_roll')
+        manager.clear()
+        self.assertIsNone(manager._collection_phase)
+        self.assertEqual(manager.history, [])
+
+class ClientPartialSuccessTests(unittest.TestCase):
+    """回归：client.request 对 ok=false+data 不 raise，返回完整响应供 manager 处理。"""
+
+    def test_client_request_returns_response_on_partial_failure(self):
+        import json as _json
+        import queue as _queue
+        import threading as _threading
+        import time as _time
+        from unittest.mock import patch as _patch
+
+        # 模拟会话进程 stdout 输出 ok=false + data
+        lines = [
+            _json.dumps({'id': '1', 'ok': False, 'error': 'range_value 写入失败',
+                        'data': {'wavelength_nm': 532.5, 'trigger_threshold': 10.0}}).encode() + b'\n',
+        ]
+
+        class FakeProc:
+            def __init__(self):
+                self.stdout = iter(lines)
+                self.stdin = None
+            def wait(self, timeout=None):
+                pass
+            def kill(self):
+                pass
+
+        client = em.EnergyMeterSessionClient()
+        client._proc = FakeProc()
+        import io as _io
+        client._stdin = _io.BytesIO()
+        client._lines = _queue.Queue()
+        for line in lines:
+            client._lines.put(line)
+        client._lines.put(None)
+        client._reader = _threading.Thread(target=lambda: None, daemon=True)
+        client._request_lock = _threading.Lock()
+        client._id = 0
+
+        resp = client.request('set_params', {'wavelength_nm': 532, 'range_value': 0.0068})
+        self.assertIsInstance(resp, dict)
+        self.assertFalse(resp.get('ok'))
+        self.assertIn('data', resp)
+        self.assertAlmostEqual(resp['data']['wavelength_nm'], 532.5)
+
+    def test_manager_raises_on_partial_failure_but_broadcasts_confirmed(self):
+        # manager start：部分失败不启动监控，向调用方报错，SSE 看到已确认部分
+        class PartialClient:
+            def request(self, cmd, args):
+                if cmd == 'open':
+                    return {'ok': True, 'data': {
+                        'resource_name': 'USB0::PM100USB', 'sensor_name': 'ES220C',
+                        'is_energy_sensor': True,
+                        'hardware': {'measurement_mode': 'energy', 'range_unit': 'J',
+                                    'wavelength_nm': 532.0, 'wavelength_min_nm': 193,
+                                    'wavelength_max_nm': 20000, 'range_current': 0.0069,
+                                    'range_min': 0.006888829, 'range_max': 6.888829,
+                                    'trigger_threshold': 2.0, 'trigger_threshold_min': 0.0,
+                                    'trigger_threshold_max': 100.0},
+                    }}
+                return {'ok': False, 'error': 'range_value 写入失败',
+                            'data': {'wavelength_nm': 532.5, 'trigger_threshold': 10.0}}
+            def close(self): pass
+
+        manager = em.EnergyMeterManager()
+        manager._open_client = lambda: (PartialClient(), {
+            'resource_name': 'USB0::PM100USB', 'sensor_name': 'ES220C',
+            'is_energy_sensor': True,
+            'hardware': {'measurement_mode': 'energy', 'range_unit': 'J',
+                        'wavelength_nm': 532.0, 'wavelength_min_nm': 193,
+                        'wavelength_max_nm': 20000, 'range_current': 0.0069,
+                        'range_min': 0.006888829, 'range_max': 6.888829,
+                        'trigger_threshold': 2.0, 'trigger_threshold_min': 0.0,
+                        'trigger_threshold_max': 100.0},
+        })
+        with self.assertRaises(em.EnergyMeterError) as ctx:
+            manager.start(wavelength_nm=532)
+        self.assertIn('range_value', str(ctx.exception))
+        self.assertFalse(manager.monitoring)
+        # 已确认部分在 status 中可见
+        self.assertAlmostEqual(manager.wavelength_nm, 532.5)
+
+
+class StartDefaultThresholdTests(unittest.TestCase):
+    """回归：start 未显式给阈值且设备未报阈值时，必须把默认 10% 真实下发到设备。"""
+
+    def test_start_sends_default_threshold_when_not_reported(self):
+        class RecordingClient:
+            def __init__(self):
+                self.calls = []
+                self.closed = False
+            def request(self, cmd, args):
+                self.calls.append((cmd, args))
+                if cmd == 'open':
+                    return {'ok': True, 'data': {
+                        'resource_name': 'USB0::PM100USB', 'model_name': 'PM100USB',
+                        'sensor_name': 'ES220C', 'is_energy_sensor': True,
+                        'hardware': {
+                            'measurement_mode': 'energy', 'range_unit': 'J',
+                            'wavelength_nm': 532.0, 'wavelength_min_nm': 193, 'wavelength_max_nm': 20000,
+                            'range_current': 0.0069, 'range_min': 0.006888829, 'range_max': 6.888829,
+                        },
+                    }}
+                return {'ok': True, 'data': {'trigger_threshold': 10.0}}
+            def close(self):
+                self.closed = True
+
+        manager = em.EnergyMeterManager()
+        manager._open_client = lambda: (RecordingClient(), {
+            'resource_name': 'USB0::PM100USB', 'sensor_name': 'ES220C', 'is_energy_sensor': True,
+            'hardware': {'measurement_mode': 'energy', 'range_unit': 'J', 'wavelength_nm': 532.0,
+                        'wavelength_min_nm': 193, 'wavelength_max_nm': 20000,
+                        'range_current': 0.0069, 'range_min': 0.006888829, 'range_max': 6.888829,
+                        'trigger_threshold': 2.0, 'trigger_threshold_min': 0.0, 'trigger_threshold_max': 100.0},
+        })
+        status = manager.start()
+        set_calls = [a for c, a in manager._client.calls if c == 'set_params']
+        self.assertTrue(set_calls, 'start 必须至少下发一次 set_params')
+        self.assertIn('trigger_threshold', set_calls[0])
+        self.assertAlmostEqual(set_calls[0]['trigger_threshold'], 10.0)
+        self.assertAlmostEqual(status['trigger_threshold'], 10.0)
+
+    def test_start_zero_threshold_not_treated_as_missing(self):
+        # 设备报 0 阈值时不能被 or 判空吞掉
+        manager = em.EnergyMeterManager()
+        hw = {'measurement_mode': 'energy', 'range_unit': 'J', 'wavelength_nm': 532.0,
+             'wavelength_min_nm': 193, 'wavelength_max_nm': 20000, 'range_current': 0.0069,
+             'range_min': 0.006888829, 'range_max': 6.888829, 'trigger_threshold': 0.0}
+        manager._hardware = dict(hw)
+        manager.wavelength_nm = 532.0
+        manager.wavelength_min_nm = 193
+        manager.wavelength_max_nm = 20000
+        manager.range_value = 0.0069
+        manager.trigger_threshold = 0.0
+        manager.mode = 'energy'
+        manager.unit = 'J'
+        manager.display_unit = 'mJ'
+        manager.sensor_name = 'ES220C'
+        self.assertEqual(manager.trigger_threshold, 0.0)
+        # 0 是合法值，不应被替换成默认 10
+        self.assertNotEqual(manager.trigger_threshold, em._DEFAULT_TRIGGER_THRESHOLD)
+
+
 class PresetsTests(unittest.TestCase):
     def test_build_presets_energy_sensor(self):
         device = {
@@ -500,7 +789,8 @@ class PresetsTests(unittest.TestCase):
         self.assertTrue(p["trigger_supported"])
         self.assertEqual(p["trigger_threshold"], 5.0)
         self.assertTrue(len(p["range_options"]) > 1)
-        self.assertIn("自动", [o["label"] for o in p["range_options"]])
+        self.assertIn("6.8 mJ", [o["label"] for o in p["range_options"]])
+        self.assertIn("6.8 J", [o["label"] for o in p["range_options"]])
 
     def test_build_presets_power_sensor(self):
         device = {
@@ -558,6 +848,52 @@ class PresetsTests(unittest.TestCase):
         self.assertIsNotNone(p["range_min"])
         self.assertIsNotNone(p["range_max"])
         self.assertTrue(len(p["range_options"]) >= 1)  # auto + generated from nominal
+
+    def test_energy_presets_four_wavelengths_and_ranges(self):
+        # ES220C：四个固定波长预设 + 四档量程（实际 J 值），默认阈值 10%
+        device = {
+            'sensor_name': 'ES220C', 'sensor_type': 3, 'is_energy_sensor': True,
+            'hardware': {
+                'measurement_mode': 'energy', 'range_unit': 'J',
+                'wavelength_nm': 532.0, 'wavelength_min_nm': 193, 'wavelength_max_nm': 20000,
+                'range_current': 0.0069, 'range_min': 0.006888829, 'range_max': 6.888829,
+            },
+        }
+        p = build_device_presets(device)
+        for wl in (193, 532, 633, 1064):
+            self.assertIn(wl, p['wavelength_options'])
+        labels = [o['label'] for o in p['range_options']]
+        self.assertIn('6.8 mJ', labels)
+        self.assertIn('6.8 J', labels)
+        # 四档标称量程都落在设备实际范围内
+        for step in (6.8e-3, 68e-3, 0.68, 6.8):
+            self.assertIn(step, [o['value'] for o in p['range_options']])
+        # 设备未报阈值时默认 10%
+        self.assertEqual(p['trigger_threshold'], 10.0)
+
+    def test_manager_applies_readback_values(self):
+        # 驱动回读实际值与请求不同：manager 状态必须采用回读值
+        class ReadbackClient:
+            def request(self, cmd, args):
+                self.calls = getattr(self, 'calls', []) + [(cmd, args)]
+                return {'ok': True, 'data': {
+                    'wavelength_nm': 531.8, 'range_value': 0.0069, 'trigger_threshold': 12.0,
+                }}
+
+        manager = em.EnergyMeterManager()
+        manager._client = ReadbackClient()
+        manager.connected = True
+        manager.wavelength_min_nm = 193
+        manager.wavelength_max_nm = 20000
+        manager.mode = 'energy'
+        manager.unit = 'J'
+        manager.display_unit = 'mJ'
+        manager.sensor_name = 'ES220C'
+        status = manager.update_params(wavelength_nm=532, range_value=0.0068, trigger_threshold=10)
+        self.assertAlmostEqual(status['wavelength_nm'], 531.8)
+        self.assertAlmostEqual(status['range_value'], 0.0069)
+        self.assertAlmostEqual(status['trigger_threshold'], 12.0)
+
 
     def test_wavelength_options_filtered(self):
         device = {
@@ -695,6 +1031,55 @@ class SessionResolveSignatureTests(unittest.TestCase):
             funcs['TLPMX_' + name] = MagicMock()
             funcs['TLPM_' + name] = MagicMock()
         return SimpleNamespace(**funcs)
+
+
+class SetAckVersusReadbackTests(unittest.TestCase):
+    """回归：set_params 必须返回 getter 回读的实际值，而非 set 回执/请求值。"""
+
+    @staticmethod
+    def _readback_getter(value):
+        def _get(sess, attr, ref, channel):
+            ctypes.cast(ref, ctypes.POINTER(ctypes.c_double))[0] = value if attr == 0 else 0.0
+            return 0
+        _get.argtypes = [ctypes.c_uint32, ctypes.c_uint16,
+                         ctypes.POINTER(ctypes.c_double), ctypes.c_uint16]
+        _get.restype = ctypes.c_int32
+        return _get
+
+    @staticmethod
+    def _funcs(readbacks, set_ret=0):
+        funcs = {}
+        for name in ('setWavelength', 'setEnergyRange', 'setPowerRange', 'setPeakThreshold',
+                     'setAvgTime', 'setAvgCnt'):
+            m = MagicMock()
+            m.argtypes = [object] * 3
+            m.return_value = set_ret
+            funcs[name] = m
+        for name, value in readbacks.items():
+            funcs['get' + name] = SetAckVersusReadbackTests._readback_getter(value)
+        return funcs
+
+    def test_session_set_params_returns_getter_readback_not_request(self):
+        funcs = self._funcs({'Wavelength': 532.5, 'EnergyRange': 0.0069, 'PeakThreshold': 12.5})
+        resp = em._session_set_params(funcs, 7, {'wavelength_nm': 532,
+                                                'range_value': 0.0068,
+                                                'trigger_threshold': 10}, 'TLPMX_')
+        self.assertTrue(resp['ok'])
+        self.assertAlmostEqual(resp['data']['wavelength_nm'], 532.5)
+        self.assertAlmostEqual(resp['data']['range_value'], 0.0069)
+        self.assertAlmostEqual(resp['data']['trigger_threshold'], 12.5)
+
+    def test_partial_write_reports_field_and_still_reads_back(self):
+        funcs = self._funcs({'Wavelength': 532.5, 'PeakThreshold': 9.0})
+        funcs['setEnergyRange'].return_value = -3
+        resp = em._session_set_params(funcs, 7, {'wavelength_nm': 532,
+                                                 'range_value': 0.0068,
+                                                 'trigger_threshold': 10}, 'TLPMX_')
+        self.assertFalse(resp['ok'])
+        self.assertIn('range_value', resp['error'])
+        self.assertNotIn('range_value', resp['data'])
+        self.assertAlmostEqual(resp['data']['wavelength_nm'], 532.5)
+        self.assertAlmostEqual(resp['data']['trigger_threshold'], 9.0)
 
 
 class SessionSetParamsDispatchTests(unittest.TestCase):

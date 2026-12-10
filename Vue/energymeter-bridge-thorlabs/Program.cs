@@ -730,6 +730,31 @@ namespace SimLIBS.EnergyMeterBridge
             return hw;
         }
 
+        // 写入后回读：TLPMX_ 带 channel、TLPM_ 无 channel，按已解析的委托分发
+        // getter 已由 BindDoubleGetter 收敛为统一签名（TLPMX_ 自动带 channel=1）
+        private static double ReadBackDoubleAttr(SessionState s, uint sess, GetDoubleAttrDelegate getter, ushort attr)
+        {
+            double v = 0;
+            if (getter != null && getter(sess, attr, ref v) >= 0) return v;
+            return 0;
+        }
+
+        private static double ReadBackWavelength(SessionState s)
+        {
+            return ReadBackDoubleAttr(s, s.session, s.getWavelength, 0);
+        }
+
+        private static double ReadBackEnergyRange(SessionState s)
+        {
+            if (s.getEnergyRange != null) return ReadBackDoubleAttr(s, s.session, s.getEnergyRange, 0);
+            return ReadBackDoubleAttr(s, s.session, s.getPowerRange, 0);
+        }
+
+        private static double ReadBackPeakThreshold(SessionState s)
+        {
+            return ReadBackDoubleAttr(s, s.session, s.getPeakThreshold, 0);
+        }
+
         // TLPMX_ meas/avg 读写带 channel；TLPM_ 旧版无 channel——按解析结果分发
         private static int CallMeasEnergy(SessionState s, uint sess, ref double value)
         {
@@ -760,14 +785,18 @@ namespace SimLIBS.EnergyMeterBridge
         {
             if (!s.sessionOpen) return SessionErr(id, "尚未打开设备，请先 open");
             var applied = new Dictionary<string, object>();
+            var failures = new List<string>();
             object wlRaw; double wl;
             if (args != null && args.TryGetValue("wavelength_nm", out wlRaw) && wlRaw != null &&
                 double.TryParse(Convert.ToString(wlRaw, CultureInfo.InvariantCulture), out wl))
             {
-                if (s.setWavelength == null && s.setWavelengthLegacy == null) return SessionErr(id, "当前 DLL 未导出 setWavelength，无法设置波长");
-                int st = s.setWavelength != null ? s.setWavelength(s.session, wl, 1) : s.setWavelengthLegacy(s.session, wl);
-                if (st < 0) return SessionErr(id, "设置波长失败（0x" + ((uint)st).ToString("X8") + "）");
-                applied["wavelength_nm"] = wl;
+                if (s.setWavelength == null && s.setWavelengthLegacy == null) { failures.Add("wavelength_nm：当前 DLL 未导出 setWavelength，无法设置波长"); }
+                else
+                {
+                    int st = s.setWavelength != null ? s.setWavelength(s.session, wl, 1) : s.setWavelengthLegacy(s.session, wl);
+                    if (st < 0) failures.Add("wavelength_nm：设置波长失败（0x" + ((uint)st).ToString("X8") + "）");
+                    else applied["wavelength_nm"] = ReadBackWavelength(s);
+                }
             }
             object rangeRaw;
             if (args != null && args.TryGetValue("range_value", out rangeRaw) && rangeRaw != null)
@@ -802,14 +831,23 @@ namespace SimLIBS.EnergyMeterBridge
                 }
                 else return SessionErr(id, "range_value 必须为 \"auto\" 或正数");
             }
+            // 写入后回读实际档位，避免把请求值当作写入成功
+            if (applied.ContainsKey("range_value") && applied["range_value"] is double)
+            {
+                double readBack = ReadBackEnergyRange(s);
+                if (readBack > 0) applied["range_value"] = readBack;
+            }
             object thrRaw; double thr;
             if (args != null && args.TryGetValue("trigger_threshold", out thrRaw) && thrRaw != null &&
                 double.TryParse(Convert.ToString(thrRaw, CultureInfo.InvariantCulture), out thr))
             {
-                if (s.setPeakThreshold == null && s.setPeakThresholdLegacy == null) return SessionErr(id, "当前 DLL 未导出 setPeakThreshold，无法设置触发阈值");
-                int st = s.setPeakThreshold != null ? s.setPeakThreshold(s.session, thr, 1) : s.setPeakThresholdLegacy(s.session, thr);
-                if (st < 0) return SessionErr(id, "设置触发阈值失败（0x" + ((uint)st).ToString("X8") + "）");
-                applied["trigger_threshold"] = thr;
+                if (s.setPeakThreshold == null && s.setPeakThresholdLegacy == null) { failures.Add("trigger_threshold：当前 DLL 未导出 setPeakThreshold，无法设置触发阈值"); }
+                else
+                {
+                    int st = s.setPeakThreshold != null ? s.setPeakThreshold(s.session, thr, 1) : s.setPeakThresholdLegacy(s.session, thr);
+                    if (st < 0) failures.Add("trigger_threshold：设置触发阈值失败（0x" + ((uint)st).ToString("X8") + "）");
+                    else applied["trigger_threshold"] = ReadBackPeakThreshold(s);
+                }
             }
             object avgMsRaw;
             double avgMsVal;
@@ -836,6 +874,11 @@ namespace SimLIBS.EnergyMeterBridge
                     if (st < 0) return SessionErr(id, "设置平均次数失败（0x" + ((uint)st).ToString("X8") + "）");
                     applied["avg_count"] = cntVal;
                 }
+            }
+            if (failures.Count > 0)
+            {
+                // 部分写入：只上报已确认键，并给出具体失败字段与已回读实际值
+                return SessionResp(id, false, string.Join("；", failures) + "｜已写入：" + SerializeObject(applied));
             }
             return SessionOk(id, applied);
         }
