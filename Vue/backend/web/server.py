@@ -179,6 +179,8 @@ class Handler(BaseHTTPRequestHandler):
             elif parts == ['api', 'experiment', 'spectrometer', 'latest']:
                 latest = SPECTROMETER_MANAGER.read_latest()
                 self._json(latest if latest is not None else {'ready': False})
+            elif parts == ['api', 'experiment', 'spectrometer', 'preview-frames']:
+                self._spectrometer_preview_frames(q)
             elif parts == ['api', 'experiment', 'spectrometer', 'stream']:
                 self._spectrometer_stream()
             elif parts == ['api', 'experiment', 'energymeter', 'config']:
@@ -666,6 +668,36 @@ class Handler(BaseHTTPRequestHandler):
                     return
         finally:
             HOT_FOLDER_WATCHER.unsubscribe(q)
+
+    def _spectrometer_preview_frames(self, q) -> None:
+        """GET /api/experiment/spectrometer/preview-frames：分页读取已保存 run 快照帧。
+
+        只读 SPECTROMETER_MANAGER 内保存的 run 快照，不轮询真实 bridge；
+        run_id 可选（缺省 None），after 为非负偏移（缺省 0），limit 为 1..64（缺省 32）。
+        """
+        def qget(key: str, default: str) -> str:
+            return q.get(key, [default])[0]
+
+        run_id = q.get('run_id', [None])[0] or None
+        try:
+            after = int(qget('after', '0'))
+        except (TypeError, ValueError):
+            raise ApiError(400, 'after 必须为非负整数', 'validation')
+        if after < 0:
+            raise ApiError(400, 'after 不能为负', 'validation')
+        try:
+            limit = int(qget('limit', '32'))
+        except (TypeError, ValueError):
+            raise ApiError(400, 'limit 必须为整数', 'validation')
+        if not 1 <= limit <= 64:
+            raise ApiError(400, 'limit 必须在 1..64 之间', 'validation')
+        try:
+            payload = SPECTROMETER_MANAGER.preview_frames(run_id=run_id, after=after, limit=limit)
+        except SpectrometerError as exc:
+            raise ApiError(400, str(exc), 'validation')
+        if payload is None:
+            payload = {'run_id': None, 'wavelengths': [], 'frames': [], 'total': 0}
+        self._json(payload)
 
     def _spectrometer_stream(self) -> None:
         """GET /api/experiment/spectrometer/stream：SSE 光谱采集流。连接即推当前快照，

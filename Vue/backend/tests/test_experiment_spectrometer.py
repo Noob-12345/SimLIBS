@@ -877,7 +877,12 @@ class SpectrometerManagerTests(unittest.TestCase):
         deadline = time.time() + 5
         while time.time() < deadline and mgr.frames_acquired < 3:
             time.sleep(0.02)
-        mgr.stop()
+        # 条件 stop：run_id 不匹配时不动当前 run
+        cur = mgr.status()['run_id']
+        mgr.stop(run_id='run-old')
+        self.assertTrue(mgr.status()['acquiring'])
+        mgr.stop(run_id=cur)
+        self.assertFalse(mgr.status()['acquiring'])
         st = mgr.status()
         self.assertGreaterEqual(st['frames_acquired'], 2)
         self.assertIsNotNone(mgr.read_latest())
@@ -1009,6 +1014,441 @@ class SpectrometerManagerTests(unittest.TestCase):
 if __name__ == '__main__':
     unittest.main()
 
+
+class _LifecycleClient:
+    """可控生命周期客户端：记录调用、按脚本返回帧、可注入 SDK 失败。"""
+
+    def __init__(self, frames=None, fail_start=False):
+        self.frames = list(frames or [])
+        self.fail_start = fail_start
+        self.calls = []
+        self.connected = False
+
+    def connect(self, serial_number=None):
+        self.connected = True
+        return {'serial_number': 'LIFE-1', 'user_friendly_name': 'n', 'num_pixels': 4,
+                'wavelengths': [200.0, 300.0, 400.0, 500.0]}
+
+    def start_scan(self, **kwargs):
+        self.calls.append(('start_scan', kwargs))
+        if self.fail_start:
+            raise SpectrometerError('SDK start_scan 失败')
+        return {'armed': True, 'applied_settings': {
+            'integration_time_ms': kwargs['integration_time_ms'],
+            'averages': kwargs['averages'],
+            'trigger_mode': kwargs['trigger_mode'],
+            'trigger_edge': kwargs['trigger_edge'],
+            'delay_us': kwargs['delay_us'],
+            'delay_ticks': 48,
+        }}
+
+    def poll_scan(self):
+        self.calls.append(('poll_scan',))
+        if self.frames:
+            return {'ready': True, 'intensities': self.frames.pop(0)}
+        return {'ready': False}
+
+    def stop_scan(self):
+        self.calls.append(('stop_scan',))
+        return {'stopped': True}
+
+    def capture_dark(self, **kwargs):
+        return {'dark': True, 'intensities': [10.0, 20.0, 30.0, 40.0]}
+
+    def read_latest(self):
+        return {'ready': False}
+
+    def disconnect(self):
+        return {'disconnected': True}
+
+    def close(self):
+        pass
+
+    def is_alive(self):
+        return self.connected
+
+
+class _BadFrameClient(_LifecycleClient):
+    def poll_scan(self):
+        self.calls.append(('poll_scan',))
+        return {'ready': True, 'intensities': []}
+
+
+class _SlowStartClient(_LifecycleClient):
+    def start_scan(self, **kwargs):
+        time.sleep(0.3)
+        return super().start_scan(**kwargs)
+
+
+class _AppliedOnlyClient(_LifecycleClient):
+    def start_scan(self, **kwargs):
+        self.calls.append(('start_scan', kwargs))
+        # SDK 应答与提交值不同：applied_settings 只能来自应答
+        return {'armed': True, 'applied_settings': {
+            'integration_time_ms': 9.0, 'averages': 4, 'trigger_mode': 'hardware',
+            'trigger_edge': 'falling', 'delay_us': 2.0, 'delay_ticks': 96,
+        }}
+
+
+class AcquisitionLifecycleTests(unittest.TestCase):
+    """采集生命周期：唯一 worker、拒绝重叠、stop 后重启、超时/失败、LIBS 帧数、预览分页。"""
+
+    def _wait_idle(self, mgr, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline and mgr.acquiring:
+            time.sleep(0.02)
+        return not mgr.acquiring
+
+    def test_double_start_rejected_with_single_worker(self):
+        client = _SlowStartClient(frames=[[1.0, 2.0, 3.0, 4.0]])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='single')
+        self.assertTrue(mgr.acquiring)
+        with self.assertRaises(SpectrometerError):
+            mgr.start_measure(mode='single')
+        self.assertTrue(self._wait_idle(mgr))
+        start_calls = [c for c in client.calls if c[0] == 'start_scan']
+        self.assertEqual(len(start_calls), 1, '第二次启动必须在创建线程前拒绝，不得二次武装')
+
+    def test_start_during_arming_rejected(self):
+        client = _SlowStartClient(frames=[[1.0, 2.0, 3.0, 4.0]])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        started = mgr.start_measure(mode='single')
+        self.assertIsNotNone(started['run_id'])
+        with self.assertRaises(SpectrometerError):
+            mgr.start_measure(mode='single')
+        self.assertTrue(mgr.wait_armed(timeout=3))
+        self.assertTrue(self._wait_idle(mgr))
+
+    def test_stop_then_restart_uses_new_params(self):
+        client = _LifecycleClient(frames=[[float(i)] * 4 for i in range(1, 11)])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='time-series', integration_time_ms=2, averages=3,
+                          frame_count=2, interval_ms=10)
+        self.assertTrue(self._wait_idle(mgr))
+        first_run = mgr.status()['run_id']
+        mgr.start_measure(mode='time-series', integration_time_ms=5, averages=7,
+                          frame_count=2, interval_ms=10)
+        self.assertNotEqual(mgr.status()['run_id'], first_run)
+        last_start = [c for c in client.calls if c[0] == 'start_scan'][-1]
+        self.assertEqual(last_start[1]['integration_time_ms'], 5)
+        self.assertEqual(last_start[1]['averages'], 7)
+        self.assertEqual(last_start[1]['trigger_mode'], 'software')
+        self.assertEqual(last_start[1]['trigger_edge'], 'rising')
+        self.assertEqual(last_start[1]['delay_us'], 1.0)
+        self.assertTrue(self._wait_idle(mgr))
+        st = mgr.status()
+        self.assertFalse(st['acquiring'])
+        self.assertEqual(st['applied_settings']['integration_time_ms'], 5)
+        self.assertEqual(st['applied_settings']['averages'], 7)
+
+    def test_completed_run_disarms_scan_and_restart_is_clean(self):
+        client = _LifecycleClient(frames=[[1.0, 2.0, 3.0, 4.0]])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='single', frame_count=1)
+        self.assertTrue(self._wait_idle(mgr))
+        self.assertIn(("stop_scan",), [tuple(c[:1]) for c in client.calls])
+        first_run = mgr.status()["run_id"]
+        self.assertEqual(mgr.status()["frames_acquired"], 1)
+        client.frames = [[5.0, 6.0, 7.0, 8.0]]
+        mgr.start_measure(mode='single', frame_count=1)
+        self.assertTrue(self._wait_idle(mgr))
+        self.assertNotEqual(mgr.status()["run_id"], first_run)
+        self.assertEqual(mgr.status()["frames_acquired"], 1)
+
+    def test_no_frame_timeout_actionable_and_restart(self):
+        client = _LifecycleClient(frames=[])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        with patch.object(es, 'SPECTROMETER_NO_DATA_TIMEOUT_S', 0.4):
+            mgr.start_measure(mode='continuous', frame_count=5, interval_ms=10)
+            self.assertTrue(self._wait_idle(mgr, timeout=3))
+        st = mgr.status()
+        self.assertEqual(st['phase'], 'error')
+        self.assertIn('超时', st['last_error'])
+        self.assertEqual(st['frames_acquired'], 0)
+        client.frames = [[9.0, 9.0, 9.0, 9.0]]
+        mgr.start_measure(mode='single', frame_count=1)
+        self.assertTrue(self._wait_idle(mgr))
+        self.assertEqual(mgr.status()['frames_acquired'], 1)
+
+    def test_sdk_failure_records_error_and_allows_restart(self):
+        client = _LifecycleClient(fail_start=True)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='single')
+        self.assertFalse(mgr.wait_armed(timeout=2))
+        self.assertTrue(self._wait_idle(mgr))
+        st = mgr.status()
+        self.assertEqual(st['phase'], 'error')
+        self.assertIn('SDK start_scan', st['last_error'])
+        self.assertEqual(st['frames_acquired'], 0)
+        client.fail_start = False
+        client.frames = [[1.0, 2.0, 3.0, 4.0]]
+        mgr.start_measure(mode='single')
+        self.assertTrue(mgr.wait_armed(timeout=2))
+        self.assertTrue(self._wait_idle(mgr))
+        self.assertEqual(mgr.status()['frames_acquired'], 1)
+
+    def test_applied_settings_from_sdk_receipt_only(self):
+        client = _AppliedOnlyClient(frames=[[1.0, 2.0, 3.0, 4.0]])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='single', integration_time_ms=2, averages=3,
+                          trigger_mode='software', trigger_edge='rising', delay_us=1.0)
+        self.assertTrue(self._wait_idle(mgr))
+        st = mgr.status()
+        self.assertEqual(st['applied_settings']['integration_time_ms'], 9.0)
+        self.assertEqual(st['applied_settings']['averages'], 4)
+        self.assertEqual(st['applied_settings']['trigger_mode'], 'hardware')
+        self.assertEqual(st['applied_settings']['trigger_edge'], 'falling')
+        self.assertEqual(st['applied_settings']['delay_ticks'], 96)
+
+    def test_rejects_invalid_types_and_nonfinite(self):
+        mgr = SpectrometerManager(client_factory=lambda: _LifecycleClient())
+        mgr.connect()
+        cases = (
+            {'integration_time_ms': '2'}, {'integration_time_ms': float('nan')},
+            {'integration_time_ms': float('inf')}, {'averages': 1.5}, {'averages': True},
+            {'delay_us': float('inf')}, {'trigger_mode': 'bogus'}, {'trigger_edge': 'side'},
+            {'frame_count': 0}, {'frame_count': 1.5}, {'interval_ms': -1},
+        )
+        for kwargs in cases:
+            with self.assertRaises(SpectrometerError):
+                mgr.start_measure(**kwargs)
+        self.assertFalse(mgr.acquiring)
+
+    def test_libs_counts_frames_and_stops_at_n(self):
+        frames = [[float(i)] * 4 for i in range(1, 6)]
+        client = _LifecycleClient(frames=frames)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='libs', frame_count=3, interval_ms=5)
+        self.assertTrue(mgr.wait_armed(timeout=2))
+        self.assertEqual(mgr.status()['phase'], 'waiting-trigger')
+        self.assertTrue(self._wait_idle(mgr))
+        st = mgr.status()
+        self.assertFalse(st['acquiring'])
+        self.assertEqual(st['frames_acquired'], 3)
+        self.assertEqual(st['applied_settings']['trigger_mode'], 'hardware')
+        start_calls = [c for c in client.calls if c[0] == 'start_scan']
+        self.assertEqual(len(start_calls), 3, '达到 N 后不得再 rearm')
+        self.assertEqual(mgr.status()['preview_frame_count'], 3)
+        # 下一轮从零开始
+        client.frames = [[7.0] * 4]
+        mgr.start_measure(mode='libs', frame_count=1, interval_ms=5)
+        self.assertTrue(self._wait_idle(mgr))
+        self.assertEqual(mgr.status()['frames_acquired'], 1)
+        self.assertEqual(mgr.status()['preview_frame_count'], 1)
+
+    def test_libs_n1_no_rearm(self):
+        client = _LifecycleClient(frames=[[1.0, 2.0, 3.0, 4.0]])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='libs', frame_count=1, interval_ms=5)
+        self.assertTrue(self._wait_idle(mgr))
+        self.assertEqual(mgr.status()['frames_acquired'], 1)
+        self.assertEqual(len([c for c in client.calls if c[0] == 'start_scan']), 1)
+
+    def test_preview_frames_paging_and_run_id_mismatch(self):
+        client = _LifecycleClient(frames=[[float(i)] * 4 for i in range(1, 6)])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='libs', frame_count=5, interval_ms=5)
+        deadline = time.time() + 5
+        while time.time() < deadline and mgr.status()['frames_acquired'] < 5:
+            time.sleep(0.02)
+        cur = mgr.status()['run_id']
+        page1 = mgr.preview_frames(run_id=cur, after=0, limit=2)
+        self.assertEqual(page1['total'], 5)
+        self.assertEqual([f['index'] for f in page1['frames']], [1, 2])
+        page2 = mgr.preview_frames(run_id=cur, after=2, limit=2)
+        self.assertEqual([f['index'] for f in page2['frames']], [3, 4])
+        stale = mgr.preview_frames(run_id='run-old', after=0, limit=10)
+        self.assertEqual(stale['run_id'], cur)
+        self.assertEqual(stale['frames'], [])
+        self.assertEqual(stale['total'], 0)
+
+    def test_libs_capacity_rejected_before_start(self):
+        mgr = SpectrometerManager(client_factory=lambda: _LifecycleClient())
+        mgr.connect()
+        with self.assertRaises(SpectrometerError):
+            mgr.start_measure(mode='libs', frame_count=mgr.preview_capacity + 1)
+        self.assertFalse(mgr.acquiring)
+
+    def test_malformed_frame_rejected(self):
+        client = _BadFrameClient(frames=[])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        with patch.object(es, 'SPECTROMETER_NO_DATA_TIMEOUT_S', 0.4):
+            mgr.start_measure(mode='single', frame_count=1)
+            self.assertTrue(self._wait_idle(mgr, timeout=3))
+        self.assertEqual(mgr.status()['frames_acquired'], 0)
+
+
+
+    def test_continuous_ignores_frame_count_until_stop(self):
+        frames = [[float(i)] * 4 for i in range(1, 4)]
+        client = _LifecycleClient(frames=frames)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='continuous', frame_count=1, interval_ms=5)
+        deadline = time.time() + 3
+        while time.time() < deadline and len([c for c in client.calls if c[0] == 'poll_scan']) < 30:
+            time.sleep(0.02)
+        # frame_count=1 不得让 continuous 在第一帧后自动结束
+        st = mgr.status()
+        self.assertTrue(st['acquiring'])
+        self.assertEqual(st['phase'], 'acquiring')
+        self.assertGreaterEqual(st['frames_acquired'], 3)
+        mgr.stop()
+        self.assertTrue(self._wait_idle(mgr))
+        st = mgr.status()
+        self.assertFalse(st['acquiring'])
+        self.assertGreaterEqual(st['frames_acquired'], 3)
+
+    def test_hardware_trigger_timeout_actionable_and_restart(self):
+        client = _LifecycleClient(frames=[])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        with patch.object(es, 'SPECTROMETER_TRIGGER_TIMEOUT_S', 0.4):
+            mgr.start_measure(mode='libs', frame_count=2, interval_ms=5)
+            self.assertTrue(self._wait_idle(mgr, timeout=3))
+        st = mgr.status()
+        self.assertEqual(st['phase'], 'error')
+        self.assertIn('硬件触发超时', st['last_error'])
+        self.assertEqual(st['frames_acquired'], 0)
+        client.frames = [[1.0, 2.0, 3.0, 4.0]]
+        mgr.start_measure(mode='libs', frame_count=1, interval_ms=5)
+        self.assertTrue(self._wait_idle(mgr))
+        self.assertEqual(mgr.status()['frames_acquired'], 1)
+
+    def test_repeating_invalid_ready_frames_times_out(self):
+        client = _BadFrameClient(frames=[])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        with patch.object(es, 'SPECTROMETER_NO_DATA_TIMEOUT_S', 0.4):
+            mgr.start_measure(mode='single', frame_count=1)
+            self.assertTrue(self._wait_idle(mgr, timeout=3))
+        st = mgr.status()
+        self.assertEqual(st['phase'], 'error')
+        self.assertIn('超时', st['last_error'])
+        self.assertEqual(st['frames_acquired'], 0)
+
+    def test_concurrent_start_reserved_atomically(self):
+        release = threading.Event()
+        class _BlockingStartClient(_LifecycleClient):
+            def start_scan(self, **kwargs):
+                self.calls.append(('start_scan', kwargs))
+                release.wait(timeout=5)
+                return {'armed': True, 'applied_settings': {
+                    'integration_time_ms': kwargs['integration_time_ms'],
+                    'averages': kwargs['averages'],
+                    'trigger_mode': kwargs['trigger_mode'],
+                    'trigger_edge': kwargs['trigger_edge'],
+                    'delay_us': kwargs['delay_us'],
+                }}
+        client = _BlockingStartClient(frames=[[1.0, 2.0, 3.0, 4.0]])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='single')
+        with self.assertRaises(SpectrometerError):
+            mgr.start_measure(mode='single')
+        start_calls = [c for c in client.calls if c[0] == 'start_scan']
+        self.assertEqual(len(start_calls), 1)
+        release.set()
+        self.assertTrue(self._wait_idle(mgr))
+        self.assertEqual(mgr.status()['frames_acquired'], 1)
+
+    def test_stop_during_rearm_does_not_ghost(self):
+        frames = [[float(i)] * 4 for i in range(1, 12)]
+        client = _LifecycleClient(frames=frames)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='continuous', frame_count=50, interval_ms=5)
+        deadline = time.time() + 3
+        while time.time() < deadline and mgr.status()['frames_acquired'] < 3:
+            time.sleep(0.02)
+        mgr.stop()
+        self.assertTrue(self._wait_idle(mgr))
+        rearm_count = len([c for c in client.calls if c[0] == 'start_scan'])
+        time.sleep(0.3)
+        self.assertEqual(len([c for c in client.calls if c[0] == 'start_scan']), rearm_count)
+        self.assertFalse(mgr.status()['acquiring'])
+
+    def test_applied_settings_visible_while_armed(self):
+        client = _AppliedOnlyClient(frames=[])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='libs', frame_count=2, interval_ms=5)
+        self.assertTrue(mgr.wait_armed(timeout=2))
+        st = mgr.status()
+        self.assertEqual(st['phase'], 'waiting-trigger')
+        self.assertIsNotNone(st['applied_settings'])
+        self.assertEqual(st['applied_settings']['integration_time_ms'], 9.0)
+        self.assertEqual(st['applied_settings']['delay_ticks'], 96)
+        mgr.stop()
+        self.assertTrue(self._wait_idle(mgr))
+        st = mgr.status()
+        self.assertEqual(st['applied_settings']['integration_time_ms'], 9.0)
+
+    def test_coordinator_idle_stop_keeps_direct_run(self):
+        from simlibs_ui.experiment_coordinator import ExperimentCoordinator
+        frames = [[float(i)] * 4 for i in range(1, 40)]
+        client = _LifecycleClient(frames=frames)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='continuous', frame_count=50, interval_ms=5)
+        deadline = time.time() + 3
+        while time.time() < deadline and mgr.status()['frames_acquired'] < 2:
+            time.sleep(0.02)
+
+        class _StopOnly:
+            def stop(self):
+                return {'stopped': True}
+        coord = ExperimentCoordinator(
+            stage_manager=_StopOnly(), spectrometer_manager=mgr,
+            energymeter_manager=_StopOnly(), watch_manager=_StopOnly())
+        coord.stop()
+        self.assertTrue(mgr.status()['acquiring'])
+        self.assertEqual(coord.status()['phase'], 'idle')
+        mgr.stop()
+        self.assertTrue(self._wait_idle(mgr))
+
+    def test_hardware_trigger_waits_without_no_data_timeout(self):
+        client = _LifecycleClient(frames=[])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='libs', frame_count=2, interval_ms=5)
+        self.assertTrue(mgr.wait_armed(timeout=2))
+        deadline = time.time() + 1.0
+        while time.time() < deadline:
+            st = mgr.status()
+            self.assertEqual(st['phase'], 'waiting-trigger')
+            self.assertFalse(st['last_error'])
+            time.sleep(0.05)
+        mgr.stop()
+        self.assertTrue(self._wait_idle(mgr))
+        self.assertFalse(mgr.status()['last_error'])
+
+    def test_poll_error_threshold_fails_run_actionably(self):
+        class _BrokenPollClient(_LifecycleClient):
+            def poll_scan(self):
+                self.calls.append(('poll_scan',))
+                raise SpectrometerError('AVS_PollScan 返回 -1')
+        client = _BrokenPollClient(frames=[])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='continuous', frame_count=5, interval_ms=5)
+        self.assertTrue(self._wait_idle(mgr, timeout=5))
+        st = mgr.status()
+        self.assertEqual(st['phase'], 'error')
+        self.assertIn('轮询连续失败', st['last_error'])
+        self.assertEqual(st['frames_acquired'], 0)
 
 class SpectrometerSessionClientRegressionTests(unittest.TestCase):
     """真实子进程回归：Windows 管道不得触发 OSError [WinError 10038]。

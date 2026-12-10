@@ -446,7 +446,7 @@ onBeforeUnmount(() => { disposeEnergyStream() })
 </template>
 
 <style scoped>
-.energy-panel { --runtime-warning: #94600d; display: flex; flex-direction: column; gap: 10px; min-height: 0 }
+.energy-panel { --runtime-warning: #94600d; display: flex; flex-direction: column; gap: 10px; min-height: 0; container-type: inline-size; container-name: energy-panel }
 :global(:root[data-theme=dark] .energy-panel) { --runtime-warning: #efbe66 }
 .energy-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; padding-bottom: 8px; border-bottom: 1px solid var(--border) }
 .energy-title { display: flex; align-items: center; gap: 8px; min-width: 0 }
@@ -480,29 +480,32 @@ onBeforeUnmount(() => { disposeEnergyStream() })
 .energy-chart-head span { font-size: var(--text-aux); color: var(--muted); font-variant-numeric: tabular-nums }
 .energy-chart-wrap { flex: 1 1 auto; min-height: 220px; position: relative }
 .energy-side { display: flex; flex-direction: column; gap: 10px; min-width: 0 }
-.energy-readout { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); border-radius: 10px; background: var(--panel-soft) }
+.energy-readout { display: flex; flex-direction: column; align-items: stretch; gap: 8px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); border-radius: 10px; background: var(--panel-soft) }
 .energy-main { display: flex; flex-direction: column; gap: 2px; min-width: 0 }
-.energy-value { font-size: 26px; font-weight: 600; color: var(--text); font-family: var(--font-ui); font-variant-numeric: tabular-nums }
+.energy-value { font-size: 26px; font-weight: 600; color: var(--text); font-family: var(--font-ui); font-variant-numeric: tabular-nums; min-width: 0; overflow-wrap: anywhere }
 .energy-label { font-size: var(--text-aux); color: var(--muted) }
 .energy-waiting { font-size: var(--text-aux); color: var(--accent-text); animation: energy-wait 1.4s ease-in-out infinite }
 .energy-live { font-size: var(--text-aux); color: var(--good) }
 @keyframes energy-wait { 0%, 100% { opacity: .5 } 50% { opacity: 1 } }
-.energy-stats { display: flex; gap: 8px }
-.stat { display: flex; flex-direction: column; gap: 2px; padding: 5px 9px; border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); border-radius: 8px; background: var(--panel); min-width: 60px }
+.energy-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px }
+.stat { display: flex; flex-direction: column; justify-content: center; gap: 2px; min-width: 0; min-height: 46px; padding: 5px 9px; border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); border-radius: 8px; background: var(--panel) }
 .stat-label { font-size: var(--text-aux); color: var(--muted) }
-.stat-value { font-size: var(--text-body); font-weight: 600; color: var(--text) }
-.energy-buttons { display: flex; gap: 6px; flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 8px }
-.energy-buttons .btn { white-space: nowrap; flex: 1; min-width: 0 }
-.energy-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 8px; align-items: end }
+.stat-value { font-size: var(--text-body); font-weight: 600; color: var(--text); min-width: 0; overflow-wrap: anywhere }
+.energy-buttons { display: grid; grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); gap: 6px; border-top: 1px solid var(--border); padding-top: 8px }
+.energy-buttons .btn { white-space: normal; min-width: 0; height: 34px }
+.energy-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 8px; align-items: start }
 .ctl { display: flex; flex-direction: column; gap: 3px; min-width: 0; font-size: var(--text-aux); color: var(--muted); white-space: nowrap }
 .ctl input, .ctl select { width: 100%; min-width: 0; box-sizing: border-box; min-height: 32px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--text); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-size: var(--text-body) }
 .ctl.disabled { opacity: .5 }
-.energy-hint-line { display: flex; flex-wrap: wrap; gap: 2px; align-items: center; font-size: var(--text-aux); color: var(--muted); padding: 0 2px; opacity: .85 }
+.energy-hint-line { display: flex; flex-wrap: wrap; gap: 2px; align-items: center; font-size: var(--text-aux); color: var(--muted); padding: 0 2px; opacity: .85; min-width: 0 }
 .energy-hint-line .hint-error { color: var(--bad); opacity: 1; font-weight: 600 }
-.range-readout { font-size: var(--text-aux); color: var(--muted); font-variant-numeric: tabular-nums }
+.range-readout { font-size: var(--text-aux); color: var(--muted); font-variant-numeric: tabular-nums; min-width: 0; white-space: normal; overflow-wrap: anywhere }
 .ctl input.is-error { border-color: color-mix(in srgb, var(--bad) 60%, var(--border)); background: color-mix(in srgb, var(--bad) 8%, var(--panel)) }
-@media (max-width: 900px) {
-  .energy-body.is-horizontal, .energy-body.is-standalone { grid-template-columns: minmax(0, 1fr); grid-template-areas: 'chart' 'controls' }
-  .energy-fields { grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)) }
+/* 容器查询挂在祖先 .energy-panel 上；按组件实际可用宽度响应拖拽与窄窗口，而非只按 viewport。 */
+@container energy-panel (max-width: 780px) {
+  .energy-body.is-horizontal, .energy-body.is-standalone { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: 'chart' 'controls' }
+  .energy-body.is-standalone .energy-side { grid-area: controls }
+  .energy-body.is-standalone .energy-chart-card { grid-area: chart }
+  .energy-fields { grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)) }
 }
 </style>

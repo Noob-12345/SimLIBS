@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import ExperimentCoverArt from '../components/ExperimentCoverArt.vue'
 import ExperimentDeviceArt from '../components/ExperimentDeviceArt.vue'
@@ -13,8 +13,8 @@ import {
   saveSpectrometerConfig, saveEnergymeterConfig,
 } from '../lib/experiment'
 import { checkRuntime, openRuntimeDiagnostics, recheckRuntime, runtime, service, type ExperimentDeviceDiagnostic } from '../lib/backend'
-import { coordinatorState, ensureCoordinatorConnected, startOneClickAcquisition, stopOneClickAcquisition } from '../lib/experimentCoordinator'
-import { specState } from '../lib/experimentSpectrometer'
+import { coordinatorState, ensureCoordinatorConnected, startOneClickAcquisition, stopOneClickAcquisition, type OneClickStartPayload } from '../lib/experimentCoordinator'
+import { specMeasurePayload, specRunBlockedForStart, specState } from '../lib/experimentSpectrometer'
 import { energyState, energyDraft } from '../lib/experimentEnergy'
 import { page } from '../lib/workbench'
 import { spectrumBrowserSource } from '../lib/workbench'
@@ -250,7 +250,19 @@ const workbenchDeviceIssues = computed<WorkbenchDeviceIssue[]>(() => {
 const workbenchProbing = computed(() => runtime.checking && !runtime.report)
 const workbenchNoReport = computed(() => !runtime.checking && !runtime.report)
 // 联合采集按所需设备（位移平台）的实际可用性判断：平台真正不可用时禁止开始。
-const oneClickStartBlocked = computed(() => stageUnavailable.value)
+const oneClickStartBlocked = computed(() => stageUnavailable.value || specRunBlockedForStart())
+
+// 遮罩关闭：仅本次页面会话有效；设备成功复联后清除，重新断开会再次提示
+const dismissedMasks = reactive(new Set<string>())
+watch([
+  () => specState.connected,
+  () => energyState.connected,
+  () => state.streamConnected,
+], ([specOk, energyOk, stageOk]) => {
+  if (specOk) dismissedMasks.delete('spectrometer')
+  if (energyOk) dismissedMasks.delete('energymeter')
+  if (stageOk) dismissedMasks.delete('stage')
+})
 
 // ---- 单设备详情视图的分层文案 ----
 function detailState(diagnostic: ExperimentDeviceDiagnostic | null, fallback: 'is-warning' | 'is-error') {
@@ -343,6 +355,8 @@ const oneClickDeltaText = computed(() => {
 })
 const oneClickError = computed(() => coordinatorState.error || coordinatorState.lastError)
 
+function dismissOverlay(key: string) { dismissedMasks.add(key) }
+
 function onStartOneClick() {
   oneClickDismissed.value = false
   if (oneClickStartBlocked.value) {
@@ -350,7 +364,7 @@ function onStartOneClick() {
     return
   }
   if (!state.initialized) { state.error = '位移平台尚未初始化，请先初始化平台'; return }
-  const script = state.scriptText.trim()
+  const script = (state.scriptText || '').trim()
   if (!script) { state.error = '位移台脚本为空，请先填写运动脚本'; return }
   state.error = ''
   function positiveNumber(raw: string): number | null {
@@ -380,22 +394,20 @@ function onStartOneClick() {
   const avgCountValue = positiveNumber(energyDraft.avgCount)
   const useSpectrometer = spectrometerDiagnostic.value?.state === 'ok'
   const useEnergymeter = energymeterDiagnostic.value?.state === 'ok'
+  if (!useSpectrometer && !useEnergymeter) { state.error = '一键采集需要至少一个可用设备（光谱仪或能量计），请先修复后再开始'; return }
+  // 仅实际使用光谱仪时校验 specDraft；其他就绪失败用各自准确提示
+  let specParams: OneClickStartPayload['spec_params'] | undefined
+  if (useSpectrometer) {
+    const specBuilt = specMeasurePayload('libs')
+    if (!specBuilt.ok) { state.error = specBuilt.message || '光谱参数无效，请检查积分时间、平均次数与采集次数'; return }
+    specParams = specBuilt.payload as unknown as OneClickStartPayload['spec_params']
+  }
   const payload = {
     stage_script: script,
     use_energymeter: useEnergymeter,
     use_spectrometer: useSpectrometer,
-    spec_params: {
-      // 一键联合采集直接光谱模式：后端强制 LIBS，前端提交与状态显示保持一致。
-      mode: 'libs',
-      integration_time_ms: specState.integrationTimeMs,
-      averages: specState.averages,
-      trigger_mode: specState.triggerMode,
-      trigger_edge: specState.triggerEdge,
-      delay_us: specState.delayUs,
-      frame_count: specState.frameCount,
-      interval_ms: specState.intervalMs,
-      subtract_dark: specState.subtractDark,
-    },
+    // 一键联合采集直接光谱模式：后端强制 LIBS，前端提交与状态显示保持一致；仅实际使用光谱仪时校验并提交参数
+    spec_params: specParams,
     energy_params: {
       wavelength_nm: wl ?? undefined,
       range_value: rangeValue ?? undefined,
@@ -545,7 +557,7 @@ onMounted(() => {
           class="workbench-left"
         >
           <div class="workbench-module-card workbench-spec-card">
-            <div class="workbench-device-content" :class="{ 'is-unavailable': spectrometerUnavailable }" :inert="spectrometerUnavailable">
+            <div class="workbench-device-content" :class="{ 'is-unavailable': spectrometerUnavailable && !dismissedMasks.has('spectrometer') }" :inert="spectrometerUnavailable && !dismissedMasks.has('spectrometer') ? true : undefined">
             <ExperimentSpectrometerPanel
             :diagnostic="spectrometerDiagnostic"
             :checking="runtime.checking"
@@ -554,8 +566,9 @@ onMounted(() => {
             @open-browser="openSavedSpectrumBrowser"
           />
             </div>
-            <div v-if="spectrometerUnavailable" class="workbench-unavailable-overlay" :class="spectrometerDiagnostic?.state === 'warning' ? 'is-warning' : 'is-error'" role="status">
+            <div v-if="spectrometerUnavailable && !dismissedMasks.has('spectrometer')" class="workbench-unavailable-overlay" :class="spectrometerDiagnostic?.state === 'warning' ? 'is-warning' : 'is-error'" role="status">
               <div class="workbench-unavailable-card">
+                <button type="button" class="workbench-unavailable-close" aria-label="关闭光谱仪不可用遮罩，离线查看界面" @click="dismissOverlay('spectrometer')">×</button>
                 <strong>光谱仪不可用</strong>
                 <span>{{ spectrometerDiagnostic?.summary || '连接异常' }}</span>
                 <div class="workbench-unavailable-actions">
@@ -577,7 +590,7 @@ onMounted(() => {
             @keydown="resize.onRowKeydown"
           ></div>
           <div class="workbench-module-card workbench-energy-card">
-            <div class="workbench-device-content" :class="{ 'is-unavailable': energymeterUnavailable }" :inert="energymeterUnavailable">
+            <div class="workbench-device-content" :class="{ 'is-unavailable': energymeterUnavailable && !dismissedMasks.has('energymeter') }" :inert="energymeterUnavailable && !dismissedMasks.has('energymeter') ? true : undefined">
             <ExperimentEnergyPanel
             horizontal
             :diagnostic="energymeterDiagnostic"
@@ -586,8 +599,9 @@ onMounted(() => {
             @recheck="recheckRuntime"
           />
             </div>
-            <div v-if="energymeterUnavailable" class="workbench-unavailable-overlay" :class="energymeterDiagnostic?.state === 'warning' ? 'is-warning' : 'is-error'" role="status">
+            <div v-if="energymeterUnavailable && !dismissedMasks.has('energymeter')" class="workbench-unavailable-overlay" :class="energymeterDiagnostic?.state === 'warning' ? 'is-warning' : 'is-error'" role="status">
               <div class="workbench-unavailable-card">
+                <button type="button" class="workbench-unavailable-close" aria-label="关闭能量计不可用遮罩，离线查看界面" @click="dismissOverlay('energymeter')">×</button>
                 <strong>能量计不可用</strong>
                 <span>{{ energymeterDiagnostic?.summary || '连接异常' }}</span>
                 <div class="workbench-unavailable-actions">
@@ -615,11 +629,12 @@ onMounted(() => {
               <span>{{ stageDiagnostic?.summary ?? '尚未取得位移平台检测结果' }}</span>
               <button type="button" class="btn sm" @click="openModule('stage')">去修复</button>
             </div>
-            <div class="workbench-device-content" :class="{ 'is-unavailable': stageUnavailable }" :inert="stageUnavailable">
+            <div class="workbench-device-content" :class="{ 'is-unavailable': stageUnavailable && !dismissedMasks.has('stage') }" :inert="stageUnavailable && !dismissedMasks.has('stage') ? true : undefined">
             <ExperimentStagePanel hide-messages compact-workbench />
             </div>
-            <div v-if="stageUnavailable" class="workbench-unavailable-overlay is-error" role="status">
+            <div v-if="stageUnavailable && !dismissedMasks.has('stage')" class="workbench-unavailable-overlay is-error" role="status">
               <div class="workbench-unavailable-card">
+                <button type="button" class="workbench-unavailable-close" aria-label="关闭位移平台不可用遮罩，离线查看界面" @click="dismissOverlay('stage')">×</button>
                 <strong>位移平台不可用</strong>
                 <span>{{ stageDiagnostic?.summary || '连接异常' }}</span>
                 <div class="workbench-unavailable-actions">
@@ -1079,6 +1094,10 @@ onMounted(() => {
 .workbench-unavailable-overlay { position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; padding: 18px; border-radius: inherit }
 .workbench-unavailable-card { display: flex; flex-direction: column; gap: 8px; width: min(420px, 100%); padding: 16px 18px; border-radius: 12px; background: color-mix(in srgb, var(--panel) 92%, transparent); backdrop-filter: blur(2px); border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--border)); box-shadow: 0 10px 30px color-mix(in srgb, var(--text) 18%, transparent) }
 .workbench-unavailable-card strong { font-size: var(--text-subsection); line-height: 1.5 }
+.workbench-unavailable-close { position: absolute; top: 8px; right: 8px; width: 28px; height: 28px; display: grid; place-items: center; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text); font-size: 16px; line-height: 1; cursor: pointer }
+.workbench-unavailable-close:hover { border-color: var(--faint); background: var(--panel-soft) }
+.workbench-unavailable-close:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px }
+.workbench-unavailable-card { position: relative }
 .workbench-unavailable-card span { font-size: var(--text-aux); line-height: 1.6; color: var(--text); overflow-wrap: anywhere }
 .workbench-unavailable-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px }
 .workbench-unavailable-overlay.is-warning .workbench-unavailable-card { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)) }

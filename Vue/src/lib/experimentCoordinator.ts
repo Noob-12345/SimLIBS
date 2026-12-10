@@ -24,7 +24,7 @@ export interface OneClickStartPayload {
   stage_script: string
   use_energymeter: boolean
   use_spectrometer: boolean
-  spec_params: {
+  spec_params?: {
     mode: string
     integration_time_ms: number
     averages: number

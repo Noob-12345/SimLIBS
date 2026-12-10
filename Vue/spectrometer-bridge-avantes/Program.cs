@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -12,6 +12,13 @@ namespace SimLIBS.AvantesBridge
     /// --probe &lt;dll_path&gt; 只读枚举（兼容旧协议）；
     /// --session &lt;dll_path&gt; 持久采集会话：UTF-8 JSON-Lines，非阻塞
     /// start_scan / poll_scan / stop_scan，绝不死锁 stdin。
+    ///
+    /// SDK ABI 依据（官方 avaspec.h 头文件注释 + 两份独立 vendored 头文件交叉验证）：
+    /// - AVS_PollScan  返回 int：0=数据未就绪，1=数据就绪，&lt;0=错误码；
+    /// - AVS_StopMeasure 返回 int：0=成功，&lt;0=通信错误码；
+    /// - AVS_Measure    返回 int：0=成功启动，&lt;0=错误码（nMsr=-1 为连续）；
+    /// - AVS_PrepareMeasure 返回 0=参数已生效，负值=设备/参数错误；
+    /// - MeasConfigType 41 字节 Pack=1，m_IntegrationDelay 为 uint32 FPGA ticks。
     /// </summary>
     internal class Program
     {
@@ -67,23 +74,40 @@ namespace SimLIBS.AvantesBridge
         private const int SerialLen = 10;
         private const int UserNameLen = 64;
 
+        // ---- SDK 触发语义（来源：avaspec.h 官方头文件注释 + 两份独立 vendored 头文件）----
+        // m_Trigger.m_Mode      : 0=SW_TRIGGER_MODE(软件触发), 1=HW_TRIGGER_MODE(硬件外触发), 2=SS_TRIGGER_MODE
+        // m_Trigger.m_Source   : 0=EXTERNAL_TRIGGER(外部), 1=SYNC_TRIGGER(多台同步)
+        // m_Trigger.m_SourceType: 0=EDGE_TRIGGER_SOURCE(边沿), 1=LEVEL_TRIGGER_SOURCE(电平)
+        // 注意：SDK 的 SourceType 只有 EDGE/LEVEL，不表达上升/下降沿；默认边沿触发即上升沿。
+        internal enum TriggerModeSdk { Software = 0, Hardware = 1, SingleScan = 2 }
+        internal enum TriggerSourceSdk { External = 0, Synchronized = 1 }
+        internal enum TriggerSourceTypeSdk { Edge = 0, Level = 1 }
+
+        // ---- SDK 参数边界（来源：官方头文件 + AvaSpec 校验表）----
+        private const double IntegrationDelayTicksPerUs = 48.0;   // FPGA 48 MHz ≈ 20.83 ns/tick
+        private const uint MaxIntegrationDelayTicks = 0xFFFFFFF;  // 268435455 ticks ≈ 5.59 s
+        private const double MinIntegrationTimeMs = 0.002;
+        private const double MaxIntegrationTimeMs = 6000000.0;    // 6e6 ms
+        private const uint MaxAverages = 0xFFFFFFF;
+
         // ---- 采集配置：严格 41 字节、1 字节对齐（Pack=1），与 AvaSpec DllStruct 一致 ----
+        // 布局与 Python 端 ctypes _pack_=1 的 18 字段结构完全一致（2048CL/2048-USB2 实测）。
         [StructLayout(LayoutKind.Sequential, Pack = 1)]
-        private struct MeasConfigType
+        internal struct MeasConfigType
         {
             public ushort m_StartPixel;                  // 2B
             public ushort m_StopPixel;                   // 2B
-            public float m_IntegrationTime;              // 4B (ms)
-            public uint m_IntegrationDelay;              // 4B (FPGA ticks)
+            public float m_IntegrationTime;              // 4B (ms, float32)
+            public uint m_IntegrationDelay;              // 4B (FPGA 48MHz ticks, unsigned)
             public uint m_NrAverages;                     // 4B (>=1)
             public byte m_CorDynDark_Enable;             // 1B
             public byte m_CorDynDark_ForgetPercentage;   // 1B
             public ushort m_SmoothPix;                   // 2B
             public byte m_SmoothModel;                   // 1B
             public byte m_SaturationDetection;          // 1B
-            public byte m_Trigger_Mode;                 // 1B: 0=软件内触发, 1=硬件外触发
-            public byte m_Trigger_Source;               // 1B: 0=外部
-            public byte m_Trigger_SourceType;           // 1B: 0=边沿, 1=电平
+            public byte m_Trigger_Mode;                 // 1B: 0=软件, 1=硬件外触发, 2=单次扫描
+            public byte m_Trigger_Source;               // 1B: 0=外部, 1=SYNC 同步
+            public byte m_Trigger_SourceType;           // 1B: 0=EDGE 边沿, 1=LEVEL 电平
             public ushort m_StrobeControl;               // 2B
             public uint m_LaserDelay;                    // 4B
             public uint m_LaserWidth;                    // 4B
@@ -121,7 +145,7 @@ namespace SimLIBS.AvantesBridge
             public double[] LastScopeData;        // 最近一次采集的 scope 缓存（read_latest 用）
             public uint LastTimeLabel;
 
-        internal string HandleLine(string line)
+internal string HandleLine(string line)
         {
             string id = ExtractId(line);
             string cmd = ReadJsonValue(line, "cmd") ?? "";
@@ -169,7 +193,9 @@ namespace SimLIBS.AvantesBridge
                 default:
                     return "{\"id\":\"" + JsonEscape(id) + "\",\"ok\":false,\"error\":\"未知命令：" + JsonEscape(cmd) + "\"}";
             }
-            return "{\"id\":\"" + JsonEscape(id) + "\",\"ok\":" + (ok ? "true" : "false") + ",\"data\":" + data + "}";
+            // 错误载荷（{"error":...}）必须回 ok:false，不能包成 ok:true
+            bool isError = data != null && data.StartsWith("{\"error\":");
+            return "{\"id\":\"" + JsonEscape(id) + "\",\"ok\":" + (ok && !isError ? "true" : "false") + ",\"data\":" + data + "}";
         }
 
         internal string Connect(string line)
@@ -268,48 +294,112 @@ namespace SimLIBS.AvantesBridge
         {
             if (Handle < 0) return "{\"error\":\"未连接，请先 connect\"}";
             string triggerSourceRaw = ReadJsonValue(line, "trigger_source") ?? "";
-            TriggerSource = triggerSourceRaw == "internal" ? (byte)1 : (byte)0;
-            TriggerEdge = ReadJsonValue(line, "trigger_edge") ?? "rising";
-            var cfg = BuildConfig(line);
-            if (cfg == null) return "{\"error\":\"采集参数非法\"}";
+            if (triggerSourceRaw == "internal") TriggerSource = 1;
+            else if (triggerSourceRaw == "external") TriggerSource = 0;
+            // 触发边沿仅在请求显式给出时临时采用；参数校验失败不得污染会话状态
+            string savedEdge = TriggerEdge;
+            string requestedEdge = ReadJsonValue(line, "trigger_edge") ?? TriggerEdge;
+            TriggerEdge = requestedEdge;
+            string error;
+            var cfg = BuildConfig(line, out error);
+            if (cfg == null) { TriggerEdge = savedEdge; return "{\"error\":\"" + JsonEscape(error) + "\"}"; }
             IntPtr pCfg = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(MeasConfigType)));
             try
             {
-                Marshal.StructureToPtr(cfg, pCfg, false);
+                Marshal.StructureToPtr(cfg.Value, pCfg, false);
                 int ret = PrepareMeasure(Handle, pCfg);
-                if (ret < 0) return "{\"error\":\"AVS_PrepareMeasure 返回 " + ret + "\"}";
+                if (ret != 0) return "{\"error\":\"AVS_PrepareMeasure 返回 " + ret + "（采集参数被 SDK 拒绝）\"}";
                 ret = MeasureFn(Handle, IntPtr.Zero, 1);
-                if (ret < 0) return "{\"error\":\"AVS_Measure 返回 " + ret + "\"}";
+                if (ret != 0) return "{\"error\":\"AVS_Measure 返回 " + ret + "\"}";
                 Measuring = true;
-                return "{\"started\":true}";
+                return "{\"armed\":true,\"started\":true,\"applied_settings\":{"
+                    + "\"integration_time_ms\":" + JsonNum(cfg.Value.m_IntegrationTime) + ","
+                    + "\"averages\":" + cfg.Value.m_NrAverages + ","
+                    + "\"trigger_mode\":\"" + (cfg.Value.m_Trigger_Mode == 1 ? "hardware" : "software") + "\","
+                    + "\"trigger_edge\":\"" + JsonEscape(TriggerEdge) + "\","
+                    + "\"delay_us\":" + JsonNum(DelayUsFromTicks(cfg.Value.m_IntegrationDelay)) + ","
+                    + "\"delay_ticks\":" + cfg.Value.m_IntegrationDelay + "},"
+                    + "\"sdk\":{\"trigger_mode\":" + cfg.Value.m_Trigger_Mode + ","
+                    + "\"trigger_source\":" + cfg.Value.m_Trigger_Source + ","
+                    + "\"trigger_source_type\":" + cfg.Value.m_Trigger_SourceType + "}}";
             }
             finally { Marshal.FreeHGlobal(pCfg); }
         }
 
-        /// <summary>构建 41 字节采集配置（校验参数，非法返回 null）。触发源按 TriggerSource 一致设置。</summary>
-        internal MeasConfigType? BuildConfig(string line)
+        /// <summary>由 ticks 反推 µs（仅用于回显，不代表硬件校准）。</summary>
+        private static double DelayUsFromTicks(uint ticks)
         {
+            return Math.Round(ticks / IntegrationDelayTicksPerUs, 6);
+        }
+
+        /// <summary>
+        /// 构建 41 字节采集配置（校验参数，非法返回 null 并给出原因）。
+        /// 触发语义：Mode 0=软件/1=硬件；Source 0=外部/1=SYNC；SourceType 0=EDGE/1=LEVEL。
+        /// SDK 不表达上升/下降沿：仅接受 trigger_edge=rising（映射为 EDGE 默认边沿触发），
+        /// falling 显式拒绝（不支持），其他值报错 —— 绝不静默忽略。
+        /// </summary>
+        internal MeasConfigType? BuildConfig(string line, out string error)
+        {
+            error = null;
             double integrationTime = ParseDouble(ReadJsonValue(line, "integration_time_ms"), 1.05);
-            uint averages = Math.Max(1, ParseUint(ReadJsonValue(line, "averages"), 1));
+            string averagesRaw = ReadJsonValue(line, "averages") ?? "1";
+            uint averages = ParseUint(averagesRaw, 1);
             string triggerMode = ReadJsonValue(line, "trigger_mode") ?? "software";
             string triggerEdge = TriggerEdge;
             double delayUs = ParseDouble(ReadJsonValue(line, "delay_us"), 0);
-            if (integrationTime <= 0 || delayUs < 0) return null;
+
+            if (string.IsNullOrEmpty(triggerMode) || (triggerMode != "software" && triggerMode != "hardware"))
+            {
+                error = "trigger_mode 必须为 software 或 hardware，收到：" + JsonEscape(triggerMode ?? "");
+                return null;
+            }
+            if (triggerEdge != "rising")
+            {
+                error = "不支持的 trigger_edge：" + JsonEscape(triggerEdge ?? "")
+                    + "（SDK MeasConfigType.SourceType 仅区分 EDGE/LEVEL，不表达上升/下降沿；"
+                    + "默认边沿触发为上升沿，falling 无法选择，已显式拒绝）";
+                return null;
+            }
+            if (integrationTime <= 0 || integrationTime < MinIntegrationTimeMs || integrationTime > MaxIntegrationTimeMs)
+            {
+                error = "integration_time_ms 超出 SDK 允许范围 [" + MinIntegrationTimeMs + ", " + MaxIntegrationTimeMs + "] ms";
+                return null;
+            }
+            if (averages < 1 || averages > MaxAverages)
+            {
+                error = "averages 必须在 [1, " + MaxAverages + "] 之间";
+                return null;
+            }
+            if (delayUs < 0)
+            {
+                error = "delay_us 不能为负";
+                return null;
+            }
+            double delayTicksD = Math.Round(delayUs * IntegrationDelayTicksPerUs, MidpointRounding.AwayFromZero);
+            if (delayTicksD > MaxIntegrationDelayTicks)
+            {
+                error = "delay_us=" + JsonNum(delayUs) + " µs 超过 SDK 上限 "
+                    + MaxIntegrationDelayTicks + " ticks（约 5.59 s）";
+                return null;
+            }
+            uint delayTicks = (uint)delayTicksD;
+            byte triggerModeSdk = triggerMode == "hardware" ? (byte)1 : (byte)0;
+            byte triggerSourceSdk = TriggerSource;
             return new MeasConfigType
             {
                 m_StartPixel = 0,
                 m_StopPixel = NumPixels > 0 ? (ushort)(NumPixels - 1) : (ushort)0,
                 m_IntegrationTime = (float)integrationTime,
-                m_IntegrationDelay = (uint)Math.Round(delayUs * 48.0),
+                m_IntegrationDelay = delayTicks,
                 m_NrAverages = averages,
                 m_CorDynDark_Enable = 0,
                 m_CorDynDark_ForgetPercentage = 100,
                 m_SmoothPix = 0,
                 m_SmoothModel = 0,
                 m_SaturationDetection = 1,
-                m_Trigger_Mode = triggerMode == "hardware" ? (byte)1 : (byte)0,
-                m_Trigger_Source = TriggerSource,
-                m_Trigger_SourceType = triggerEdge == "falling" ? (byte)1 : (byte)0,
+                m_Trigger_Mode = triggerModeSdk,
+                m_Trigger_Source = triggerSourceSdk,
+                m_Trigger_SourceType = (byte)TriggerSourceTypeSdk.Edge,
                 m_StrobeControl = 0,
                 m_LaserDelay = 0,
                 m_LaserWidth = 0,
@@ -318,24 +408,26 @@ namespace SimLIBS.AvantesBridge
             };
         }
 
-        /// <summary>暗谱：强制软件内触发单次采集，返回暗谱计数。</summary>
+        /// <summary>暗谱：强制软件内触发单次采集，读取后显式停测清理，返回暗谱计数。</summary>
         internal string CaptureDark(string line)
         {
             if (Handle < 0) return "{\"error\":\"未连接，请先 connect\"}";
             string darkLine = line + ",\"trigger_mode\":\"software\",\"trigger_source\":\"internal\"";
-            var cfg = BuildConfig(darkLine);
-            if (cfg == null) return "{\"error\":\"暗谱采集参数非法\"}";
+            string error;
+            var cfg = BuildConfig(darkLine, out error);
+            if (cfg == null) return "{\"error\":\"暗谱采集参数非法：" + JsonEscape(error) + "\"}";
             IntPtr pCfg = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(MeasConfigType)));
             try
             {
-                Marshal.StructureToPtr(cfg, pCfg, false);
+                Marshal.StructureToPtr(cfg.Value, pCfg, false);
                 int ret = PrepareMeasure(Handle, pCfg);
-                if (ret < 0) return "{\"error\":\"AVS_PrepareMeasure 返回 " + ret + "\"}";
+                if (ret != 0) return "{\"error\":\"AVS_PrepareMeasure 返回 " + ret + "\"}";
                 ret = MeasureFn(Handle, IntPtr.Zero, 1);
-                if (ret < 0) return "{\"error\":\"AVS_Measure 返回 " + ret + "\"}";
+                if (ret != 0) return "{\"error\":\"AVS_Measure 返回 " + ret + "\"}";
                 string intensities = PollIntensities();
-                if (intensities == null) return "{\"error\":\"暗谱采集失败：设备未返回数据\"}";
-                return "{\"dark\":true,\"intensities\":[" + intensities + "]}";
+                int stopRet = StopMeasure(Handle);
+                if (intensities == null) return "{\"error\":\"暗谱采集失败：设备未返回数据（AVS_StopMeasure 返回 " + stopRet + "）\"}";
+                return "{\"dark\":true,\"intensities\":[" + intensities + "],\"stop_error\":" + (stopRet == 0 ? "null" : stopRet.ToString()) + "}";
             }
             finally { Marshal.FreeHGlobal(pCfg); }
         }
@@ -361,7 +453,13 @@ namespace SimLIBS.AvantesBridge
             if (Handle < 0) return "{\"error\":\"未连接，请先 connect\"}";
             string source = ReadJsonValue(line, "trigger_source") ?? "external";
             string edge = ReadJsonValue(line, "trigger_edge") ?? TriggerEdge;
-            TriggerSource = source == "internal" ? (byte)1 : (byte)0;
+            if (source == "internal") TriggerSource = 1;
+            else if (source == "external") TriggerSource = 0;
+            else return "{\"error\":\"trigger_source 必须为 external 或 internal\"}";
+            if (edge != "rising")
+            {
+                return "{\"error\":\"不支持的 trigger_edge：" + JsonEscape(edge) + "（SDK 仅 EDGE/LEVEL，falling 无法选择）\"}";
+            }
             TriggerEdge = edge;
             return "{\"trigger_source\":\"" + (TriggerSource == 1 ? "internal" : "external") + "\",\"trigger_edge\":\"" + TriggerEdge + "\"}";
         }
@@ -389,7 +487,7 @@ namespace SimLIBS.AvantesBridge
             try
             {
                 int ret = GetScopeDataFn(Handle, ref timeLabel, pSpectrum);
-                if (ret < 0) return "{\"error\":\"AVS_GetScopeData 返回 " + ret + "\"}";
+                if (ret != 0) return "{\"error\":\"AVS_GetScopeData 返回 " + ret + "\"}";
                 double[] data = new double[NumPixels];
                 if (NumPixels > 0) Marshal.Copy(pSpectrum, data, 0, NumPixels);
                 LastScopeData = data;
@@ -408,17 +506,19 @@ namespace SimLIBS.AvantesBridge
         internal string StopScan()
         {
             if (Handle < 0) return "{\"stopped\":true}";
-            try { StopMeasure(Handle); } catch { }
+            int ret = 0;
+            try { ret = StopMeasure(Handle); } catch { ret = -1; }
             Measuring = false;
             LastScopeData = null;
-            return "{\"stopped\":true}";
+            return "{\"stopped\":true,\"stop_error\":" + (ret == 0 ? "null" : ret.ToString()) + "}";
         }
 
         internal string Disconnect()
         {
             if (Handle >= 0)
             {
-                try { StopMeasure(Handle); } catch { }
+                int stopRet = 0;
+                try { stopRet = StopMeasure(Handle); } catch { stopRet = -1; }
                 try { Deactivate(Handle); } catch { }
                 Handle = -1;
             }
@@ -429,7 +529,7 @@ namespace SimLIBS.AvantesBridge
 
         }
 
-        private static int Main(string[] args)
+                private static int Main(string[] args)
         {
             Console.OutputEncoding = new UTF8Encoding(false);
             if (args.Length == 1 && args[0] == "--ping")
@@ -494,9 +594,9 @@ namespace SimLIBS.AvantesBridge
             idx += needle.Length;
             while (idx < line.Length && (line[idx] == ' ' || line[idx] == ':')) idx++;
             if (idx >= line.Length) return null;
-            if (line[idx] == '\"')
+            if (line[idx] == '"')
             {
-                int end = line.IndexOf('\"', idx + 1);
+                int end = line.IndexOf('"', idx + 1);
                 if (end < 0) return null;
                 return line.Substring(idx + 1, end - idx - 1);
             }

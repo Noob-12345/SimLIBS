@@ -593,7 +593,7 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
     <!-- 初次连接未标定引导（标定保存后自动消失） -->
     <div v-if="showCalibrationGuide" class="calibration-guide" role="status">
       <span>初次连接尚未设置导轨行程</span>
-      <button type="button" class="console-mini is-primary" :disabled="state.busy" @click="openCalibrateConfirm">行程限位设置</button>
+      <button type="button" class="console-mini is-primary" :disabled="needsConnection || state.busy" @click="openCalibrateConfirm">行程限位设置</button>
     </div>
 
     <!-- 第 2 层：读数与手动定位 -->
@@ -718,8 +718,8 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
           <button type="button" class="btn sm" :disabled="state.busy" @click="onSaveParams">应用参数</button>
           <button type="button" class="btn sm" :class="{ 'is-active': state.limitsEnabled }" :disabled="needsConnection || state.busy" @click="onSetLimits">开启限位</button>
           <button type="button" class="btn sm" :class="{ 'is-active': !state.limitsEnabled }" :disabled="needsConnection || state.busy" @click="onCancelLimits">取消限位</button>
-          <button type="button" class="btn sm" :disabled="state.busy || state.calibrating" @click="openCalibrateConfirm">行程限位设置</button>
-          <button type="button" class="btn sm" :disabled="state.busy || !state.travelLimits.calibrated" @click="onResetTravelLimits">清除标定</button>
+          <button type="button" class="btn sm" :disabled="needsConnection || state.busy || state.calibrating" @click="openCalibrateConfirm">行程限位设置</button>
+          <button type="button" class="btn sm" :disabled="needsConnection || state.busy || !state.travelLimits.calibrated" @click="onResetTravelLimits">清除标定</button>
         </div>
 
         <details class="stage-raw-script">

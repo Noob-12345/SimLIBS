@@ -45,6 +45,10 @@ class ExperimentCoordinator:
         self._stage_start_y = None
         self._epoch = 0
         self._start_lock = threading.Lock()
+        self._owned_spec_run_id = None
+        self._requested_spec_frames = 0
+        self._spec_stopped_for_frames = False
+        self._spec_stop_unsafe = False
 
     # ---- 订阅 / 广播 ----
 
@@ -124,7 +128,10 @@ class ExperimentCoordinator:
             base_energy = 0
             if self._spec is not None:
                 try:
-                    base_spec = (self._spec.status().get('frames_acquired', 0) or 0)
+                    if self._spec_advertises_run_id():
+                        base_spec = 0
+                    else:
+                        base_spec = (self._spec.status().get('frames_acquired', 0) or 0)
                 except Exception:
                     base_spec = 0
             if self._watch is not None:
@@ -147,6 +154,10 @@ class ExperimentCoordinator:
             self._ended_at = None
             self._spec_frames_delta = 0
             self._energy_shots_delta = 0
+            self._owned_spec_run_id = None
+            self._requested_spec_frames = 0
+            self._spec_stopped_for_frames = False
+            self._spec_stop_unsafe = False
             self._use_energy = bool(use_energymeter)
             self._use_spec = bool(use_spectrometer)
             self._trigger_source = None
@@ -191,11 +202,12 @@ class ExperimentCoordinator:
             self._broadcast()
             return self.status()
         # 启动光谱仪（直连时强制 LIBS 模式，保留原触发参数）
+        started = None
         if use_spectrometer:
             try:
                 spec_kwargs = dict(spec_params or {})
                 spec_kwargs['mode'] = 'libs'
-                self._spec.start_measure(**spec_kwargs)
+                started = self._spec.start_measure(**spec_kwargs)
             except Exception as exc:
                 try:
                     if self._use_energy and self._energy is not None:
@@ -205,11 +217,28 @@ class ExperimentCoordinator:
                 self._fail(exc, '光谱仪启动失败')
                 raise CoordinatorError('光谱仪启动失败：%s' % exc) from exc
 
+        # 登记本 run 所有权：优先采用 start_measure 返回的 run_id（accepted 响应自带），
+        # 避免先读 status 与 run 结束+新直连启动之间的竞态采纳外来 run。
+        if use_spectrometer and self._spec is not None:
+            self._owned_spec_run_id = None
+            self._spec_stop_unsafe = False
+            token = started.get('run_id') if isinstance(started, dict) else None
+            if token:
+                self._owned_spec_run_id = token
+            elif self._spec_advertises_run_id():
+                # 现代管理器声明 run_id 却未返回 token：无法确认所有权，拒绝不安全清理
+                self._spec_stop_unsafe = True
+            try:
+                src = started if isinstance(started, dict) else self._spec.status()
+                self._requested_spec_frames = int(src.get('frame_count', 0) or 0)
+            except Exception:
+                self._requested_spec_frames = 0
+
         # 光谱仪启动后检查是否已被停止
         if self._stop_event.is_set():
             if self._spec is not None:
                 try:
-                    self._spec.stop()
+                    self._stop_spec_if_owned()
                 except Exception:
                     pass
             if self._use_energy and self._energy is not None:
@@ -237,7 +266,7 @@ class ExperimentCoordinator:
                 if self._stop_event.is_set():
                     if self._spec is not None:
                         try:
-                            self._spec.stop()
+                            self._stop_spec_if_owned()
                         except Exception:
                             pass
                     if self._use_energy and self._energy is not None:
@@ -256,7 +285,7 @@ class ExperimentCoordinator:
                 if not armed:
                     if self._spec is not None:
                         try:
-                            self._spec.stop()
+                            self._stop_spec_if_owned()
                         except Exception:
                             pass
                     if self._use_energy and self._energy is not None:
@@ -279,7 +308,7 @@ class ExperimentCoordinator:
             if my_epoch != self._epoch or self._stop_event.is_set():
                 if self._spec is not None:
                     try:
-                        self._spec.stop()
+                        self._stop_spec_if_owned()
                     except Exception:
                         pass
                 if self._use_energy and self._energy is not None:
@@ -308,14 +337,15 @@ class ExperimentCoordinator:
                 return self.status()
             self._stop_event.set()
         # 原子同时停止三台设备，单台异常不阻断其余
-        for mgr, method in ((self._stage, 'stop'), (self._spec, 'stop'),
-                            (self._energy, 'pause')):
+        for mgr, method in ((self._stage, 'stop'), (self._energy, 'pause')):
             if mgr is None:
                 continue
             try:
                 getattr(mgr, method)()
             except Exception:
                 pass
+        # 光谱仪按 run 所有权条件停止，避免误停无关/后续直连 run
+        self._stop_spec_if_owned()
         self._release_energy_phase()
         with self._lock:
             self._phase = 'stopped'
@@ -398,6 +428,66 @@ class ExperimentCoordinator:
         except Exception:
             return False
 
+    def _spec_advertises_run_id(self):
+        """现代管理器按 run 计量并复位帧计数（可标识 run_id）；旧 fake/client 累计计数。"""
+        if self._spec is None:
+            return False
+        if hasattr(self._spec, 'run_id'):
+            return True
+        try:
+            return 'run_id' in self._spec.status()
+        except Exception:
+            return False
+
+    def _spec_run_id(self):
+        if self._spec is None:
+            return None
+        try:
+            return self._spec.status().get('run_id')
+        except Exception:
+            return None
+
+    def _owned_spec_error(self):
+        """仅返回本协调器所拥有 run 的 last_error；无关 run 的错误忽略。"""
+        if self._spec is None or not self._use_spec:
+            return None
+        if self._spec_stop_unsafe or self._owned_spec_run_id is None:
+            return None  # 无法归属到本 run：忽略
+        current = self._spec_run_id()
+        if current != self._owned_spec_run_id:
+            return None
+        try:
+            return self._spec.status().get('last_error')
+        except Exception:
+            return None
+
+    def _stop_spec_if_owned(self):
+        """仅当光谱仪仍在本协调器拥有的 run 上时才停止，避免误停无关/后续 run。"""
+        if self._spec is None:
+            return
+        if self._spec_stop_unsafe:
+            return  # 现代管理器未返回 run_id：拒绝不安全清理
+        if self._owned_spec_run_id is None:
+            if self._spec_advertises_run_id():
+                return  # 现代管理器无 token：无法确认所有权，拒绝
+            try:
+                self._spec.stop()  # 旧 fake/client：累计计数语义，无条件停止
+            except Exception:
+                pass
+            return
+        try:
+            import inspect
+            sig = inspect.signature(self._spec.stop)
+            if 'run_id' in sig.parameters:
+                self._spec.stop(run_id=self._owned_spec_run_id)
+            else:
+                self._spec.stop()
+        except Exception:
+            try:
+                self._spec.stop()
+            except Exception:
+                pass
+
     def _loop(self):
         my_epoch = self._epoch
         stage_started = False
@@ -420,16 +510,9 @@ class ExperimentCoordinator:
                             self._broadcast()
                     # 光谱仪直连异常停止（保留兼容语义）
                     if self._use_spec:
-                        try:
-                            last_err = self._spec.status().get('last_error')
-                        except Exception:
-                            last_err = None
+                        last_err = self._owned_spec_error()
                         if last_err:
-                            if self._spec is not None:
-                                try:
-                                    self._spec.stop()
-                                except Exception:
-                                    pass
+                            self._stop_spec_if_owned()
                             if self._use_energy and self._energy is not None:
                                 try:
                                     self._energy.pause()
@@ -469,7 +552,7 @@ class ExperimentCoordinator:
                             except Exception as exc:
                                 if self._spec is not None:
                                     try:
-                                        self._spec.stop()
+                                        self._stop_spec_if_owned()
                                     except Exception:
                                         pass
                                 if self._use_energy and self._energy is not None:
@@ -490,7 +573,7 @@ class ExperimentCoordinator:
                             if self._stop_event.is_set():
                                 if self._spec is not None:
                                     try:
-                                        self._spec.stop()
+                                        self._stop_spec_if_owned()
                                     except Exception:
                                         pass
                                 if self._use_energy and self._energy is not None:
@@ -525,6 +608,32 @@ class ExperimentCoordinator:
                         last_sent_deltas = cur_deltas
                         last_delta_broadcast = now
                         self._broadcast()
+                    # 运行阶段：本 run 超时/返回错误 → 准确失败并清理本 run 设备
+                    if self._use_spec:
+                        err = self._owned_spec_error()
+                        if err:
+                            self._stop_spec_if_owned()
+                            if self._use_energy and self._energy is not None:
+                                try:
+                                    self._energy.pause()
+                                except Exception:
+                                    pass
+                            self._release_energy_phase()
+                            with self._lock:
+                                if my_epoch == self._epoch and self._active:
+                                    self._phase = 'error'
+                                    self._active = False
+                                    self._ended_at = time.time()
+                                    self._last_error = '光谱仪采集异常停止：%s' % err
+                                    self._message = self._last_error
+                            self._broadcast()
+                            return
+                    # 达到请求光谱帧数：仅停光谱仪，位移平台继续
+                    if (self._use_spec and self._requested_spec_frames
+                            and not self._spec_stopped_for_frames
+                            and self._spec_frame_count() >= self._requested_spec_frames):
+                        self._stop_spec_if_owned()
+                        self._spec_stopped_for_frames = True
                     if not stage_started:
                         if self._stage_running() or (grace_deadline is not None and time.monotonic() >= grace_deadline):
                             stage_started = True
@@ -556,7 +665,7 @@ class ExperimentCoordinator:
                             if st.get('script_paused'):
                                 if self._spec is not None:
                                     try:
-                                        self._spec.stop()
+                                        self._stop_spec_if_owned()
                                     except Exception:
                                         pass
                                 if self._use_energy and self._energy is not None:
@@ -576,7 +685,7 @@ class ExperimentCoordinator:
                             # 脚本自然跑完
                             if self._spec is not None:
                                 try:
-                                    self._spec.stop()
+                                    self._stop_spec_if_owned()
                                 except Exception:
                                     pass
                             if self._use_energy and self._energy is not None:

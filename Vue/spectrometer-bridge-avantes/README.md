@@ -7,6 +7,21 @@ Avantes AvaSpec 驱动（avaspec.dll / avaspecx64.dll）为 32 位 x86 DLL，
 纯 .NET Framework 4.x 编译的 **x86 32 位** EXE（零第三方依赖），
 负责加载驱动并以 UTF-8 JSON 与 Python 端通信。
 
+## SDK 触发语义映射（依据官方头文件）
+
+三份独立头文件交叉验证（官方 avaspec.h 注释、两份 vendored 头文件）：
+
+- m_Mode：0=SW_TRIGGER_MODE（软件内触发）、1=HW_TRIGGER_MODE（硬件外触发，外部触发时为 pin 6 上升沿）、2=SS_TRIGGER_MODE（单次扫描，仅 AS7010/Mini）；
+- m_Source：0=EXTERNAL_TRIGGER（外部）、1=SYNC_TRIGGER（多台同步）；
+- m_SourceType：0=EDGE_TRIGGER_SOURCE（边沿）、1=LEVEL_TRIGGER_SOURCE（电平）。
+
+**关键结论：SDK 不表达上升/下降沿选择。** SourceType 只有 EDGE/LEVEL 两个值，默认边沿触发即上升沿。桥接对 trigger_edge=falling 显式返回错误（不支持），绝不静默忽略，也不再把 falling 错误映射成电平触发（旧实现的 bug）。
+
+其他 ABI 事实（同样来自头文件）：
+- AVS_PollScan 返回 int：0=未就绪，1=就绪，<0=错误码；
+- AVS_StopMeasure 返回 int：0=成功，<0=通信错误码（桥接在 stop_scan / capture_dark / disconnect 中显式调用并回显 stop_error）；
+- AVS_PrepareMeasure 返回 0=参数已生效，负值=设备/参数错误（桥接据此拒绝非法参数：integration_time 范围 [0.002, 6e6] ms、averages >= 1、delay_us 换算 ticks 后不超过 0xFFFFFFF（48 MHz FPGA ticks 约 5.59 s））。
+
 ## 构建
 
     powershell -ExecutionPolicy Bypass -File Vue\\spectrometer-bridge-avantes\\build.ps1

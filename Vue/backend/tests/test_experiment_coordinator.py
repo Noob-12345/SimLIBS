@@ -147,7 +147,71 @@ class FakeWatch:
         return self.status()
 
 
+class ModernSpec:
+    """现代光谱仪管理器：每次启动复位帧计数，stop 支持 run_id 条件停止。"""
+
+    def __init__(self):
+        self.frames = 0
+        self.measuring = False
+        self.stopped = False
+        self.run_id = None
+        self.requested_frames = 50
+        self.last_error = None
+        self._stop_event = threading.Event()
+        self._armed_event = threading.Event()
+        self._armed_ok = False
+        self.stop_calls = []
+
+    def start_measure(self, **kwargs):
+        self.measuring = True
+        self.run_id = 'run-1'
+        self.frames = 0  # 现代管理器：每次 run 复位计数
+        self.requested_frames = int(kwargs.get('frame_count', 50))
+        self._armed_event.set()
+        self._armed_ok = True
+        return {'run_id': self.run_id, 'frame_count': self.requested_frames}
+
+    def stop(self, run_id=None):
+        self.stop_calls.append(run_id)
+        if run_id is not None and run_id != self.run_id:
+            return  # 拒绝停止无关/后续 run
+        self.measuring = False
+        self.stopped = True
+        self._stop_event.set()
+        self._armed_event.set()
+
+    def wait_armed(self, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while not self._armed_event.is_set():
+            if self._stop_event.is_set():
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._armed_event.wait(timeout=min(remaining, 0.05))
+        return self._armed_ok
+
+    def status(self):
+        return {'frames_acquired': self.frames, 'last_error': self.last_error,
+                'measuring': self.measuring, 'run_id': self.run_id,
+                'frame_count': self.requested_frames}
+
+    def emit_frame(self):
+        self.frames += 1
+
+
 class CoordinatorStateTests(unittest.TestCase):
+    pass
+
+
+class NoTokenModernSpec(ModernSpec):
+    """现代管理器声明 run_id 但 start_measure 不返回 token。"""
+
+    def start_measure(self, **kwargs):
+        super().start_measure(**kwargs)
+        return None  # 未返回 run_id
+
+
     def setUp(self):
         self.stage = FakeStage()
         self.spec = FakeSpec()
@@ -655,6 +719,107 @@ class SlowStartRestartTests(unittest.TestCase):
         self.assertEqual(coord.status()['phase'], 'pre_roll')
         self.assertEqual(len(spec_starts), 1)  # 只调用一次（新一轮）
         coord.stop()
+
+
+class ModernRunLifecycleTests(unittest.TestCase):
+    """现代光谱仪管理器：run 计数复位、run 所有权条件停止、运行阶段错误。"""
+
+    def setUp(self):
+        self.stage = FakeStage()
+        self.spec = ModernSpec()
+        self.energy = FakeEnergy()
+        self.watch = FakeWatch()
+        self.coord = ExperimentCoordinator(
+            stage_manager=self.stage, spectrometer_manager=self.spec,
+            energymeter_manager=self.energy, watch_manager=self.watch)
+
+    def test_modern_manager_count_resets_per_run(self):
+        # 现代管理器每次 run 复位帧计数：delta 等于本轮帧数，不叠加历史
+        self.coord.start('G,1,0,1', spec_params={'frame_count': 3})
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
+        self.spec.emit_frame()
+        self.spec.emit_frame()
+        self.spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: self.coord.status()['spec_frames_delta'] == 3))
+        self.coord.stop()
+
+    def test_stop_does_not_stop_unrelated_later_run(self):
+        # 协调器 stop 只停自己拥有的 run；run_id 已切换到后续直连 run 时不误停
+        self.coord.start('G,1,0,1', spec_params={'frame_count': 3})
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
+        # 模拟外部启动了一个新的直接 run
+        self.spec.run_id = 'run-9'
+        self.spec.frames = 99
+        self.coord.stop()
+        self.assertEqual(self.spec.stop_calls, ['run-1'])  # 携带本 run 的 run_id
+        self.assertFalse(self.spec.stopped)  # 现代管理器拒绝停止无关 run
+        self.assertEqual(self.coord.status()['phase'], 'stopped')
+
+    def test_uses_start_return_run_id_before_replacement(self):
+        # start_measure 返回立即被替换为新 run：协调器采纳返回的 run-1，不采纳外来 run-9
+        self.coord.start('G,1,0,1', spec_params={'frame_count': 3})
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
+        self.spec.run_id = 'run-9'
+        self.spec.frames = 99
+        self.coord.stop()
+        self.assertEqual(self.spec.stop_calls, ['run-1'])
+        self.assertFalse(self.spec.stopped)
+
+    def test_modern_manager_without_returned_token_refuses_unsafe_stop(self):
+        # 现代管理器声明 run_id 但未返回 token：拒绝不安全清理
+        spec = NoTokenModernSpec()
+        spec.start_measure(frame_count=3)
+        coord = ExperimentCoordinator(
+            stage_manager=self.stage, spectrometer_manager=spec,
+            energymeter_manager=self.energy, watch_manager=self.watch)
+        coord.start('G,1,0,1', spec_params={'frame_count': 3})
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
+        spec.last_error = '采集超时'
+        self.assertFalse(_wait_for(lambda: coord.status()['phase'] == 'error', timeout=1.0))
+        coord.stop()
+        self.assertEqual(spec.stop_calls, [])  # 拒绝不安全清理
+
+    def test_pre_roll_error_fails_flow(self):
+        # pre_roll 阶段本 run 返回错误 → 准确失败并清理
+        self.coord.start('G,1,0,1', spec_params={'frame_count': 3})
+        self.spec.last_error = '采集超时：设备未返回任何光谱数据'
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'error'))
+        self.assertIn('采集超时', self.coord.status()['last_error'])
+        self.assertTrue(self.spec.stopped)
+        self.assertTrue(self.energy.paused)
+        self.assertIsNone(self.energy.collection_phase)
+
+    def test_running_stage_error_fails_flow(self):
+        # running 阶段本 run 返回错误 → 准确失败并清理本 run 设备
+        self.coord.start('G,1,0,1', spec_params={'frame_count': 3})
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
+        self.spec.last_error = '轮询连续失败：设备无响应'
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'error'))
+        self.assertIn('轮询连续失败', self.coord.status()['last_error'])
+        self.assertTrue(self.spec.stopped)
+        self.assertTrue(self.energy.paused)
+        self.assertIsNone(self.energy.collection_phase)
+
+    def test_running_stage_error_on_other_run_ignored(self):
+        # running 阶段：错误属于无关 run → 不误失败本协调器
+        self.coord.start('G,1,0,1', spec_params={'frame_count': 3})
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
+        self.spec.run_id = 'run-9'
+        self.spec.last_error = '无关 run 错误'
+        time.sleep(0.5)
+        self.assertNotEqual(self.coord.status()['phase'], 'error')
+        self.coord.stop()
+
+    def test_requested_frame_count_stops_spectrometer_only(self):
+        # 达到请求光谱帧数：仅停光谱仪，位移平台继续
+        self.coord.start('G,1,0,1', spec_params={'frame_count': 2})
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
+        self.spec.emit_frame()
+        self.spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: self.spec.stopped))
+        self.assertTrue(self.stage.running)  # 平台未被停止
+        self.assertFalse(self.energy.paused)  # 能量计未被停止
+        self.coord.stop()
 
 
 class _StubApiError(Exception):

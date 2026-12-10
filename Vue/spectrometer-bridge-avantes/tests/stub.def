@@ -1,0 +1,16 @@
+LIBRARY stub_avantes
+EXPORTS
+  AVS_Init=_AVS_Init@4
+  AVS_UpdateUSBDevices=_AVS_UpdateUSBDevices@0
+  AVS_GetList=_AVS_GetList@12
+  AVS_Activate=_AVS_Activate@4
+  AVS_Deactivate=_AVS_Deactivate@4
+  AVS_GetNumPixels=_AVS_GetNumPixels@8
+  AVS_GetLambda=_AVS_GetLambda@8
+  AVS_PrepareMeasure=_AVS_PrepareMeasure@8
+  AVS_Measure=_AVS_Measure@12
+  AVS_PollScan=_AVS_PollScan@4
+  AVS_GetScopeData=_AVS_GetScopeData@12
+  AVS_StopMeasure=_AVS_StopMeasure@4
+  AVS_Done=_AVS_Done@0
+

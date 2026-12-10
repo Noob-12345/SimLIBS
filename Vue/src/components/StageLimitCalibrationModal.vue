@@ -76,6 +76,7 @@ function parsePositive(raw: string): number | null {
 }
 
 function jog(axis: 'x' | 'y', delta: number) {
+  if (!state.initialized) { error.value = '平台未连接，无法点动'; return }
   if (busy.value || state.calibrating) return
   busy.value = true
   error.value = ''
@@ -89,6 +90,7 @@ function jog(axis: 'x' | 'y', delta: number) {
 }
 
 function setZero(axis: 'x' | 'y') {
+  if (!state.initialized) { error.value = '平台未连接，无法置零'; return }
   if (busy.value || state.calibrating) return
   busy.value = true
   error.value = ''
@@ -120,6 +122,7 @@ function captureLimit(axis: 'x' | 'y') {
 }
 
 async function clearOldCalibration() {
+  if (!state.initialized) { error.value = '平台未连接，无法清除标定'; return }
   if (busy.value) return
   busy.value = true
   error.value = ''
@@ -135,6 +138,7 @@ async function clearOldCalibration() {
 }
 
 async function restoreDefaultLimits() {
+  if (!state.initialized) { error.value = '平台未连接，无法恢复默认限位'; return }
   if (busy.value) return
   busy.value = true
   error.value = ''
@@ -150,6 +154,7 @@ async function restoreDefaultLimits() {
 }
 
 async function saveLimits() {
+  if (!state.initialized) { error.value = '平台未连接，无法操作'; return }
   error.value = ''
   const x = parsePositive(xMax.value)
   const y = parsePositive(yMax.value)
@@ -174,6 +179,7 @@ async function saveLimits() {
 }
 
 async function startAutoProbe() {
+  if (!state.initialized) { error.value = '平台未连接，无法操作'; return }
   error.value = ''
   const axes: Array<'x' | 'y'> = []
   if (autoAxesX.value) axes.push('x')

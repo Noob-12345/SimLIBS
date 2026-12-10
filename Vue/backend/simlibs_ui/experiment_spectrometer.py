@@ -506,6 +506,117 @@ class SpectrometerError(RuntimeError):
 SPECTROMETER_CLOSE_SENTINEL = object()
 
 
+# 采集生命周期常量：轮询退避、无数据超时、SDK 锁竞争上限（均为有界、可测）。
+SPECTROMETER_POLL_INTERVAL_S = 0.05
+SPECTROMETER_NO_DATA_TIMEOUT_S = 15.0
+SPECTROMETER_TRIGGER_TIMEOUT_S = 60.0
+SPECTROMETER_RUN_CLEANUP_TIMEOUT_S = 2.0
+SPECTROMETER_SDK_LOCK_TIMEOUT_S = 10.0
+
+# 桥接/SDK 调用串行化锁：同一时刻只允许一个线程与设备会话交互，
+# 竞争超过上限即显式失败，避免旧线程占用 SDK 阻塞新代次。
+_SDK_LOCK = threading.Lock()
+
+
+def _safe_finite(value):
+    """有限数值转换；非法/非有限返回 None（用于解析 SDK 应答）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
+def _require_finite(value, name):
+    """严格校验提交参数：拒绝非数字、bool、非有限数。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SpectrometerError(f'{name} 必须为数字')
+    value = float(value)
+    if not math.isfinite(value):
+        raise SpectrometerError(f'{name} 必须为有限数')
+    return value
+
+
+def _valid_intensities(intensities):
+    """拒绝空帧/非列表/含非有限或非数值的帧。"""
+    if not isinstance(intensities, (list, tuple)) or not intensities:
+        return False
+    for value in intensities:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        if not math.isfinite(float(value)):
+            return False
+    return True
+
+
+def _extract_applied_settings(data):
+    """仅从 SDK 应答中提取 applied_settings；无 armed:true 或字段非法时返回 None，绝不合成。"""
+    if not isinstance(data, dict) or data.get('armed') is not True:
+        return None
+    raw = data.get('applied_settings')
+    if not isinstance(raw, dict):
+        return None
+    out = {}
+    for key in ('integration_time_ms', 'averages', 'trigger_mode', 'trigger_edge',
+                'delay_us', 'delay_ticks'):
+        if key not in raw:
+            continue
+        value = raw[key]
+        if key in ('trigger_mode', 'trigger_edge'):
+            if isinstance(value, str) and value:
+                out[key] = value
+        elif key == 'averages':
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+                out[key] = int(value)
+        else:
+            num = _safe_finite(value)
+            if num is not None:
+                out[key] = num
+    return out or None
+
+
+import contextlib
+
+
+@contextlib.contextmanager
+def _sdk_lock(timeout=SPECTROMETER_SDK_LOCK_TIMEOUT_S):
+    if not _SDK_LOCK.acquire(timeout=timeout):
+        raise SpectrometerError(f'SDK 锁竞争超时（{timeout:.0f}s），采集已取消')
+    try:
+        yield
+    finally:
+        _SDK_LOCK.release()
+
+
+class _SpecRun:
+    """单次采集运行代次：隔离参数、帧计数、武装与清理状态。"""
+
+    def __init__(self, generation, mode, frame_count, trigger_mode, submitted_settings,
+                 interval_ms, subtract_dark, wavelengths, dark_intensities):
+        self.generation = generation
+        self.mode = mode
+        self.frame_count = int(frame_count)
+        self.trigger_mode = trigger_mode
+        self.submitted_settings = dict(submitted_settings)
+        self.applied_settings = None
+        self.interval_ms = float(interval_ms)
+        self.subtract_dark = bool(subtract_dark)
+        self.wavelengths = list(wavelengths or [])
+        self.dark_intensities = list(dark_intensities) if dark_intensities else None
+        self.stop_event = threading.Event()
+        self.armed_event = threading.Event()
+        self.armed_ok = False
+        self.arming = True
+        self.stopping = False
+        self.frames_acquired = 0
+        self.latest_frame = None
+        self.last_error = None
+        self.created_at = time.time()
+        self.last_acquired_at = None
+        self.ended_at = None
+        self.cleanup_event = threading.Event()
+        self.thread = None
+
+
 class _SpecQueue:
     """有界 SSE 广播队列（maxsize=8），满时丢弃最旧。"""
 
@@ -595,6 +706,12 @@ class SpectrometerSessionClient:
         try:
             line = self._line_queue.get(timeout=timeout)
         except queue.Empty:
+            # 超时后清空残留行，避免迟到响应被下一条命令误消费（跨命令串扰）
+            while True:
+                try:
+                    self._line_queue.get_nowait()
+                except queue.Empty:
+                    break
             raise SpectrometerError(f'桥接响应超时（{timeout:.0f}s）：{cmd}')
         if line is None or not line:
             raise SpectrometerError(f'桥接会话意外退出：{cmd}')
@@ -617,7 +734,9 @@ class SpectrometerSessionClient:
         except Exception as exc:
             raise SpectrometerError(f'桥接响应解析失败：{line!r}（{exc}）')
         if not resp.get('ok'):
-            raise SpectrometerError(resp.get('error') or f'桥接命令 {cmd} 失败')
+            # 桥接把错误放在 data.error（ok:false）；兼容旧的顶层 error 字段
+            data = resp.get('data') if isinstance(resp.get('data'), dict) else {}
+            raise SpectrometerError(data.get('error') or resp.get('error') or f'桥接命令 {cmd} 失败')
         return resp.get('data') or {}
 
     def connect(self, serial_number=None):
@@ -626,10 +745,25 @@ class SpectrometerSessionClient:
 
     def start_scan(self, integration_time_ms=1.05, averages=1, trigger_mode='software',
                    trigger_edge='rising', delay_us=0.0, timeout_ms=15000):
-        return self._request('start_scan', {
+        data = self._request('start_scan', {
             'integration_time_ms': integration_time_ms, 'averages': averages,
             'trigger_mode': trigger_mode, 'trigger_edge': trigger_edge, 'delay_us': delay_us,
         })
+        # 桥接回显 applied_settings / sdk 原始触发字段；平铺成既有键名供上层消费
+        applied = data.get('applied_settings') or {}
+        sdk = data.get('sdk') or {}
+        flat = dict(applied)
+        flat.update({
+            'integration_time_ms': applied.get('integration_time_ms', integration_time_ms),
+            'averages': applied.get('averages', averages),
+            'trigger_mode': applied.get('trigger_mode', trigger_mode),
+            'trigger_edge': applied.get('trigger_edge', trigger_edge),
+            'delay_us': applied.get('delay_us', delay_us),
+            'sdk_trigger_mode': sdk.get('trigger_mode'),
+            'sdk_trigger_source': sdk.get('trigger_source'),
+            'sdk_trigger_source_type': sdk.get('trigger_source_type'),
+        })
+        return flat
 
     def poll_scan(self):
         return self._request('poll_scan')
@@ -780,13 +914,16 @@ class SpectrometerManager:
         self._client_factory = client_factory
         self._client = None
         self._lock = threading.RLock()
-        self._stop_event = threading.Event()
-        self._thread = None
         self._subscribers = set()
         self._counter = itertools.count(1)
 
         self.connected = False
         self.acquiring = False
+        self.applied_settings = None
+        self.run = None
+        self.run_id = None
+        self._preview_frames = []
+        self.preview_capacity = 256
         self.mode = None
         self.integration_time_ms = 1.05
         self.averages = 1
@@ -812,8 +949,6 @@ class SpectrometerManager:
         self.has_dark = False
         self.dark_captured_at = None
         self._latest_frame = None
-        self._armed_event = threading.Event()
-        self._armed_ok = False
 
     # ---- 客户端 ----
 
@@ -845,11 +980,18 @@ class SpectrometerManager:
     def capture_dark(self, integration_time_ms=1.05, averages=1):
         if not self.connected:
             self.connect()
+        integration_time_ms = _require_finite(integration_time_ms, 'integration_time_ms')
+        if integration_time_ms <= 0:
+            raise SpectrometerError('integration_time_ms 必须为正数')
+        if isinstance(averages, bool) or not isinstance(averages, int) or averages < 1:
+            raise SpectrometerError('averages 必须 >= 1')
         client = self._client
         data = client.capture_dark(integration_time_ms=integration_time_ms, averages=averages)
         if not data or not data.get('dark'):
             raise SpectrometerError('暗谱采集失败：设备未返回数据')
-        self._dark_intensities = list(data.get('intensities') or [])
+        if not _valid_intensities(data.get('intensities')):
+            raise SpectrometerError('暗谱采集失败：设备返回的暗谱数据为空或非法')
+        self._dark_intensities = [float(v) for v in data['intensities']]
         with self._lock:
             self.has_dark = True
             self.dark_captured_at = time.time()
@@ -863,25 +1005,47 @@ class SpectrometerManager:
                       frame_count=50, interval_ms=100.0, subtract_dark=False):
         if mode not in ('single', 'continuous', 'libs', 'time-series'):
             raise SpectrometerError(f'mode 必须为 single/continuous/libs/time-series，收到 {mode!r}')
-        if not (isinstance(integration_time_ms, (int, float)) and integration_time_ms > 0):
+        integration_time_ms = _require_finite(integration_time_ms, 'integration_time_ms')
+        if integration_time_ms <= 0:
             raise SpectrometerError('integration_time_ms 必须为正数')
-        if not (isinstance(averages, int) and averages >= 1):
+        if isinstance(averages, bool) or not isinstance(averages, int) or averages < 1:
             raise SpectrometerError('averages 必须 >= 1')
-        if not (isinstance(delay_us, (int, float)) and delay_us >= 0):
+        delay_us = _require_finite(delay_us, 'delay_us')
+        if delay_us < 0:
             raise SpectrometerError('delay_us 不能为负')
-        if not (isinstance(frame_count, int) and frame_count >= 1):
+        if isinstance(frame_count, bool) or not isinstance(frame_count, int) or frame_count < 1:
             raise SpectrometerError('frame_count 必须 >= 1')
-        if not (isinstance(interval_ms, (int, float)) and interval_ms >= 0):
+        interval_ms = _require_finite(interval_ms, 'interval_ms')
+        if interval_ms < 0:
             raise SpectrometerError('interval_ms 不能为负')
+        if trigger_mode not in ('software', 'hardware'):
+            raise SpectrometerError(f'trigger_mode 必须为 software/hardware，收到 {trigger_mode!r}')
+        if trigger_edge not in ('rising', 'falling'):
+            raise SpectrometerError(f'trigger_edge 必须为 rising/falling，收到 {trigger_edge!r}')
         if not self.connected:
             self.connect()
-        with self._lock:
-            if self.acquiring:
-                self.acquiring = False
-        self._stop_event.clear()
         if mode == 'libs':
             trigger_mode = 'hardware'
+        previous = None
         with self._lock:
+            current = self.run
+            if self.acquiring or (current is not None and not current.cleanup_event.is_set()):
+                raise SpectrometerError('采集正在进行中，请先停止当前采集再启动新一轮')
+            previous = current
+            if previous is not None:
+                self._teardown_run_locked()
+            if mode == 'libs' and frame_count > self.preview_capacity:
+                raise SpectrometerError(
+                    f'LIBS 目标帧数 {frame_count} 超过预览容量上限 {self.preview_capacity}，已拒绝启动')
+        # 上一轮清理（disarm + 线程退出）必须先完成，再原子占用新一轮；
+        # 否则旧线程 finally 可能覆盖新 run 的状态。
+        if previous is not None and not previous.cleanup_event.wait(
+                timeout=SPECTROMETER_RUN_CLEANUP_TIMEOUT_S):
+            raise SpectrometerError('上一轮采集清理未完成，已拒绝启动新一轮')
+        with self._lock:
+            current = self.run
+            if self.acquiring or (current is not None and not current.cleanup_event.is_set()):
+                raise SpectrometerError('采集正在进行中，请先停止当前采集再启动新一轮')
             self.mode = mode
             self.integration_time_ms = float(integration_time_ms)
             self.averages = int(averages)
@@ -895,115 +1059,272 @@ class SpectrometerManager:
             self.frames_acquired = 0
             self._latest_frame = None
             self.last_error = None
-        self._armed_event.clear()
-        self._armed_ok = False
-        self._thread = threading.Thread(target=self._acquire_loop, daemon=True,
-                                       name='spec-acquire')
-        self._thread.start()
+            submitted_settings = {
+                'integration_time_ms': float(integration_time_ms),
+                'averages': int(averages),
+                'trigger_mode': trigger_mode,
+                'trigger_edge': trigger_edge,
+                'delay_us': float(delay_us),
+            }
+            run = _SpecRun(
+                generation=next(self._counter),
+                mode=mode,
+                frame_count=int(frame_count),
+                trigger_mode=trigger_mode,
+                submitted_settings=submitted_settings,
+                interval_ms=float(interval_ms),
+                subtract_dark=bool(subtract_dark),
+                wavelengths=list(self.wavelengths),
+                dark_intensities=list(self._dark_intensities) if self._dark_intensities else None,
+            )
+            run.thread = threading.Thread(target=self._acquire_loop, args=(run,), daemon=True,
+                                         name='spec-acquire')
+            self.run = run
+            self.run_id = f'run-{run.generation}'
+            self._preview_frames = []
+        run.thread.start()
         self._broadcast()
         return self.status()
 
-    def _acquire_loop(self):
+    def _teardown_run_locked(self):
+        run = self.run
+        if run is not None:
+            run.stop_event.set()
+            run.arming = False
+            run.armed_event.set()
+            run.stopping = True
+        self.run = None
+        self.run_id = None
+
+    def _acquire_loop(self, run):
         client = self._client
         try:
-            client.start_scan(
-                integration_time_ms=self.integration_time_ms, averages=self.averages,
-                trigger_mode=self.trigger_mode, trigger_edge=self.trigger_edge,
-                delay_us=self.delay_us)
-            self._armed_event.set()
-            self._armed_ok = True
-            while not self._stop_event.is_set():
-                data = client.poll_scan()
-                if data.get('ready'):
-                    self._on_frame(data.get('intensities'))
-                    if self.mode == 'single':
-                        break
-                    if self.mode == 'time-series' and self.frames_acquired >= self.frame_count:
-                        break
-                    # 连续/LIBS/时序：单发驱动每次 start_scan 只启动一次扫描，
-                    # 取到一帧后重新武装下一帧，确保连续模式能拿到第二帧及后续帧。
-                    if self.mode in ('continuous', 'libs', 'time-series'):
+            with _sdk_lock():
+                data = client.start_scan(
+                    integration_time_ms=run.submitted_settings['integration_time_ms'],
+                    averages=run.submitted_settings['averages'],
+                    trigger_mode=run.submitted_settings['trigger_mode'],
+                    trigger_edge=run.submitted_settings['trigger_edge'],
+                    delay_us=run.submitted_settings['delay_us'])
+            applied = _extract_applied_settings(data)
+            with self._lock:
+                if self.run is not run or run.stop_event.is_set():
+                    return
+                run.applied_settings = applied
+                run.arming = False
+                run.armed_ok = True
+                run.armed_event.set()
+            start = time.monotonic()
+            last_progress = start
+            armed_at = start
+            consecutive_poll_errors = 0
+            while not run.stop_event.is_set():
+                # 帧数上限只约束 libs / time-series；continuous 一直采集到 stop。
+                if run.mode in ('libs', 'time-series') \
+                        and run.frames_acquired >= run.frame_count:
+                    break
+                now = time.monotonic()
+                if run.trigger_mode == 'hardware':
+                    # 硬件触发：phase=waiting-trigger；等待物理触发，bounded deadline
+                    # 由 SPECTROMETER_TRIGGER_TIMEOUT_S 控制（操作员可预期），超时按错误上报。
+                    if now - armed_at > SPECTROMETER_TRIGGER_TIMEOUT_S:
+                        run.last_error = '等待硬件触发超时：未收到物理触发信号'
+                        raise SpectrometerError('等待硬件触发超时：未收到物理触发信号')
+                else:
+                    # software 触发：无效 ready 帧不算进度，无数据/持续非法帧都计入超时。
+                    if now - last_progress > SPECTROMETER_NO_DATA_TIMEOUT_S:
+                        run.last_error = '采集超时：设备未返回任何光谱数据'
+                        raise SpectrometerError('采集超时：设备未返回任何光谱数据')
+                try:
+                    with _sdk_lock():
+                        data = client.poll_scan()
+                except Exception:
+                    consecutive_poll_errors += 1
+                    time.sleep(SPECTROMETER_POLL_INTERVAL_S)
+                    if consecutive_poll_errors >= 3:
+                        run.last_error = '轮询连续失败：设备无响应'
+                        raise SpectrometerError('轮询连续失败：设备无响应')
+                    continue
+                consecutive_poll_errors = 0
+                if not data or data.get('ready') is not True:
+                    time.sleep(SPECTROMETER_POLL_INTERVAL_S)
+                    continue
+                if not _valid_intensities(data.get('intensities')):
+                    continue
+                self._on_frame(run, data['intensities'])
+                last_progress = time.monotonic()
+                if run.mode == 'single':
+                    break
+                # libs/time-series 达到目标帧数后不再 rearm（到达 N 即停）
+                if run.mode in ('libs', 'time-series') \
+                        and run.frames_acquired >= run.frame_count:
+                    break
+                # rearm 门：stop 可能在取帧与 rearm 之间到达；owned 检查确保旧 run
+                # 不会在新 run 启动后继续 rearm（ghost armed）。
+                if run.stop_event.is_set() or self.run is not run:
+                    break
+                if run.mode in ('continuous', 'libs', 'time-series'):
+                    with _sdk_lock():
+                        if run.stop_event.is_set() or self.run is not run:
+                            break
                         client.start_scan(
-                            integration_time_ms=self.integration_time_ms, averages=self.averages,
-                            trigger_mode=self.trigger_mode, trigger_edge=self.trigger_edge,
-                            delay_us=self.delay_us)
-                if self.interval_ms > 0 and self.mode in ('time-series', 'continuous', 'libs'):
-                    self._sleep_interruptible(self.interval_ms)
+                            integration_time_ms=run.submitted_settings['integration_time_ms'],
+                            averages=run.submitted_settings['averages'],
+                            trigger_mode=run.submitted_settings['trigger_mode'],
+                            trigger_edge=run.submitted_settings['trigger_edge'],
+                            delay_us=run.submitted_settings['delay_us'])
+                if run.interval_ms > 0 and run.mode in ('time-series', 'continuous', 'libs'):
+                    self._sleep_interruptible(run, run.interval_ms)
+        except SpectrometerError as exc:
+            with self._lock:
+                if self.run is run:
+                    self.last_error = str(exc)
+                run.last_error = str(exc)
+                run.arming = False
+                run.armed_event.set()
         except Exception as exc:
             with self._lock:
-                self.last_error = f'{type(exc).__name__}: {exc}'
-            self._armed_event.set()
+                if self.run is run:
+                    self.last_error = f'{type(exc).__name__}: {exc}'
+                run.last_error = f'{type(exc).__name__}: {exc}'
+                run.arming = False
+                run.armed_event.set()
         finally:
             with self._lock:
-                self.acquiring = False
+                if self.run is run:
+                    self.acquiring = False
+                    self.frames_acquired = run.frames_acquired
+                    self._latest_frame = run.latest_frame
+                    self.last_acquired_at = run.last_acquired_at
+                    if run.applied_settings is not None:
+                        self.applied_settings = dict(run.applied_settings)
+                run.ended_at = time.time()
+            if self.run is run:
+                # run 结束（完成/失败/超时）后尽力解除 SDK 扫描，避免残留 armed 状态
+                try:
+                    with _sdk_lock(timeout=1.0):
+                        client.stop_scan()
+                except Exception:
+                    pass
             self._broadcast()
+            run.cleanup_event.set()
 
-    def _sleep_interruptible(self, ms):
+    def _sleep_interruptible(self, run, ms):
         deadline = time.time() + ms / 1000.0
-        while not self._stop_event.is_set() and time.time() < deadline:
+        while not run.stop_event.is_set() and time.time() < deadline:
             time.sleep(min(0.02, max(0.0, deadline - time.time())))
 
-    def _on_frame(self, intensities):
-        if not intensities:
-            return
+    def _on_frame(self, run, intensities):
         with self._lock:
             raw = [float(v) for v in intensities]
-            self._latest_frame = list(raw)
-            if self.subtract_dark and self._dark_intensities is not None \
-                    and len(self._dark_intensities) == len(raw):
-                displayed = [max(0.0, a - b) for a, b in zip(raw, self._dark_intensities)]
+            run.latest_frame = list(raw)
+            if run.subtract_dark and run.dark_intensities is not None \
+                    and len(run.dark_intensities) == len(raw):
+                displayed = [max(0.0, a - b) for a, b in zip(raw, run.dark_intensities)]
             else:
                 displayed = raw
+            run.frames_acquired += 1
+            self.frames_acquired = run.frames_acquired
+            self._latest_frame = list(raw)
             self.intensities = displayed
-            self.frames_acquired += 1
             self.peak_intensity = max(displayed)
-            if self.wavelengths and len(self.wavelengths) == len(displayed):
-                self.peak_wavelength_nm = self.wavelengths[displayed.index(self.peak_intensity)]
+            if run.wavelengths and len(run.wavelengths) == len(displayed):
+                self.peak_wavelength_nm = run.wavelengths[displayed.index(self.peak_intensity)]
             else:
                 self.peak_wavelength_nm = None
             self.saturated = bool(max(raw) >= 65000.0)
-            self.last_acquired_at = time.time()
+            run.last_acquired_at = time.time()
+            self.last_acquired_at = run.last_acquired_at
+            if run.mode == 'libs':
+                self._preview_frames.append({
+                    'index': run.frames_acquired,
+                    'intensities': list(displayed),
+                    'acquired_at': run.last_acquired_at,
+                })
         self._broadcast()
 
-    def stop(self):
-        self._stop_event.set()
+    def stop(self, run_id=None):
+        """停止当前采集；可选 run_id 用于条件停止："""
+        if run_id is not None:
+            with self._lock:
+                current = self.run_id
+                if current is None or current != run_id:
+                    return self.status()
+        with self._lock:
+            run = self.run
+            if run is not None:
+                run.stopping = True
+                run.stop_event.set()
+                run.arming = False
+                run.armed_event.set()
         client = self._client
         if client is not None:
             try:
-                client.stop_scan()
+                with _sdk_lock(timeout=1.0):
+                    client.stop_scan()
             except Exception:
                 pass
+        if run is not None:
+            run.cleanup_event.wait(timeout=SPECTROMETER_RUN_CLEANUP_TIMEOUT_S)
         with self._lock:
-            self.acquiring = False
+            if run is not None and self.run is run:
+                self.acquiring = False
+                self.frames_acquired = run.frames_acquired
+                self._latest_frame = run.latest_frame
+                self.last_acquired_at = run.last_acquired_at
+                if run.applied_settings is not None:
+                    self.applied_settings = dict(run.applied_settings)
         self._broadcast()
         return self.status()
 
     def wait_armed(self, timeout=5.0):
         """等待 start_scan 返回（首轮武装完成）。可取消：stop 后立即返回 False。
-        武装失败（异常）时 _armed_event 被唤醒但 _armed_ok 为 False，返回 False。"""
+        武装失败（异常）时 armed_event 被唤醒但 armed_ok 为 False，返回 False。"""
+        with self._lock:
+            run = self.run
+        if run is None:
+            return False
         deadline = time.monotonic() + timeout
-        while not self._armed_event.is_set():
-            if self._stop_event.is_set():
+        while not run.armed_event.is_set():
+            if run.stop_event.is_set():
                 return False
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
-            self._armed_event.wait(timeout=min(remaining, 0.05))
-        return self._armed_ok
+            run.armed_event.wait(timeout=min(remaining, 0.05))
+        return run.armed_ok
+
+    def preview_frames(self, run_id=None, after=0, limit=32):
+        """返回本轮 LIBS 已保留的全部有效帧（分页）；旧 run_id 不混入新批。"""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise SpectrometerError('limit 必须为正整数')
+        if isinstance(after, bool) or not isinstance(after, int) or after < 0:
+            raise SpectrometerError('after 必须为非负整数')
+        with self._lock:
+            current = self.run_id
+            if run_id is not None and run_id != current:
+                return {'run_id': current, 'wavelengths': list(self.wavelengths),
+                        'frames': [], 'total': 0}
+            frames = [dict(item) for item in self._preview_frames if item['index'] > after]
+            frames = frames[:limit]
+            return {'run_id': current, 'wavelengths': list(self.wavelengths),
+                    'frames': frames, 'total': len(self._preview_frames)}
 
     def disconnect(self):
         try:
             self.stop()
         finally:
-            client = self._client
-            self._client = None
+            with self._lock:
+                if self.run is not None:
+                    self._teardown_run_locked()
+                client = self._client
+                self._client = None
+                self.connected = False
             if client is not None:
                 try:
                     client.disconnect()
                 except Exception:
                     pass
-            with self._lock:
-                self.connected = False
             self._broadcast()
 
     # ---- 送入浏览器 ----
@@ -1040,9 +1361,28 @@ class SpectrometerManager:
 
     def status(self):
         with self._lock:
+            run = self.run
+            if run is not None and run.stopping and run.ended_at is None:
+                phase = 'stopping'
+            elif self.acquiring and run is not None and run.arming:
+                phase = 'arming'
+            elif self.acquiring and run is not None and run.trigger_mode == 'hardware':
+                phase = 'waiting-trigger'
+            elif self.acquiring:
+                phase = 'acquiring'
+            elif run is not None and run.last_error:
+                phase = 'error'
+            else:
+                phase = 'idle'
             return {
                 'connected': self.connected,
                 'acquiring': self.acquiring,
+                'run_id': self.run_id,
+                'phase': phase,
+                'applied_settings': (dict(run.applied_settings) if run is not None and
+                                     run.applied_settings is not None else
+                                     (dict(self.applied_settings) if self.applied_settings else None)),
+                'preview_frame_count': len(self._preview_frames),
                 'driver': self.driver,
                 'serial_number': self.serial_number,
                 'user_friendly_name': self.user_friendly_name,

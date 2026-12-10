@@ -18,11 +18,10 @@ const canvasRef = ref<HTMLCanvasElement | null>(null)
 let observer: ResizeObserver | undefined
 let renderToken = 0
 
-// 滚轮缩放视图：时间与能量的可见窗口；未缩放时为 null，自动显示最新全图。
-interface EnergyView { t0: number; t1: number; v0: number; v1: number }
+// 滚轮缩放视图：只存时间窗口；能量轴固定为 0 到当前全量程（随 geo.fullV1 实时更新）。未缩放时为 null。
+interface EnergyView { t0: number; t1: number }
 const view = ref<EnergyView | null>(null)
 const MIN_SPAN_SECONDS = 0.02
-const MIN_SPAN_VALUE = 1e-6
 
 interface ChartPoint { seconds: number; value: number; phase?: string }
 interface ChartGeometry {
@@ -54,8 +53,9 @@ function getChartGeometry(): ChartGeometry | null {
 
 function visibleWindow(geo: ChartGeometry): { t0: number; t1: number; v0: number; v1: number } {
   const vis = view.value
-  if (vis && vis.t1 > vis.t0 && vis.v1 > vis.v0) {
-    return { t0: vis.t0, t1: vis.t1, v0: vis.v0, v1: vis.v1 }
+  if (vis && vis.t1 > vis.t0) {
+    // 缩放中同样取当前 geo.fullV1 作为 y 上界，自动量程下新峰不会被冻结的旧值裁剪。
+    return { t0: vis.t0, t1: vis.t1, v0: 0, v1: geo.fullV1 }
   }
   return { t0: geo.fullT0, t1: geo.fullT1, v0: 0, v1: geo.fullV1 }
 }
@@ -75,24 +75,20 @@ function onWheel(event: WheelEvent) {
   const py = event.clientY - rect.top
   // 空图或光标在绘图区外时不拦截滚轮，页面滚动保持可用。
   if (px < geo.padLeft || px > geo.padLeft + geo.plotW || py < geo.padTop || py > geo.padTop + geo.plotH) return
-  const { t0, t1, v0, v1 } = visibleWindow(geo)
-  const anchorT = t0 + ((px - geo.padLeft) / geo.plotW) * (t1 - t0)
-  const anchorV = v1 - ((py - geo.padTop) / geo.plotH) * (v1 - v0)
   const factor = event.deltaY < 0 ? 1 / 1.15 : 1.15
+  const { t0, t1 } = visibleWindow(geo)
+  const anchorT = t0 + ((px - geo.padLeft) / geo.plotW) * (t1 - t0)
   const fullSpanT = geo.fullT1 - geo.fullT0
-  const fullSpanV = geo.fullV1
-  // 按实际钳制后的跨度缩放起点，锚点在极限缩放下不平移。
+  // 滚轮只缩放时间轴：能量轴始终保持 0 到当前全量程，锚点只作用于时间。
   const spanT = Math.min(Math.max((t1 - t0) * factor, MIN_SPAN_SECONDS), fullSpanT)
-  const spanV = Math.min(Math.max((v1 - v0) * factor, MIN_SPAN_VALUE), fullSpanV)
   const nextT0 = Math.min(Math.max(anchorT - (anchorT - t0) * (spanT / (t1 - t0)), geo.fullT0), geo.fullT1 - spanT)
-  const nextV0 = Math.min(Math.max(anchorV - (anchorV - v0) * (spanV / (v1 - v0)), 0), fullSpanV - spanV)
-  if (spanT >= fullSpanT && spanV >= fullSpanV) {
+  if (spanT >= fullSpanT) {
     // 滚回全图后清空视图，恢复实时跟随最新历史；已全开时不再吞页面滚动。
     view.value = null
     render()
     return
   }
-  view.value = { t0: nextT0, t1: nextT0 + spanT, v0: nextV0, v1: nextV0 + spanV }
+  view.value = { t0: nextT0, t1: nextT0 + spanT }
   event.preventDefault()
   render()
 }
@@ -151,12 +147,13 @@ function draw() {
   ctx.textBaseline = 'middle'
   for (let i = 0; i <= 4; i += 1) {
     const y = padTop + (plotH * i) / 4
-    ctx.beginPath(); ctx.moveTo(padLeft, y); ctx.lineTo(padLeft + plotW, y); ctx.stroke()
+    ctx.beginPath(); ctx.moveTo(padLeft, y); ctx.lineTo(padLeft + plotW, y)
     const tick = v1 - ((v1 - v0) * i) / 4
-    // 默认全图沿用原精度规则；深度缩放按当前步长自适应小数位，避免重复刻度。
-    const yStep = (v1 - v0) / 4
-    const yDecimals = view.value == null ? (Math.abs(v1) >= 100 ? 0 : 1) : (yStep >= 100 ? 0 : yStep >= 1 ? 1 : Math.min(6, Math.max(0, Math.ceil(-Math.log10(yStep)) + 1)))
-    ctx.fillText(tick.toFixed(yDecimals), padLeft - 6, y)
+    // 能量轴固定全量程，刻度格式在全图与缩放中保持一致；零基线始终可见。
+    ctx.strokeStyle = tick === 0 ? 'rgba(140,145,155,.45)' : 'rgba(140,145,155,.28)'
+    ctx.stroke()
+    const yDecimals = Math.abs(v1) >= 100 ? 0 : 1
+    ctx.fillText(tick === 0 ? '0' : tick.toFixed(yDecimals), padLeft - 6, y)
   }
   ctx.textAlign = 'center'
   ctx.textBaseline = 'top'
@@ -248,7 +245,7 @@ watch(() => [props.points, props.fullScale, props.unitLabel], render, { deep: tr
 </script>
 
 <template>
-  <canvas ref="canvasRef" class="energy-trend-canvas" role="img" title="滚轮以光标为锚缩放时间与能量，双击复位全图" aria-label="能量采样脉冲图，横轴真实时间到秒，纵轴能量，每个采样为零线到实际值的独立竖线，滚轮缩放、双击复位" />
+  <canvas ref="canvasRef" class="energy-trend-canvas" role="img" title="滚轮以光标为锚缩放时间轴（横轴），能量轴保持零到满量程，双击复位全图" aria-label="能量采样脉冲图，横轴真实时间到秒，纵轴能量固定为零到满量程，每个采样为零线到实际值的独立竖线，滚轮缩放时间轴、双击复位" />
 </template>
 
 <style scoped>
