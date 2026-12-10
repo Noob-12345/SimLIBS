@@ -591,7 +591,8 @@ class _SpecRun:
     """单次采集运行代次：隔离参数、帧计数、武装与清理状态。"""
 
     def __init__(self, generation, mode, frame_count, trigger_mode, submitted_settings,
-                 interval_ms, subtract_dark, wavelengths, dark_intensities):
+                 interval_ms, subtract_dark, wavelengths, dark_intensities,
+                 extra_start_settings=None):
         self.generation = generation
         self.mode = mode
         self.frame_count = int(frame_count)
@@ -602,6 +603,7 @@ class _SpecRun:
         self.subtract_dark = bool(subtract_dark)
         self.wavelengths = list(wavelengths or [])
         self.dark_intensities = list(dark_intensities) if dark_intensities else None
+        self.extra_start_settings = dict(extra_start_settings or {})
         self.stop_event = threading.Event()
         self.armed_event = threading.Event()
         self.armed_ok = False
@@ -1002,7 +1004,8 @@ class SpectrometerManager:
 
     def start_measure(self, mode='single', integration_time_ms=1.05, averages=1,
                       trigger_mode='software', trigger_edge='rising', delay_us=1.0,
-                      frame_count=50, interval_ms=100.0, subtract_dark=False):
+                      frame_count=50, interval_ms=100.0, subtract_dark=False,
+                      extra_start_settings=None):
         if mode not in ('single', 'continuous', 'libs', 'time-series'):
             raise SpectrometerError(f'mode 必须为 single/continuous/libs/time-series，收到 {mode!r}')
         integration_time_ms = _require_finite(integration_time_ms, 'integration_time_ms')
@@ -1022,6 +1025,8 @@ class SpectrometerManager:
             raise SpectrometerError(f'trigger_mode 必须为 software/hardware，收到 {trigger_mode!r}')
         if trigger_edge not in ('rising', 'falling'):
             raise SpectrometerError(f'trigger_edge 必须为 rising/falling，收到 {trigger_edge!r}')
+        if extra_start_settings is not None and not isinstance(extra_start_settings, dict):
+            raise SpectrometerError('extra_start_settings 必须为对象')
         if not self.connected:
             self.connect()
         if mode == 'libs':
@@ -1076,6 +1081,7 @@ class SpectrometerManager:
                 subtract_dark=bool(subtract_dark),
                 wavelengths=list(self.wavelengths),
                 dark_intensities=list(self._dark_intensities) if self._dark_intensities else None,
+                extra_start_settings=dict(extra_start_settings or {}),
             )
             run.thread = threading.Thread(target=self._acquire_loop, args=(run,), daemon=True,
                                          name='spec-acquire')
@@ -1100,12 +1106,14 @@ class SpectrometerManager:
         client = self._client
         try:
             with _sdk_lock():
-                data = client.start_scan(
+                start_kwargs = dict(
                     integration_time_ms=run.submitted_settings['integration_time_ms'],
                     averages=run.submitted_settings['averages'],
                     trigger_mode=run.submitted_settings['trigger_mode'],
                     trigger_edge=run.submitted_settings['trigger_edge'],
                     delay_us=run.submitted_settings['delay_us'])
+                start_kwargs.update(run.extra_start_settings)
+                data = client.start_scan(**start_kwargs)
             applied = _extract_applied_settings(data)
             with self._lock:
                 if self.run is not run or run.stop_event.is_set():
@@ -1167,12 +1175,14 @@ class SpectrometerManager:
                     with _sdk_lock():
                         if run.stop_event.is_set() or self.run is not run:
                             break
-                        client.start_scan(
-                            integration_time_ms=run.submitted_settings['integration_time_ms'],
-                            averages=run.submitted_settings['averages'],
-                            trigger_mode=run.submitted_settings['trigger_mode'],
-                            trigger_edge=run.submitted_settings['trigger_edge'],
-                            delay_us=run.submitted_settings['delay_us'])
+                    rearm_kwargs = dict(
+                        integration_time_ms=run.submitted_settings['integration_time_ms'],
+                        averages=run.submitted_settings['averages'],
+                        trigger_mode=run.submitted_settings['trigger_mode'],
+                        trigger_edge=run.submitted_settings['trigger_edge'],
+                        delay_us=run.submitted_settings['delay_us'])
+                    rearm_kwargs.update(run.extra_start_settings)
+                    client.start_scan(**rearm_kwargs)
                 if run.interval_ms > 0 and run.mode in ('time-series', 'continuous', 'libs'):
                     self._sleep_interruptible(run, run.interval_ms)
         except SpectrometerError as exc:
