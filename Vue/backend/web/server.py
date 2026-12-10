@@ -54,6 +54,9 @@ HOT_FOLDER_WATCHER = HotFolderWatcher(SPECTRUM_BROWSER)
 from simlibs_ui.experiment_spectrometer import (
     SPECTROMETER_CONFIG, SPECTROMETER_MANAGER, SPECTROMETER_CLOSE_SENTINEL, SpectrometerError,
 )
+from simlibs_ui.experiment_andor import (
+    ANDOR_CONFIG, ANDOR_MANAGER, AndorError, probe_andor_sdk,
+)
 from simlibs_ui.experiment_energymeter import (
     ENERGYMETER_CONFIG, ENERGYMETER_MANAGER, ENERGYMETER_CLOSE_SENTINEL, EnergyMeterError,
 )
@@ -183,6 +186,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._spectrometer_preview_frames(q)
             elif parts == ['api', 'experiment', 'spectrometer', 'stream']:
                 self._spectrometer_stream()
+            elif parts == ['api', 'experiment', 'andor', 'config']:
+                self._json(ANDOR_CONFIG.get_config())
+            elif parts == ['api', 'experiment', 'andor', 'status']:
+                self._json(ANDOR_MANAGER.status())
+            elif parts == ['api', 'experiment', 'andor', 'probe']:
+                self._json(probe_andor_sdk())
+            elif parts == ['api', 'experiment', 'andor', 'latest']:
+                latest = ANDOR_MANAGER.read_latest()
+                self._json(latest if latest is not None else {'ready': False})
+            elif parts == ['api', 'experiment', 'andor', 'preview-frames']:
+                self._spectrometer_preview_frames(q, manager=ANDOR_MANAGER)
+            elif parts == ['api', 'experiment', 'andor', 'stream']:
+                self._andor_stream()
             elif parts == ['api', 'experiment', 'energymeter', 'config']:
                 self._json(ENERGYMETER_CONFIG.get_config())
             elif parts == ['api', 'experiment', 'energymeter', 'status']:
@@ -304,7 +320,8 @@ class Handler(BaseHTTPRequestHandler):
                 def stop():
                     EXPERIMENT_COORDINATOR.shutdown()
                     BACKEND.shutdown(); STAGE_MANAGER.shutdown(); HOT_FOLDER_WATCHER.shutdown()
-                    ENERGYMETER_MANAGER.shutdown(); SPECTROMETER_MANAGER.shutdown(); self.server.shutdown()
+                    ENERGYMETER_MANAGER.shutdown(); SPECTROMETER_MANAGER.shutdown()
+                    ANDOR_MANAGER.shutdown(); self.server.shutdown()
                 threading.Thread(target=stop, daemon=True).start()
             elif parts == ['api', 'simulate', 'advanced']:
                 self._json({'job_id': BACKEND.start_advanced(body)})
@@ -459,6 +476,77 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(SPECTROMETER_MANAGER.send_to_browser(
                     SPECTRUM_BROWSER, name=body.get('name')))
             except SpectrometerError as exc:
+                raise ApiError(400, str(exc), 'validation')
+        elif parts == ['api', 'experiment', 'andor', 'config']:
+            sdk_path = body.get('sdk_path')
+            controller_sdk_path = body.get('controller_sdk_path')
+            calibration = body.get('calibration')
+            if sdk_path is not None and not isinstance(sdk_path, str):
+                raise ApiError(400, 'sdk_path 必须为字符串或 null', 'validation')
+            if controller_sdk_path is not None and not isinstance(controller_sdk_path, str):
+                raise ApiError(400, 'controller_sdk_path 必须为字符串或 null', 'validation')
+            if calibration is not None and not isinstance(calibration, dict):
+                raise ApiError(400, 'calibration 必须为对象或 null', 'validation')
+            if sdk_path is not None:
+                self._json(ANDOR_CONFIG.set_sdk_path(sdk_path))
+                return
+            if controller_sdk_path is not None:
+                self._json(ANDOR_CONFIG.set_controller_sdk_path(controller_sdk_path))
+                return
+            if calibration is not None:
+                self._json(ANDOR_CONFIG.set_calibration(calibration))
+                return
+            self._json(ANDOR_CONFIG.get_config())
+        elif parts == ['api', 'experiment', 'andor', 'connect']:
+            try:
+                self._json(ANDOR_MANAGER.connect())
+            except AndorError as exc:
+                raise ApiError(400, str(exc), 'validation')
+        elif parts == ['api', 'experiment', 'andor', 'measure']:
+            try:
+                integration_time_us = body.get('integration_time_us')
+                integration_time_ms = body.get('integration_time_ms')
+                if integration_time_us is None and integration_time_ms is not None:
+                    integration_time_us = float(integration_time_ms) * 1000.0
+                if integration_time_us is not None:
+                    integration_time_ms = float(integration_time_us) / 1000.0
+                extra_start_settings = {}
+                acq_mode = body.get('acq_mode')
+                if acq_mode is not None:
+                    if not isinstance(acq_mode, str) or not acq_mode:
+                        raise ApiError(400, 'acq_mode 必须为字符串', 'validation')
+                    extra_start_settings['acq_mode'] = acq_mode
+                self._json(ANDOR_MANAGER.start_measure(
+                    mode=body.get('mode') or 'single',
+                    integration_time_ms=1.05 if integration_time_ms is None else integration_time_ms,
+                    averages=1 if body.get('averages') is None else body.get('averages'),
+                    trigger_mode=body.get('trigger_mode') or 'software',
+                    trigger_edge=body.get('trigger_edge') or 'rising',
+                    delay_us=1.0 if body.get('delay_us') is None else body.get('delay_us'),
+                    frame_count=50 if body.get('frame_count') is None else body.get('frame_count'),
+                    interval_ms=100.0 if body.get('interval_ms') is None else body.get('interval_ms'),
+                    subtract_dark=bool(body.get('subtract_dark', False)),
+                    extra_start_settings=extra_start_settings or None,
+                ))
+            except AndorError as exc:
+                raise ApiError(400, str(exc), 'validation')
+        elif parts == ['api', 'experiment', 'andor', 'stop']:
+            self._json(ANDOR_MANAGER.stop())
+        elif parts == ['api', 'experiment', 'andor', 'dark']:
+            try:
+                self._json(ANDOR_MANAGER.capture_dark(
+                    integration_time_ms=body.get('integration_time_ms', 1.05),
+                    averages=body.get('averages', 1)))
+            except AndorError as exc:
+                raise ApiError(400, str(exc), 'validation')
+        elif parts == ['api', 'experiment', 'andor', 'disconnect']:
+            ANDOR_MANAGER.disconnect()
+            self._json(ANDOR_MANAGER.status())
+        elif parts == ['api', 'experiment', 'andor', 'send-to-browser']:
+            try:
+                self._json(ANDOR_MANAGER.send_to_browser(
+                    SPECTRUM_BROWSER, name=body.get('name')))
+            except AndorError as exc:
                 raise ApiError(400, str(exc), 'validation')
         elif parts == ['api', 'experiment', 'energymeter', 'config']:
             dll_path = body.get('dll_path')
@@ -669,10 +757,10 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             HOT_FOLDER_WATCHER.unsubscribe(q)
 
-    def _spectrometer_preview_frames(self, q) -> None:
+    def _spectrometer_preview_frames(self, q, manager=None) -> None:
         """GET /api/experiment/spectrometer/preview-frames：分页读取已保存 run 快照帧。
 
-        只读 SPECTROMETER_MANAGER 内保存的 run 快照，不轮询真实 bridge；
+        只读传入 manager（默认 SPECTROMETER_MANAGER）内保存的 run 快照，不轮询真实 bridge；
         run_id 可选（缺省 None），after 为非负偏移（缺省 0），limit 为 1..64（缺省 32）。
         """
         def qget(key: str, default: str) -> str:
@@ -691,8 +779,9 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, 'limit 必须为整数', 'validation')
         if not 1 <= limit <= 64:
             raise ApiError(400, 'limit 必须在 1..64 之间', 'validation')
+        manager = manager or SPECTROMETER_MANAGER
         try:
-            payload = SPECTROMETER_MANAGER.preview_frames(run_id=run_id, after=after, limit=limit)
+            payload = manager.preview_frames(run_id=run_id, after=after, limit=limit)
         except SpectrometerError as exc:
             raise ApiError(400, str(exc), 'validation')
         if payload is None:
@@ -724,6 +813,31 @@ class Handler(BaseHTTPRequestHandler):
                     return
         finally:
             SPECTROMETER_MANAGER.unsubscribe(q)
+
+    def _andor_stream(self) -> None:
+        """GET /api/experiment/andor/stream：Andor SSE 光谱采集流（与 spectrometer 流同构）。"""
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        q = ANDOR_MANAGER.subscribe()
+        try:
+            if not self._write_sse({'type': 'status', 'status': ANDOR_MANAGER.status()}):
+                return
+            while True:
+                item = q.get(timeout=12)
+                if item is None:
+                    if not self._write_sse(None):
+                        return
+                    continue
+                if item is SPECTROMETER_CLOSE_SENTINEL:
+                    return
+                if not self._write_sse({'type': 'status', 'status': item}):
+                    return
+        finally:
+            ANDOR_MANAGER.unsubscribe(q)
 
     def _one_click_stream(self) -> None:
         """GET /api/experiment/one-click/stream：SSE 一键联合采集状态流。
@@ -820,6 +934,7 @@ def main() -> int:
         HOT_FOLDER_WATCHER.shutdown()
         ENERGYMETER_MANAGER.shutdown()
         SPECTROMETER_MANAGER.shutdown()
+        ANDOR_MANAGER.shutdown()
         server.server_close()
     return 0
 
