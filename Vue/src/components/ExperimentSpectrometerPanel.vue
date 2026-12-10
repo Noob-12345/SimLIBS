@@ -1,5 +1,13 @@
-<template>
+﻿<template>
   <section class="spec-panel" aria-label="光谱仪采集界面">
+    <div class="spec-driver-bar">
+      <label class="param">驱动器
+        <select v-model="driver" aria-label="驱动器">
+          <option value="avantes">Avantes</option>
+          <option value="andor">Andor</option>
+        </select>
+      </label>
+    </div>
     <header class="spec-head">
       <div class="spec-title">
         <h3>光谱仪</h3>
@@ -15,7 +23,57 @@
       </div>
     </header>
 
-    <div class="spec-params-bar">
+    <header v-if="driver === 'andor'" class="spec-head">
+      <div class="spec-title">
+        <h3>光谱仪（Andor）</h3>
+        <span class="spec-model">{{ andorModelLabel }}</span>
+        <span class="state-badge" :class="andorBadgeClass">{{ andorBadgeText }}</span>
+        <span v-if="andorState.arch" class="arch-tag">{{ andorState.arch }}</span>
+      </div>
+      <div class="spec-actions">
+        <button type="button" class="btn sm" :disabled="andorState.busy" @click="andorDetect">重新检测</button>
+        <button v-if="andorState.connected && !andorState.acquiring" type="button" class="btn sm ghost" :disabled="andorState.busy" @click="andorDisconnect">释放设备</button>
+      </div>
+    </header>
+
+    <div v-if="driver === 'andor'" class="spec-andor-detect">
+      <div class="spec-andor-detect-row">
+        <span>SDK 检测：{{ andorState.found ? '已找到' : '未找到' }}</span>
+        <span v-if="andorState.sdk">SDK 家族：{{ andorState.sdk }}</span>
+        <span v-if="andorState.arch">架构：{{ andorState.arch }}</span>
+      </div>
+      <div v-if="andorState.evidence.length" class="spec-andor-evidence">
+        <span v-for="(e, i) in andorState.evidence" :key="i" class="spec-andor-evidence-line">{{ e }}</span>
+      </div>
+      <div class="spec-andor-connect-row">
+        <button type="button" class="btn primary sm" :disabled="andorState.busy || !andorState.found" @click="andorConnect">连接 Andor</button>
+        <span class="spec-andor-wavelength">波长来源：{{ andorWavelengthSourceLabel }}</span>
+      </div>
+      <div v-if="andorNoCalibration" class="spec-alert is-error" role="alert">无校准波长轴，采集已被阻止。请配置波长校准（控制器或用户校准）。</div>
+    </div>
+
+<div v-if="driver === 'andor'" class="spec-params-bar">
+      <div class="spec-params-fields">
+        <label class="param">积分时间（μs）
+          <input v-model="andorDraft.integrationTimeUs" type="text" inputmode="decimal" aria-label="积分时间（微秒）" />
+          <span class="param-hint">{{ andorIntegrationRangeHint }}</span>
+        </label>
+        <label class="param">平均次数<input v-model.number="andorDraft.averages" type="number" min="1" step="1" aria-label="平均次数" /></label>
+        <label v-if="andorTriggerSupported" class="param">触发模式<select v-model="andorDraft.triggerMode" aria-label="触发模式"><option value="software">软件内部触发</option><option value="hardware">硬件外部触发</option></select></label>
+        <label class="param">采集次数（帧）<input v-model="andorDraft.frameCount" type="number" min="1" step="1" aria-label="采集次数（帧）" /></label>
+        <label class="param">采集间隔（ms）<input v-model="andorDraft.intervalMs" type="text" inputmode="decimal" aria-label="采集间隔（毫秒）" /></label>
+      </div>
+      <div class="spec-params-controls">
+        <label class="param check"><input v-model="andorDraft.subtractDark" type="checkbox" />扣暗背景</label>
+        <div class="spec-actions-bar">
+          <button type="button" class="btn" :disabled="andorState.busy || andorState.acquiring" @click="andorCaptureDark">{{ andorDarkButtonLabel }}</button>
+          <button type="button" class="btn primary" :disabled="andorState.busy || andorState.acquiring || andorNoCalibration" @click="onAndorStart">{{ andorStartButtonLabel }}</button>
+          <button type="button" class="btn" :disabled="!andorState.acquiring" @click="andorStopMeasure">停止</button>
+          <button type="button" class="btn" :disabled="andorState.wavelengths.length === 0" @click="onAndorSendToBrowser">保存/送入光谱浏览</button>
+        </div>
+      </div>
+    </div>
+    <div v-if="driver === 'avantes'" class="spec-params-bar">
       <div class="spec-params-fields">
         <label class="param">采集模式
           <select v-model="specDraft.mode" aria-label="采集模式">
@@ -42,11 +100,12 @@
         </div>
       </div>
     </div>
-    <p v-if="validationError" class="error-text" role="alert">{{ validationError }}</p>
-    <p v-if="libsSettingsHint" class="spec-libs-hint" role="status">{{ libsSettingsHint }}</p>
-    <p v-if="specState.appliedNotice" class="spec-receipt">{{ specState.appliedNotice }}</p>
-    <p class="spec-phase-line"><span class="spec-phase" :class="'is-' + specState.phase">{{ phaseText }}</span><span v-if="showProgress" class="spec-progress">{{ specState.framesAcquired }} / {{ specState.frameCount }} 帧</span></p>
-    <div class="spec-watch">
+    <p v-if="driver === 'avantes' && validationError" class="error-text" role="alert">{{ validationError }}</p>
+    <p v-if="driver === 'avantes' && libsSettingsHint" class="spec-libs-hint" role="status">{{ libsSettingsHint }}</p>
+    <p v-if="activeState.appliedNotice" class="spec-receipt">{{ activeState.appliedNotice }}</p>
+    <p v-if="driver === 'andor' && andorValidationError" class="error-text" role="alert">{{ andorValidationError }}</p>
+    <p class="spec-phase-line"><span class="spec-phase" :class="'is-' + activeState.phase">{{ phaseText }}</span><span v-if="showProgress" class="spec-progress">{{ activeState.framesAcquired }} / {{ activeState.frameCount }} 帧</span></p>
+    <div v-if="driver === 'avantes'" class="spec-watch">
       <button type="button" class="spec-watch-head" :aria-expanded="watchExpanded" @click="watchExpanded = !watchExpanded">
         <span class="spec-watch-chevron" aria-hidden="true">{{ watchExpanded ? '▾' : '▸' }}</span>
         <span class="spec-watch-title">AvaSoft 8 热目录自动导入</span>
@@ -79,8 +138,8 @@
       </div>
     </div>
 
-    <div v-if="specState.error || specState.lastError" class="spec-alert is-error" role="alert">{{ specState.error || specState.lastError }}</div>
-    <div v-if="specState.notice" class="spec-alert is-notice">{{ specState.notice }}</div>
+    <div v-if="activeState.error || activeState.lastError" class="spec-alert is-error" role="alert">{{ activeState.error || activeState.lastError }}</div>
+    <div v-if="activeState.notice" class="spec-alert is-notice">{{ activeState.notice }}</div>
 
     <div class="spec-viewport">
       <div class="spec-statusbar">
@@ -137,16 +196,16 @@
     <div class="spec-preview">
       <div class="spec-preview-head">
         <strong>本轮光谱预览（全部帧叠加）</strong>
-        <span v-if="previewState.total" class="spec-frame-count">共 {{ previewVisibleCount }} / {{ previewState.total }} 帧可见</span>
-        <button class="btn sm ghost" @click="showAllFrames" :disabled="!previewState.frames.length">全部显示</button>
-        <button class="btn sm ghost" @click="hideAllFrames" :disabled="!previewState.frames.length">全部隐藏</button>
+        <span v-if="activePreviewState.total" class="spec-frame-count">共 {{ previewVisibleCount }} / {{ activePreviewState.total }} 帧可见</span>
+        <button class="btn sm ghost" @click="showAllFrames" :disabled="!activePreviewState.frames.length">全部显示</button>
+        <button class="btn sm ghost" @click="hideAllFrames" :disabled="!activePreviewState.frames.length">全部隐藏</button>
       </div>
       <div class="spec-preview-canvas-wrap">
         <canvas ref="previewCanvas" class="spec-preview-canvas" width="640" height="240" aria-label="本轮全部光谱帧叠加预览"></canvas>
-        <p v-if="previewState.frames.length && !previewVisibleCount" class="spec-preview-empty">所有帧已隐藏，点击图例或「全部显示」恢复</p>
+        <p v-if="activePreviewState.frames.length && !previewVisibleCount" class="spec-preview-empty">所有帧已隐藏，点击图例或「全部显示」恢复</p>
       </div>
-      <div v-if="previewState.frames.length" class="spec-legend" role="group" aria-label="帧图例：点击或回车显示/隐藏一帧">
-        <button v-for="frame in previewState.frames" :key="frame.index" class="spec-legend-item"
+      <div v-if="activePreviewState.frames.length" class="spec-legend" role="group" aria-label="帧图例：点击或回车显示/隐藏一帧">
+        <button v-for="frame in activePreviewState.frames" :key="frame.index" class="spec-legend-item"
           :class="{ 'is-hidden': hiddenFrames.has(frame.index) }"
           :aria-pressed="!hiddenFrames.has(frame.index)"
           :title="'第 ' + frame.index + ' 帧（' + (frame.acquiredAt ? new Date(frame.acquiredAt * 1000).toLocaleTimeString() : '时间未知') + '）'"
@@ -169,6 +228,10 @@ import {
   captureSpecDark, startSpecMeasure, stopSpecMeasure, disconnectSpec, sendSpecToBrowser, loadLatestSpecFrame,
   effectiveSpecTriggerMode, previewState, previewWavelengths,
 } from '../lib/experimentSpectrometer'
+import {
+  andorState, andorDraft, andorDetect, andorConnect, andorStartMeasure, andorStopMeasure, andorCaptureDark, andorDisconnect,
+  andorLoadLatestFrame, andorSendToBrowser, validateAndorDraft, andorPreviewState,
+} from '../lib/experimentAndor'
 
 const props = defineProps<{ diagnostic: ExperimentDeviceDiagnostic | null; checking?: boolean }>()
 const emit = defineEmits<{ (e: 'repair'): void; (e: 'recheck'): void; (e: 'open-browser'): void }>()
@@ -195,6 +258,10 @@ const archTag = computed(() => {
 
 // AvaSoft 8 热目录自动导入（与光谱浏览共享 watchState，SSE 实时入谱）
 const watchExpanded = ref(false)
+
+const driver = ref<'avantes' | 'andor'>('avantes')
+const activeState = computed(() => (driver.value === 'andor' ? andorState : specState))
+const activePreviewState = computed(() => (driver.value === 'andor' ? andorPreviewState : previewState))
 
 const modeLabel = computed(() => {
   switch (specDraft.mode) {
@@ -377,14 +444,14 @@ const statusPeak = computed(() => {
 const statusSaturated = computed(() => specState.saturated)
 
 const acquiringPillText = computed(() => {
-  if (specState.triggerMode === 'hardware') return '等待外触发…'
-  return '采集中…（第 ' + specState.framesAcquired + ' 帧）'
+  if (activeState.value.triggerMode === 'hardware') return '等待外触发…'
+  return '采集中…（第 ' + activeState.value.framesAcquired + ' 帧）'
 })
 
-const darkButtonLabel = computed(() => specState.hasDark ? '采暗谱 ✓' : '采暗谱')
+const darkButtonLabel = computed(() => activeState.value.hasDark ? '采暗谱 ✓' : '采暗谱')
 
 const phaseText = computed(() => {
-  switch (specState.phase) {
+  switch (activeState.value.phase) {
     case 'arming': return '正在应用参数并武装采集'
     case 'waiting-trigger': return '已武装，等待硬件触发'
     case 'acquiring': return '正在采集帧'
@@ -395,9 +462,57 @@ const phaseText = computed(() => {
 })
 
 // ---- 本轮全帧叠加预览（新增）----
+const andorModelLabel = computed(() => {
+  if (andorState.serialNumber) return andorState.serialNumber
+  if (andorState.userFriendlyName) return andorState.userFriendlyName
+  if (andorState.driver) return andorState.driver
+  return 'Andor SDK'
+})
+const andorBadgeClass = computed(() => {
+  if (!andorState.connected && !andorState.acquiring) return 'is-muted'
+  return andorState.acquiring ? 'is-ok' : 'is-warning'
+})
+const andorBadgeText = computed(() => {
+  if (andorState.acquiring) return '采集中'
+  if (andorState.connected) return '已连接'
+  return andorState.found ? '未连接' : '未检测到 SDK'
+})
+const andorWavelengthSourceLabel = computed(() => {
+  if (andorState.wavelengthSource === 'controller') return '控制器（有校准波长轴）'
+  if (andorState.wavelengthSource === 'user') return '用户校准（已上传）'
+  return '无校准波长轴'
+})
+const andorNoCalibration = computed(() => andorState.connected && andorState.wavelengthSource === 'none')
+const andorStartButtonLabel = computed(() => {
+  switch (andorDraft.mode) {
+    case 'continuous': return '开始连续采集'
+    case 'libs': return '启动 LIBS 同步'
+    case 'time-series': return '开始时序采集'
+    default: return '开始单次采集'
+  }
+})
+const andorDarkButtonLabel = computed(() => andorState.hasDark ? '采暗谱 ✓' : '采暗谱')
+const andorTriggerSupported = computed(() => andorState.triggerModes.length === 0 || andorState.triggerModes.includes('hardware') || andorState.triggerModes.includes('software'))
+const andorIntegrationRangeHint = computed(() => {
+  if (andorState.integrationTimeMinUs == null && andorState.integrationTimeMaxUs == null) return ''
+  const min = andorState.integrationTimeMinUs ?? '--'
+  const max = andorState.integrationTimeMaxUs ?? '--'
+  return '设备支持 ' + min + ' – ' + max + ' µs'
+})
+const andorValidationError = ref('')
+function onAndorStart() {
+  const v = validateAndorDraft(andorDraft.mode)
+  if (!v.ok) { andorValidationError.value = v.message ?? ''; return }
+  andorValidationError.value = ''
+  void andorStartMeasure()
+}
+function onAndorSendToBrowser() {
+  void andorSendToBrowser().then(() => emit('open-browser'))
+}
+
 const previewCanvas = ref<HTMLCanvasElement | null>(null)
 const hiddenFrames = reactive(new Set<number>())
-const previewVisibleCount = computed(() => previewState.frames.filter((f) => !hiddenFrames.has(f.index)).length)
+const previewVisibleCount = computed(() => activePreviewState.value.frames.filter((f) => !hiddenFrames.has(f.index)).length)
 
 function toggleFrameVisible(index: number) {
   if (hiddenFrames.has(index)) hiddenFrames.delete(index)
@@ -405,18 +520,24 @@ function toggleFrameVisible(index: number) {
   drawPreview()
 }
 function showAllFrames() { hiddenFrames.clear(); drawPreview() }
-function hideAllFrames() { for (const frame of previewState.frames) hiddenFrames.add(frame.index); drawPreview() }
+function hideAllFrames() { for (const frame of activePreviewState.value.frames) hiddenFrames.add(frame.index); drawPreview() }
 
-watch(() => previewState.frames.length, () => nextTick(drawPreview))
-watch(() => specState.framesAcquired, () => nextTick(drawPreview))
-watch(() => specState.wavelengths, () => nextTick(drawPreview))
+watch(() => activePreviewState.value.frames.length, () => nextTick(drawPreview))
+watch(() => activeState.value.framesAcquired, () => nextTick(drawPreview))
+watch(() => activeState.value.wavelengths, () => nextTick(drawPreview))
 watch(hiddenFrames, () => drawPreview(), { deep: true })
 
 onMounted(() => {
-  void ensureSpecConnected()
-  void loadLatestSpecFrame()
-  void ensureWatchConnected()
-  nextTick(drawPreview)
+  if (driver.value === 'andor') {
+    void andorDetect()
+    void andorLoadLatestFrame()
+    nextTick(drawPreview)
+  } else {
+    void ensureSpecConnected()
+    void loadLatestSpecFrame()
+    void ensureWatchConnected()
+    nextTick(drawPreview)
+  }
 })
 function drawPreview() {
   const canvas = previewCanvas.value
@@ -585,4 +706,13 @@ function drawPreview() {
 .spec-legend-mark { width: 8px; height: 8px; border-radius: 50%; background: var(--accent) }
 .spec-legend-item.is-hidden .spec-legend-mark { background: var(--muted) }
 @media (max-width: 640px) { .spec-params-controls { justify-content: flex-start } }
+.spec-driver-bar{display:flex;align-items:center;gap:10px;padding:8px 14px;border-bottom:1px solid var(--border,#e3e8ef)}
+.spec-driver-bar .param{margin:0}
+.spec-andor-detect{display:flex;flex-direction:column;gap:8px;padding:10px 14px;border-bottom:1px solid var(--border,#e3e8ef)}
+.spec-andor-detect-row{display:flex;gap:12px;flex-wrap:wrap;font-size:var(--text-aux);color:var(--muted)}
+.spec-andor-evidence{display:flex;flex-direction:column;gap:2px}
+.spec-andor-evidence-line{font-size:var(--text-aux);color:var(--muted);overflow-wrap:anywhere}
+.spec-andor-connect-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.spec-andor-wavelength{font-size:var(--text-aux);color:var(--muted)}
+@media (max-width: 640px) { .spec-andor-connect-row { flex-direction: column; align-items: stretch } }
 </style>
