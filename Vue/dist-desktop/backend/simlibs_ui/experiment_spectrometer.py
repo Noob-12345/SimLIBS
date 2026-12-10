@@ -812,6 +812,8 @@ class SpectrometerManager:
         self.has_dark = False
         self.dark_captured_at = None
         self._latest_frame = None
+        self._armed_event = threading.Event()
+        self._armed_ok = False
 
     # ---- 客户端 ----
 
@@ -893,6 +895,8 @@ class SpectrometerManager:
             self.frames_acquired = 0
             self._latest_frame = None
             self.last_error = None
+        self._armed_event.clear()
+        self._armed_ok = False
         self._thread = threading.Thread(target=self._acquire_loop, daemon=True,
                                        name='spec-acquire')
         self._thread.start()
@@ -906,6 +910,8 @@ class SpectrometerManager:
                 integration_time_ms=self.integration_time_ms, averages=self.averages,
                 trigger_mode=self.trigger_mode, trigger_edge=self.trigger_edge,
                 delay_us=self.delay_us)
+            self._armed_event.set()
+            self._armed_ok = True
             while not self._stop_event.is_set():
                 data = client.poll_scan()
                 if data.get('ready'):
@@ -926,6 +932,7 @@ class SpectrometerManager:
         except Exception as exc:
             with self._lock:
                 self.last_error = f'{type(exc).__name__}: {exc}'
+            self._armed_event.set()
         finally:
             with self._lock:
                 self.acquiring = False
@@ -970,6 +977,19 @@ class SpectrometerManager:
             self.acquiring = False
         self._broadcast()
         return self.status()
+
+    def wait_armed(self, timeout=5.0):
+        """等待 start_scan 返回（首轮武装完成）。可取消：stop 后立即返回 False。
+        武装失败（异常）时 _armed_event 被唤醒但 _armed_ok 为 False，返回 False。"""
+        deadline = time.monotonic() + timeout
+        while not self._armed_event.is_set():
+            if self._stop_event.is_set():
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._armed_event.wait(timeout=min(remaining, 0.05))
+        return self._armed_ok
 
     def disconnect(self):
         try:

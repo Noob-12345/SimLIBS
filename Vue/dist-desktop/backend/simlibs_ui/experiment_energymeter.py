@@ -595,25 +595,39 @@ _SENSOR_NOMINAL = {
 # Common laser wavelengths for quick-select
 _COMMON_WAVELENGTHS = [266, 355, 532, 633, 635, 808, 1064, 1550]
 
+# 用户指定的四个固定波长预设（经探头实际范围筛选后暴露）
+_PRESET_WAVELENGTHS = [193, 532, 633, 1064]
+
+# 能量计四档标称量程（ES220C：6.8 mJ / 68 mJ / 680 mJ / 6.8 J；实际输入值以设备回读为准）
+_ES220C_RANGE_STEPS_J = [6.8e-3, 68e-3, 0.68, 6.8]
+
+# 首次监控默认触发阈值（%）
+_DEFAULT_TRIGGER_THRESHOLD = 10.0
+
+
+def _trim_number(value):
+    number = float(value)
+    return str(int(number)) if number.is_integer() else str(number)
+
 
 def _format_range_label(value, unit):
     """Format a range value as a human-readable label."""
     if unit == 'J':
         if value >= 1.0:
-            return f'{value:.0f} J'
+            return f'{_trim_number(value)} J'
         elif value >= 1e-3:
-            return f'{value * 1e3:.0f} mJ'
+            return f'{_trim_number(value * 1e3)} mJ'
         elif value >= 1e-6:
-            return f'{value * 1e6:.0f} µJ'
+            return f'{_trim_number(value * 1e6)} µJ'
         else:
             return f'{value * 1e9:.0f} nJ'
     else:  # W
         if value >= 1.0:
-            return f'{value:.1f} W'
+            return f'{_trim_number(value)} W'
         elif value >= 1e-3:
-            return f'{value * 1e3:.0f} mW'
+            return f'{_trim_number(value * 1e3)} mW'
         elif value >= 1e-6:
-            return f'{value * 1e6:.0f} µW'
+            return f'{_trim_number(value * 1e6)} µW'
         else:
             return f'{value * 1e9:.0f} nW'
 
@@ -641,6 +655,30 @@ def _gen_range_options(rng_min, rng_max, unit):
 
 def build_device_presets(device):
     """Build structured presets from real hardware values + sensor knowledge table."""
+    return _build_device_presets(device)
+
+
+def _energy_range_options(sensor_name, rng_min, rng_max, unit='J'):
+    """能量计量程选项。
+
+    ES220C：仅四档标称标签（6.8 mJ / 68 mJ / 680 mJ / 6.8 J），不含自动。
+    其他能量探头：保留自动 + 通用档位。
+    """
+    name = (sensor_name or '').upper()
+    if name == 'ES220C':
+        options = []
+        for step in _ES220C_RANGE_STEPS_J:
+            options.append({'label': _format_range_label(step, unit), 'value': step})
+        return options
+    # 其他能量探头：保留自动 + 通用档位
+    options = [{'label': '自动', 'value': 'auto'}]
+    if rng_min and rng_max:
+        for step in _gen_range(rng_min, rng_max, unit):
+            options.append({'label': _format_range_label(step, unit), 'value': step})
+    return options
+
+
+def _build_device_presets(device):
     sensor_name = device.get('sensor_name') or ''
     is_energy = device.get('is_energy_sensor', False)
     hw = device.get('hardware') or {}
@@ -688,13 +726,19 @@ def build_device_presets(device):
         display_unit = 'mW' if (rng_max or 0) >= 1e-3 else ('µW' if (rng_max or 0) >= 1e-6 else 'W')
 
     # Wavelength options
-    wl_options = [w for w in _COMMON_WAVELENGTHS if wl_min and wl_max and wl_min <= w <= wl_max]
+    # 四个固定预设（193/532/633/1064）经实际范围筛选；保留其余常用波长供自由输入
+    wl_options = [w for w in _PRESET_WAVELENGTHS if wl_min and wl_max and wl_min <= w <= wl_max]
+    wl_options += [w for w in _COMMON_WAVELENGTHS
+                   if w not in wl_options and wl_min and wl_max and wl_min <= w <= wl_max]
     if wl_cur and wl_cur not in wl_options and wl_min and wl_max and wl_min <= wl_cur <= wl_max:
         wl_options.append(int(wl_cur))
     wl_options = sorted(set(wl_options))
 
     # Range options
-    range_options = _gen_range_options(rng_min, rng_max, unit) if rng_min and rng_max else [{'label': '自动', 'value': 'auto'}]
+    if mode == 'energy' and rng_min and rng_max:
+        range_options = _energy_range_options(sensor_name, rng_min, rng_max)
+    else:
+        range_options = _gen_range_options(rng_min, rng_max, unit) if rng_min and rng_max else [{'label': '自动', 'value': 'auto'}]
     range_default = 'auto' if (hw.get('autorange') is True or rng_cur is None) else rng_cur
 
     # Trigger threshold
@@ -703,9 +747,11 @@ def build_device_presets(device):
     trigger_min = hw.get('trigger_threshold_min')
     trigger_max = hw.get('trigger_threshold_max')
     if trigger_threshold is None and trigger_supported:
-        trigger_threshold = 5.0
-        trigger_min = 1.0
-        trigger_max = 99.0
+        trigger_threshold = _DEFAULT_TRIGGER_THRESHOLD
+        if trigger_min is None:
+            trigger_min = 0.0
+        if trigger_max is None:
+            trigger_max = 100.0
 
     return {
         'mode': mode,
@@ -975,6 +1021,9 @@ class EnergyMeterSessionClient:
                     if resp.get('id') == rid:
                         if resp.get('ok'):
                             return resp.get('data') or {}
+                        # 部分/完全写入失败（ok=false）：返回完整响应供 manager 处理
+                        if 'data' in resp:
+                            return resp
                         raise EnergyMeterError(resp.get('error') or '未知会话错误')
 
     def close(self):
@@ -1035,6 +1084,15 @@ class MockEnergyMeterClient:
         self._closed = True
 
 
+def _unwrap_applied(raw):
+    """桥接/x64 回执统一为 {ok,data}；取 data 作为已确认键（回读实际值）。"""
+    if isinstance(raw, dict):
+        if isinstance(raw.get('data'), dict):
+            return dict(raw['data'])
+        return dict(raw)
+    return {}
+
+
 class EnergyMeterManager:
     """能量计实时采集管理器：会话生命周期 + 统计 + SSE 广播。"""
 
@@ -1072,6 +1130,8 @@ class EnergyMeterManager:
         self.min_value = None
         self.max_value = None
         self.history = []
+        self._hardware = {}
+        self._collection_phase = None
         self.waiting_pulse = False
         self.last_error = None
 
@@ -1085,6 +1145,7 @@ class EnergyMeterManager:
         self.last_value = None
         self.last_timestamp = None
         self.history = []
+        self._collection_phase = None
 
     def _broadcast(self):
         status = self.status()
@@ -1108,6 +1169,7 @@ class EnergyMeterManager:
                 'last_value': self.last_value, 'last_timestamp': self.last_timestamp, 'shot_count': self.shot_count,
                 'mean': self.mean, 'rsd_percent': self.rsd_percent, 'min_value': self.min_value, 'max_value': self.max_value,
                 'history': list(self.history), 'waiting_pulse': self.waiting_pulse, 'last_error': self.last_error,
+                'hardware': dict(self._hardware),
             }
 
     def subscribe(self):
@@ -1149,6 +1211,9 @@ class EnergyMeterManager:
     def start(self, wavelength_nm=None, range_value=None, trigger_threshold=None, mode=None,
               avg_time_ms=None, avg_count=None):
         with self._lock:
+            was_connected = self.connected
+            hw = getattr(self, '_hardware', None) or {}
+            threshold_supported = hw.get('trigger_threshold') is not None or hw.get('trigger_threshold_min') is not None
             if not self.connected:
                 try:
                     client, info = self._open_client()
@@ -1172,11 +1237,20 @@ class EnergyMeterManager:
                     self.unit = 'W'
                     self.display_unit = 'mW'
                 hw = info.get('hardware') or {}
-                self.wavelength_nm = hw.get('wavelength_nm') or wavelength_nm
+                self._hardware = dict(hw)
+                threshold_supported = hw.get('trigger_threshold') is not None or hw.get('trigger_threshold_min') is not None
+                self.wavelength_nm = hw.get('wavelength_nm') if hw.get('wavelength_nm') is not None else wavelength_nm
                 self.wavelength_min_nm = hw.get('wavelength_min_nm')
                 self.wavelength_max_nm = hw.get('wavelength_max_nm')
-                self.range_value = hw.get('range_current') or range_value or 'auto'
-                self.trigger_threshold = hw.get('trigger_threshold') or trigger_threshold
+                self.range_value = hw.get('range_current') if hw.get('range_current') is not None else (range_value if range_value is not None else 'auto')
+                # 首次开始：未显式给阈值且支持阈值时，默认 10% 真实下发（即使设备报旧值）
+                # 状态只在读回确认后写入；拒绝时不标为 10%
+                reported_threshold = hw.get('trigger_threshold')
+                if trigger_threshold is not None:
+                    self.trigger_threshold = trigger_threshold
+                elif reported_threshold is not None:
+                    self.trigger_threshold = reported_threshold
+                # else: 留 None，等读回确认后再写
                 if hw.get('avg_time_ms') is not None:
                     self.avg_time_ms = hw.get('avg_time_ms')
                 if hw.get('avg_count') is not None:
@@ -1201,8 +1275,13 @@ class EnergyMeterManager:
                 params['wavelength_nm'] = wavelength_nm
             if range_value is not None:
                 params['range_value'] = range_value
+            elif self.range_value not in (None, 'auto') and self.range_value != hw.get('range_current'):
+                params['range_value'] = self.range_value
+            # 显式阈值优先；仅首次开始时设备支持阈值则用默认 10% 下发（状态待读回确认）
             if trigger_threshold is not None:
                 params['trigger_threshold'] = trigger_threshold
+            elif not was_connected and threshold_supported:
+                params['trigger_threshold'] = _DEFAULT_TRIGGER_THRESHOLD
             if mode is not None:
                 params['mode'] = mode
             if avg_time_ms is not None:
@@ -1210,20 +1289,26 @@ class EnergyMeterManager:
             if avg_count is not None:
                 params['avg_count'] = avg_count
             applied = {}
+            raw = None
+            partial_error = None
             if params and self.connected and self._client is not None:
                 try:
-                    applied = self._confirmed_applied(self._client.request('set_params', params), params)
+                    raw = self._client.request('set_params', params)
+                    applied = _unwrap_applied(raw)
+                    if isinstance(raw, dict) and raw.get('ok') is False:
+                        partial_error = raw.get('error') or '部分参数写入失败'
                 except Exception as error:
-                    self.last_error = str(error)
-                    self._broadcast()
-                    raise EnergyMeterError(self.last_error)
-            # 只有驱动确认写入后才更新本地状态，避免失败污染已生效状态
-            if avg_time_ms is not None and 'avg_time_ms' in applied:
-                self.avg_time_ms = avg_time_ms
-            if wavelength_nm is not None and 'wavelength_nm' in applied:
-                self.wavelength_nm = wavelength_nm
-            if avg_count is not None and 'avg_count' in applied:
-                self.avg_count = avg_count
+                    partial_error = str(error)
+            self._apply_readback(applied, params)
+            if partial_error is not None:
+                self.last_error = partial_error
+                # trigger_threshold 被拒绝时不标为 10%
+                if 'trigger_threshold' in params and 'trigger_threshold' not in applied:
+                    self.trigger_threshold = hw.get('trigger_threshold')
+                self._broadcast()
+                # 部分/完全失败：不启动监控，向调用方报错（已确认部分仍在 status/SSE）
+                raise EnergyMeterError(partial_error)
+            self.last_error = None  # 成功更新/重试清除旧参数错误
             if not self.monitoring and self.connected:
                 self._stop_event.clear()
                 self.monitoring = True
@@ -1262,12 +1347,21 @@ class EnergyMeterManager:
                                 var = sum((v - self.mean) ** 2 for v in self._values) / (len(self._values) - 1)
                                 std = math.sqrt(var)
                                 self.rsd_percent = abs(std / self.mean) * 100.0
-                        self.history.append({'value': float(value), 'timestamp': self.last_timestamp})
+                        point = {'value': float(value), 'timestamp': self.last_timestamp}
+                        if self._collection_phase:
+                            point['phase'] = self._collection_phase
+                        self.history.append(point)
                         self.history[-1]['index'] = self.shot_count
                         if len(self.history) > 500:
                             self.history = self.history[-500:]
                     self._broadcast()
             time.sleep(0.005 if self.mode == 'energy' else self._interval)
+
+    def set_collection_phase(self, phase):
+        """联合采集阶段标记：pre_roll / stage_moving；None 释放。
+        已存历史点不被重染；新点按当前阶段标记。"""
+        with self._lock:
+            self._collection_phase = phase
 
     def pause(self):
         with self._lock:
@@ -1279,6 +1373,7 @@ class EnergyMeterManager:
 
     def stop(self):
         with self._lock:
+            self._collection_phase = None
             self.monitoring = False
             self.paused = False
             self._stop_event.set()
@@ -1371,34 +1466,57 @@ class EnergyMeterManager:
             if avg_count is not None:
                 params['avg_count'] = avg_count
             applied = {}
+            raw = None
+            partial_error = None
             if params and self.connected and self._client is not None:
                 try:
-                    applied = self._confirmed_applied(self._client.request('set_params', params), params)
+                    raw = self._client.request('set_params', params)
+                    applied = _unwrap_applied(raw)
+                    if isinstance(raw, dict) and raw.get('ok') is False and raw.get('data'):
+                        partial_error = raw.get('error') or '部分参数写入失败'
                 except Exception as error:
-                    self.last_error = str(error)
-                    self._broadcast()
-                    raise EnergyMeterError(self.last_error)
-            # 未连接/无需下发时直接生效；驱动路径只应用确认写入的键
-            if wavelength_nm is not None and (not (params and self.connected and self._client is not None) or 'wavelength_nm' in applied):
-                self.wavelength_nm = wavelength_nm
-            if range_value is not None and (not (params and self.connected and self._client is not None) or 'range_value' in applied):
-                self.range_value = range_value
-            if trigger_threshold is not None and (not (params and self.connected and self._client is not None) or 'trigger_threshold' in applied):
-                self.trigger_threshold = trigger_threshold
-            if avg_time_ms is not None and (not (params and self.connected and self._client is not None) or 'avg_time_ms' in applied):
-                self.avg_time_ms = avg_time_ms
-            if avg_count is not None and (not (params and self.connected and self._client is not None) or 'avg_count' in applied):
-                self.avg_count = avg_count
+                    partial_error = str(error)
+            self._apply_readback(applied, params)
+            if partial_error is not None:
+                self.last_error = partial_error
+                # 部分失败：SSE/GET 仍能看到已确认部分，向调用方报错
+                self._broadcast()
+                raise EnergyMeterError(partial_error)
+            if not (params and self.connected and self._client is not None):
+                if wavelength_nm is not None: self.wavelength_nm = wavelength_nm
+                if range_value is not None: self.range_value = range_value
+                if trigger_threshold is not None: self.trigger_threshold = trigger_threshold
+                if avg_time_ms is not None: self.avg_time_ms = avg_time_ms
+                if avg_count is not None: self.avg_count = avg_count
             self._broadcast()
 
         return self.status()
 
+
+    def _apply_readback(self, applied, params):
+        # applied 里出现过的键是写入后回读的实际值；
+        # 旧模拟客户端 {'applied': True} 无实际键，按请求全量生效
+        applied = _unwrap_applied(applied)
+        confirmed = self._confirmed_applied(applied, params)
+        for key, value in confirmed.items():
+            if key == 'wavelength_nm': self.wavelength_nm = value
+            elif key == 'range_value': self.range_value = value
+            elif key == 'trigger_threshold': self.trigger_threshold = value
+            elif key == 'avg_time_ms': self.avg_time_ms = value
+            elif key == 'avg_count': self.avg_count = value
+        if isinstance(applied, dict) and applied.get('__hardware__'):
+            self._hardware.update(applied['__hardware__'])
+
+
     @staticmethod
     def _confirmed_applied(raw, params):
         # 把 set_params 回执映射为驱动确认写入的键；旧模拟客户端 {'applied': True} 按请求全量生效
-        if isinstance(raw, dict) and any(key in raw for key in params):
-            return dict(raw)
-        if raw is True or (isinstance(raw, dict) and 'applied' in raw):
+        if isinstance(raw, dict):
+            if any(key in raw for key in params):
+                return {key: raw[key] for key in params if key in raw}
+            if 'applied' in raw:
+                return dict(params)
+        if raw is True:
             return dict(params)
         return {}
 
@@ -1662,31 +1780,62 @@ def _opened_meter_info(funcs, session, prefix, device):
 
 def _session_set_params(funcs, session, args, prefix='TLPMX_'):
     applied = {}
+    errors = []
+
+    def _readback_double(name):
+        getter = funcs.get(name)
+        if getter is None:
+            return None
+        try:
+            out = ctypes.c_double(0)
+            ref = ctypes.cast(ctypes.byref(out), ctypes.c_void_p)
+            if len(getter.argtypes) == 4:
+                if getter(ctypes.c_uint32(session), 0,
+                          ref, ctypes.c_uint16(1)) >= 0:
+                    return out.value
+            else:
+                if getter(ctypes.c_uint32(session), 0,
+                          ref) >= 0:
+                    return out.value
+        except Exception:
+            return None
+        return None
+
+    def _confirm(key, readback, requested):
+        applied[key] = readback if readback is not None else requested
+
     if 'wavelength_nm' in args and funcs.get('setWavelength') is not None:
         st = _invoke_set(funcs['setWavelength'], session, ctypes.c_double(float(args['wavelength_nm'])))
         if st < 0:
-            return {'id': None, 'ok': False, 'error': '设置波长失败（驱动返回 %d）' % st}
-        applied['wavelength_nm'] = args['wavelength_nm']
+            errors.append('wavelength_nm：设置波长失败（驱动返回 %d）' % st)
+        else:
+            _confirm('wavelength_nm', _readback_double('getWavelength'), args['wavelength_nm'])
     if 'range_value' in args:
         rv = args['range_value']
         if rv == 'auto' and funcs.get('setPowerAutoRange') is not None:
             st = _invoke_set(funcs['setPowerAutoRange'], session, ctypes.c_int16(1))
             if st < 0:
-                return {'id': None, 'ok': False, 'error': '切换自动量程失败（驱动返回 %d）' % st}
+                errors.append('range_value：切换自动量程失败（驱动返回 %d）' % st)
             applied['range_value'] = 'auto'
         elif isinstance(rv, (int, float)) and rv > 0:
             energy = True
             if args.get('mode') == 'power':
                 energy = False
+            readback_name = 'getEnergyRange' if energy else 'getPowerRange'
             if energy and funcs.get('setEnergyRange') is not None:
                 st = _invoke_set(funcs['setEnergyRange'], session, ctypes.c_double(float(rv)))
                 if st < 0:
-                    return {'id': None, 'ok': False, 'error': '设置能量量程失败（驱动返回 %d）' % st}
+                    errors.append('range_value：设置能量量程失败（驱动返回 %d）' % st)
+                else:
+                    _confirm('range_value', _readback_double(readback_name), rv)
             elif not energy and funcs.get('setPowerRange') is not None:
                 st = _invoke_set(funcs['setPowerRange'], session, ctypes.c_double(float(rv)))
                 if st < 0:
-                    return {'id': None, 'ok': False, 'error': '设置功率量程失败（驱动返回 %d）' % st}
-            applied['range_value'] = rv
+                    errors.append('range_value：设置功率量程失败（驱动返回 %d）' % st)
+                else:
+                    _confirm('range_value', _readback_double(readback_name), rv)
+            else:
+                applied['range_value'] = rv
     if 'avg_time_ms' in args and funcs.get('setAvgTime') is not None:
         try:
             a = float(args['avg_time_ms'])
@@ -1695,7 +1844,7 @@ def _session_set_params(funcs, session, args, prefix='TLPMX_'):
         if a is not None and a > 0:
             st = _invoke_set(funcs['setAvgTime'], session, ctypes.c_double(a / 1000.0))
             if st < 0:
-                return {'id': None, 'ok': False, 'error': '设置平均时间失败（驱动返回 %d）' % st}
+                errors.append('avg_time_ms：设置平均时间失败（驱动返回 %d）' % st)
             applied['avg_time_ms'] = a
     if 'avg_count' in args and funcs.get('setAvgCnt') is not None:
         try:
@@ -1705,8 +1854,25 @@ def _session_set_params(funcs, session, args, prefix='TLPMX_'):
         if c is not None and 1 <= c <= 10000:
             st = _invoke_set(funcs['setAvgCnt'], session, ctypes.c_int16(c))
             if st < 0:
-                return {'id': None, 'ok': False, 'error': '设置平均次数失败（驱动返回 %d）' % st}
+                errors.append('avg_count：设置平均次数失败（驱动返回 %d）' % st)
             applied['avg_count'] = c
+    if 'trigger_threshold' in args and funcs.get('setPeakThreshold') is not None:
+        try:
+            t = float(args['trigger_threshold'])
+        except (TypeError, ValueError):
+            t = None
+        if t is not None and 0 < t <= 100:
+            st = _invoke_set(funcs['setPeakThreshold'], session, ctypes.c_double(t))
+            if st < 0:
+                errors.append('trigger_threshold：设置触发阈值失败（驱动返回 %d）' % st)
+            else:
+                _confirm('trigger_threshold', _readback_double('getPeakThreshold'), t)
+        elif t is not None:
+            errors.append('trigger_threshold：阈值必须 0 < v <= 100')
+    elif 'trigger_threshold' in args:
+        errors.append('trigger_threshold：当前 DLL 未导出 setPeakThreshold，无法设置触发阈值')
+    if errors:
+        return {'id': None, 'ok': False, 'error': '；'.join(errors), 'data': applied}
     return {'id': None, 'ok': True, 'data': applied}
 
 

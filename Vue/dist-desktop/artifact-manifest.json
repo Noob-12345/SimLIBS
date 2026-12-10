@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-10T09:09:02.779Z",
+  "collectedAt": "2026-12-10T15:00:55.202Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -11,15 +11,15 @@
       "kind": "windows-x64-application",
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
-      "bytes": 5289984,
-      "sha256": "2834c60ae453ec334e1fa8140a5841a4cbff541a328762804c25dc3e08454360"
+      "bytes": 5291520,
+      "sha256": "c190ddb5ecfa2325129142b7e117ffcb330a2d13dd595774640d5fa6dfe8bcfc"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6195121,
-      "sha256": "90452ab47dc3cf68b3c1f96f0f08c1150d086e49df5bbd1cb9e6971581cccbfc"
+      "bytes": 6201496,
+      "sha256": "56038d49194519ab522e30f3fcf56b102b79dc6bac6c58910ad2891c2cec1e21"
     },
     {
       "kind": "python-backend-resource",
@@ -84,8 +84,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_coordinator.py",
-      "bytes": 17303,
-      "sha256": "575b768d2284c03cdf818aa1e321e9bbc0381472faadc170e1a240584da7f85a"
+      "bytes": 28014,
+      "sha256": "79047007d67efd601359dd3699d0e54a152dc9b87f02807f6b3863bf812ee024"
     },
     {
       "kind": "python-backend-resource",
@@ -96,14 +96,14 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_energymeter.py",
-      "bytes": 81505,
-      "sha256": "38a5ca44fdd804b2bfe62565dde4b616c1f6cc2e0c9acea34a45c1c80d6779a6"
+      "bytes": 89138,
+      "sha256": "c273d72045fe2aa6668d55e10318591b7f709fa758608e633a179fb158f08eb3"
     },
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_spectrometer.py",
-      "bytes": 45948,
-      "sha256": "716f9dfb2d19c4770fd66ae0ff0fcd086aab29361f60f5f573e3f39936f8b168"
+      "bytes": 46833,
+      "sha256": "fe9034b18537956b493bd1aa449ee8a65b9639b6d35be71fdbf641559e20cc0a"
     },
     {
       "kind": "python-backend-resource",
@@ -804,8 +804,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/energymeter_bridge/SimLIBS.EnergyMeterBridge.exe",
-      "bytes": 34816,
-      "sha256": "bd7378d11cf9e548f9fda50439d4cdf181f9ef799e73017d756739620f3cc18e"
+      "bytes": 35328,
+      "sha256": "e8cf148d2ef41f165f2d16148c231f6be5ee67f4d54d7cfe1a63329e94f5e62c"
     }
   ]
 }

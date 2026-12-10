@@ -39,6 +39,12 @@ class ExperimentCoordinator:
         self._trigger_source = None
         self._last_error = None
         self._stage_lines = []
+        self._mono_start = None
+        self._blue_switched = False
+        self._stage_start_x = None
+        self._stage_start_y = None
+        self._epoch = 0
+        self._start_lock = threading.Lock()
 
     # ---- 订阅 / 广播 ----
 
@@ -85,6 +91,16 @@ class ExperimentCoordinator:
 
     def start(self, stage_script, spec_params=None, energy_params=None,
               use_energymeter=True, use_spectrometer=True):
+        if not self._start_lock.acquire(blocking=False):
+            raise CoordinatorError('上一次启动仍在收尾，请稍后再试')
+        try:
+            return self._start_impl(stage_script, spec_params, energy_params,
+                                     use_energymeter, use_spectrometer)
+        finally:
+            self._start_lock.release()
+
+    def _start_impl(self, stage_script, spec_params=None, energy_params=None,
+              use_energymeter=True, use_spectrometer=True):
         if isinstance(stage_script, str):
             raw_lines = [ln for ln in stage_script.split(chr(10)) if ln.strip()]
         elif isinstance(stage_script, (list, tuple)):
@@ -123,9 +139,9 @@ class ExperimentCoordinator:
                     base_energy = 0
 
             self._stop_event.clear()
-            self._phase = 'waiting_spectrum'
+            self._phase = 'pre_roll'
             self._active = True
-            self._message = '已启动能量计逐脉冲测量，正在等待光谱仪首帧触发位移平台…'
+            self._message = '仪器已启动，1 秒预采集中（能量计 pre_roll，黄色）…'
             self._started_at = time.time()
             self._stage_started_at = None
             self._ended_at = None
@@ -136,11 +152,22 @@ class ExperimentCoordinator:
             self._trigger_source = None
             self._last_error = None
             self._stage_lines = list(stage_lines)
+            self._blue_switched = False
+            self._stage_start_x = None
+            self._stage_start_y = None
+            self._epoch += 1
+            my_epoch = self._epoch
             self._base_spec = base_spec
             self._base_watch = base_watch
             self._base_energy = base_energy
 
-        # 立刻启动能量计
+        # 先给能量计设 pre_roll（黄色），再启动
+        if use_energymeter and self._energy is not None:
+            try:
+                self._energy.set_collection_phase('pre_roll')
+            except Exception:
+                pass
+        # 启动能量计
         if use_energymeter:
             try:
                 self._energy.start(**(energy_params or {}))
@@ -148,10 +175,27 @@ class ExperimentCoordinator:
                 self._fail(exc, '能量计启动失败')
                 raise CoordinatorError('能量计启动失败：%s' % exc) from exc
 
-        # 启动光谱仪等待采集
+        # 能量计启动后检查是否已被停止
+        if self._stop_event.is_set():
+            if self._use_energy and self._energy is not None:
+                try:
+                    self._energy.pause()
+                except Exception:
+                    pass
+            self._release_energy_phase()
+            with self._lock:
+                self._phase = 'stopped'
+                self._active = False
+                self._ended_at = time.time()
+                self._message = '已停止一键联合采集'
+            self._broadcast()
+            return self.status()
+        # 启动光谱仪（直连时强制 LIBS 模式，保留原触发参数）
         if use_spectrometer:
             try:
-                self._spec.start_measure(**(spec_params or {}))
+                spec_kwargs = dict(spec_params or {})
+                spec_kwargs['mode'] = 'libs'
+                self._spec.start_measure(**spec_kwargs)
             except Exception as exc:
                 try:
                     if self._use_energy and self._energy is not None:
@@ -161,9 +205,99 @@ class ExperimentCoordinator:
                 self._fail(exc, '光谱仪启动失败')
                 raise CoordinatorError('光谱仪启动失败：%s' % exc) from exc
 
-        self._broadcast()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-        self._thread.start()
+        # 光谱仪启动后检查是否已被停止
+        if self._stop_event.is_set():
+            if self._spec is not None:
+                try:
+                    self._spec.stop()
+                except Exception:
+                    pass
+            if self._use_energy and self._energy is not None:
+                try:
+                    self._energy.pause()
+                except Exception:
+                    pass
+            self._release_energy_phase()
+            with self._lock:
+                self._phase = 'stopped'
+                self._active = False
+                self._ended_at = time.time()
+                self._message = '已停止一键联合采集'
+            self._broadcast()
+            return self.status()
+
+        # 等待光谱仪实际武装完成（start_scan 在后台线程返回）
+        if use_spectrometer and self._spec is not None:
+            waiter = getattr(self._spec, 'wait_armed', None)
+            if waiter is not None:
+                try:
+                    armed = waiter(timeout=5.0)
+                except Exception:
+                    armed = False
+                if self._stop_event.is_set():
+                    if self._spec is not None:
+                        try:
+                            self._spec.stop()
+                        except Exception:
+                            pass
+                    if self._use_energy and self._energy is not None:
+                        try:
+                            self._energy.pause()
+                        except Exception:
+                            pass
+                    self._release_energy_phase()
+                    with self._lock:
+                        self._phase = 'stopped'
+                        self._active = False
+                        self._ended_at = time.time()
+                        self._message = '已停止一键联合采集'
+                    self._broadcast()
+                    return self.status()
+                if not armed:
+                    if self._spec is not None:
+                        try:
+                            self._spec.stop()
+                        except Exception:
+                            pass
+                    if self._use_energy and self._energy is not None:
+                        try:
+                            self._energy.pause()
+                        except Exception:
+                            pass
+                    self._release_energy_phase()
+                    with self._lock:
+                        self._phase = 'error'
+                        self._active = False
+                        self._ended_at = time.time()
+                        self._last_error = '光谱仪武装超时（start_scan 未在 5 秒内返回）'
+                        self._message = self._last_error
+                    self._broadcast()
+                    return self.status()
+
+        # 锁定代次后登记单调起点与回放线程
+        with self._lock:
+            if my_epoch != self._epoch or self._stop_event.is_set():
+                if self._spec is not None:
+                    try:
+                        self._spec.stop()
+                    except Exception:
+                        pass
+                if self._use_energy and self._energy is not None:
+                    try:
+                        self._energy.pause()
+                    except Exception:
+                        pass
+                self._release_energy_phase()
+                self._phase = 'stopped'
+                self._active = False
+                self._ended_at = time.time()
+                self._message = '已停止一键联合采集'
+                self._broadcast()
+                return self.status()
+            self._mono_start = time.monotonic()
+            self._broadcast()
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
 
     # ---- 停止 ----
 
@@ -182,6 +316,7 @@ class ExperimentCoordinator:
                 getattr(mgr, method)()
             except Exception:
                 pass
+        self._release_energy_phase()
         with self._lock:
             self._phase = 'stopped'
             self._active = False
@@ -202,13 +337,23 @@ class ExperimentCoordinator:
 
     # ---- 内部 ----
 
+    def _release_energy_phase(self):
+        """释放能量计阶段标记（保留已采集历史）。"""
+        if self._use_energy and self._energy is not None:
+            try:
+                self._energy.set_collection_phase(None)
+            except Exception:
+                pass
+
     def _fail(self, exc, prefix):
+        self._release_energy_phase()
         with self._lock:
-            self._active = False
-            self._phase = 'error'
-            self._ended_at = time.time()
-            self._last_error = '%s：%s' % (prefix, exc)
-            self._message = self._last_error
+            if self._active:
+                self._active = False
+                self._phase = 'error'
+                self._ended_at = time.time()
+                self._last_error = '%s：%s' % (prefix, exc)
+                self._message = self._last_error
         self._broadcast()
 
     def _spec_frame_count(self):
@@ -254,6 +399,7 @@ class ExperimentCoordinator:
             return False
 
     def _loop(self):
+        my_epoch = self._epoch
         stage_started = False
         grace_deadline = None
         last_delta_broadcast = 0.0
@@ -262,7 +408,7 @@ class ExperimentCoordinator:
             while not self._stop_event.is_set():
                 with self._lock:
                     phase = self._phase
-                if phase == 'waiting_spectrum':
+                if phase == 'pre_roll':
                     if self._use_energy:
                         with self._lock:
                             self._energy_shots_delta = self._energy_shots() - self._base_energy
@@ -272,44 +418,7 @@ class ExperimentCoordinator:
                             last_sent_deltas = cur_deltas
                             last_delta_broadcast = now
                             self._broadcast()
-                    triggered = False
-                    src = None
-                    if self._use_spec:
-                        cur = self._spec_frame_count()
-                        if cur > self._base_spec:
-                            triggered = True
-                            src = 'direct'
-                    if not triggered and self._watch is not None:
-                        wc = self._watch_count()
-                        if wc > self._base_watch:
-                            triggered = True
-                            src = 'watch'
-                    if triggered:
-                        with self._lock:
-                            self._trigger_source = src
-                            self._phase = 'running'
-                            self._stage_started_at = time.time()
-                            self._message = '光谱仪已触发，位移平台运行中（同步采集光谱与能量）'
-                        try:
-                            self._stage.exec(list(self._stage_lines))
-                        except Exception as exc:
-                            if self._spec is not None:
-                                try:
-                                    self._spec.stop()
-                                except Exception:
-                                    pass
-                            if self._use_energy and self._energy is not None:
-                                try:
-                                    self._energy.pause()
-                                except Exception:
-                                    pass
-                            self._fail(exc, '位移平台启动失败')
-                            return
-                        stage_started = False
-                        grace_deadline = time.time() + 0.5
-                        self._broadcast()
-                        continue
-                    # 光谱仪直连异常停止
+                    # 光谱仪直连异常停止（保留兼容语义）
                     if self._use_spec:
                         try:
                             last_err = self._spec.status().get('last_error')
@@ -326,8 +435,83 @@ class ExperimentCoordinator:
                                     self._energy.pause()
                                 except Exception:
                                     pass
-                            self._fail(Exception(last_err), '光谱仪采集异常停止')
+                            self._release_energy_phase()
+                            with self._lock:
+                                if my_epoch == self._epoch and self._active:
+                                    self._phase = 'error'
+                                    self._active = False
+                                    self._ended_at = time.time()
+                                    self._last_error = '光谱仪采集异常停止：%s' % last_err
+                                    self._message = self._last_error
+                            self._broadcast()
                             return
+                    # 1.0s 预采集后启动位移平台（不依赖首帧）
+                    mono_elapsed = time.monotonic() - getattr(self, '_mono_start', time.monotonic())
+                    if mono_elapsed >= 1.0:
+                        # 锁外读起点坐标（安全，只读）
+                        try:
+                            st0 = self._stage.read_status()
+                            self._stage_start_x = st0.get('x_pos', 0.0)
+                            self._stage_start_y = st0.get('y_pos', 0.0)
+                        except Exception:
+                            self._stage_start_x = None
+                            self._stage_start_y = None
+                        # 锁内原子检查 + exec：stop 无法在检查与 exec 之间完成
+                        # 不重新绑定 my_epoch（使用 _loop 开头的捕获值）
+                        with self._lock:
+                            # 旧代次线程直接退出，不接管新一轮
+                            if my_epoch != self._epoch:
+                                return
+                            if not self._active or self._stop_event.is_set():
+                                return  # stop 已完成，不再 exec
+                            try:
+                                self._stage.exec(list(self._stage_lines))
+                            except Exception as exc:
+                                if self._spec is not None:
+                                    try:
+                                        self._spec.stop()
+                                    except Exception:
+                                        pass
+                                if self._use_energy and self._energy is not None:
+                                    try:
+                                        self._energy.pause()
+                                    except Exception:
+                                        pass
+                                self._release_energy_phase()
+                                if my_epoch == self._epoch and self._active:
+                                    self._phase = 'error'
+                                    self._active = False
+                                    self._ended_at = time.time()
+                                    self._last_error = '位移平台启动失败：%s' % exc
+                                    self._message = self._last_error
+                                self._broadcast()
+                                return
+                            # exec 返回，仍持锁；stop 无法在 exec 期间完成
+                            if self._stop_event.is_set():
+                                if self._spec is not None:
+                                    try:
+                                        self._spec.stop()
+                                    except Exception:
+                                        pass
+                                if self._use_energy and self._energy is not None:
+                                    try:
+                                        self._energy.pause()
+                                    except Exception:
+                                        pass
+                                self._release_energy_phase()
+                                if my_epoch == self._epoch and self._active:
+                                    self._phase = 'stopped'
+                                    self._active = False
+                                    self._ended_at = time.time()
+                                    self._message = '已停止一键联合采集'
+                                self._broadcast()
+                                return
+                            # exec 成功，进入 running
+                            self._phase = 'running'
+                            self._stage_started_at = time.time()
+                            self._message = '位移平台脚本运行中（等待实际运动后变蓝）'
+                        self._broadcast()
+                        continue
                     time.sleep(0.02)
                 elif phase == 'running':
                     with self._lock:
@@ -342,14 +526,54 @@ class ExperimentCoordinator:
                         last_delta_broadcast = now
                         self._broadcast()
                     if not stage_started:
-                        if self._stage_running() or (grace_deadline is not None and time.time() >= grace_deadline):
+                        if self._stage_running() or (grace_deadline is not None and time.monotonic() >= grace_deadline):
                             stage_started = True
                         else:
                             time.sleep(0.02)
                             continue
+                    # 检测实际运动：x_state==1 或 y_state==1，或坐标确实改变
                     st = self._stage_read_status_safe()
-                    if st is not None and not st.get('script_running'):
-                        if st.get('script_paused'):
+                    if st is not None:
+                        x_state = st.get('x_state', 0)
+                        y_state = st.get('y_state', 0)
+                        x_pos = st.get('x_pos', 0.0)
+                        y_pos = st.get('y_pos', 0.0)
+                        moved = (x_state == 1 or y_state == 1)
+                        if not moved and self._stage_start_x is not None:
+                            moved = (abs(x_pos - self._stage_start_x) > 1e-6 or abs(y_pos - self._stage_start_y) > 1e-6)
+                        if moved and not getattr(self, '_blue_switched', False):
+                            self._blue_switched = True
+                            if self._use_energy and self._energy is not None:
+                                try:
+                                    self._energy.set_collection_phase('stage_moving')
+                                except Exception:
+                                    pass
+                            with self._lock:
+                                if my_epoch == self._epoch and self._active:
+                                    self._message = '位移平台运动中（能量计 stage_moving，蓝色）'
+                            self._broadcast()
+                        if not st.get('script_running'):
+                            if st.get('script_paused'):
+                                if self._spec is not None:
+                                    try:
+                                        self._spec.stop()
+                                    except Exception:
+                                        pass
+                                if self._use_energy and self._energy is not None:
+                                    try:
+                                        self._energy.pause()
+                                    except Exception:
+                                        pass
+                                self._release_energy_phase()
+                                with self._lock:
+                                    if my_epoch == self._epoch and self._active:
+                                        self._phase = 'stopped'
+                                        self._active = False
+                                        self._ended_at = time.time()
+                                        self._message = '位移平台被软限位/急停打断，已停止联合采集'
+                                self._broadcast()
+                                return
+                            # 脚本自然跑完
                             if self._spec is not None:
                                 try:
                                     self._spec.stop()
@@ -360,32 +584,16 @@ class ExperimentCoordinator:
                                     self._energy.pause()
                                 except Exception:
                                     pass
+                            self._release_energy_phase()
                             with self._lock:
-                                self._phase = 'stopped'
-                                self._active = False
-                                self._ended_at = time.time()
-                                self._message = '位移平台被软限位/急停打断，已停止联合采集'
+                                if my_epoch == self._epoch and self._active:
+                                    self._phase = 'completed'
+                                    self._active = False
+                                    self._ended_at = time.time()
+                                    self._message = '一键联合采集完成（光谱 +%d 帧 · 能量计 +%d 发）' % (
+                                        self._spec_frames_delta, self._energy_shots_delta)
                             self._broadcast()
                             return
-                        # 脚本自然跑完
-                        if self._spec is not None:
-                            try:
-                                self._spec.stop()
-                            except Exception:
-                                pass
-                        if self._use_energy and self._energy is not None:
-                            try:
-                                self._energy.pause()
-                            except Exception:
-                                pass
-                        with self._lock:
-                            self._phase = 'completed'
-                            self._active = False
-                            self._ended_at = time.time()
-                            self._message = '一键联合采集完成（光谱 +%d 帧 · 能量计 +%d 发）' % (
-                                self._spec_frames_delta, self._energy_shots_delta)
-                        self._broadcast()
-                        return
                     time.sleep(0.02)
                 else:
                     return
