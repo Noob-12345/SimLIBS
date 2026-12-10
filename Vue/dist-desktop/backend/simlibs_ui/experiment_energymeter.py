@@ -310,6 +310,67 @@ def _read_optional_hw(lib, prefix, session):
     return hw
 
 
+def _visa_error(stage, status, resource=''):
+    code = status & 0xFFFFFFFF
+    reason = {
+        0xBFFF000F: '资源已锁定',
+        0xBFFF0011: '资源已不可见',
+        0xBFFF0015: 'VISA 操作超时',
+        0xBFFF0072: '资源正被占用',
+    }.get(code, '驱动调用失败')
+    location = f' {resource}' if resource else ''
+    return f'{stage}{location}：{reason}（0x{code:08X}）'
+
+
+def _bind_sensor_getter(lib, prefix):
+    getter = getattr(lib, prefix + 'getSensorInfo')
+    short_pointer = ctypes.POINTER(ctypes.c_int16)
+    getter.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                       short_pointer, short_pointer, short_pointer]
+    getter.restype = ctypes.c_int32
+    if prefix == 'TLPMX_':
+        getter.argtypes = [*getter.argtypes, ctypes.c_uint16]
+        return lambda *args: getter(*args, ctypes.c_uint16(1))
+    return getter
+
+
+def _read_meter_resource(get_rsrc_name, get_rsrc_info, index, errors):
+    resource_buf = ctypes.create_string_buffer(512)
+    model_buf = ctypes.create_string_buffer(256)
+    serial_buf = ctypes.create_string_buffer(256)
+    manufacturer_buf = ctypes.create_string_buffer(256)
+    available_flag = ctypes.c_int16(0)
+    resource_manager, resource_index = ctypes.c_uint32(0), ctypes.c_uint32(index)
+    name_status = get_rsrc_name(resource_manager, resource_index, resource_buf)
+    resource = _text(resource_buf.value)
+    if name_status < 0 or not resource:
+        errors.append(_visa_error('getRsrcName', name_status, f'#{index}') if name_status < 0
+                      else f'getRsrcName #{index}：驱动返回空资源名')
+        return None, None
+    info_status = get_rsrc_info(resource_manager, resource_index, model_buf, serial_buf,
+                               manufacturer_buf, ctypes.byref(available_flag))
+    model = _text(model_buf.value)
+    manufacturer = _text(manufacturer_buf.value)
+    is_usb = resource.upper().startswith('USB')
+    is_thorlabs = manufacturer.lower().startswith('thorlabs')
+    if info_status < 0:
+        if is_usb or is_thorlabs:
+            errors.append(_visa_error('getRsrcInfo', info_status, resource))
+        return None, None
+    # VISA can list generic ports as resources and echo the VISA address as the model.
+    # A non-USB resource needs explicit Thorlabs identification in its metadata.
+    if not model or model.lower() == resource.lower() or '::' in model or not (is_usb or is_thorlabs):
+        return None, None
+    return resource_buf, {
+        'resource_name': resource,
+        'model_name': model,
+        'serial_number': _text(serial_buf.value),
+        'manufacturer': manufacturer,
+        'rsrc_info_status': info_status,
+        'rsrc_info_available': available_flag.value != 0,
+    }
+
+
 def probe_thorlabs_dll_inprocess(dll_path, loader=None):
     """加载 Thorlabs OPM DLL 并只读枚举资源；finally 中必释放已打开会话。"""
     lib = None
@@ -330,7 +391,7 @@ def probe_thorlabs_dll_inprocess(dll_path, loader=None):
         get_rsrc_name = getattr(lib, prefix + 'getRsrcName')
         get_rsrc_info = getattr(lib, prefix + 'getRsrcInfo')
         init = getattr(lib, prefix + 'init')
-        get_sensor_info = getattr(lib, prefix + 'getSensorInfo')
+        get_sensor_info = _bind_sensor_getter(lib, prefix)
         close = getattr(lib, prefix + 'close')
         if not all(callable(func) for func in
                    (find_rsrc, get_rsrc_name, get_rsrc_info, init, get_sensor_info, close)):
@@ -347,34 +408,21 @@ def probe_thorlabs_dll_inprocess(dll_path, loader=None):
         init.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16,
                          ctypes.POINTER(ctypes.c_uint32)]
         init.restype = ctypes.c_int32
-        get_sensor_info.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p,
-                                    ctypes.c_void_p, ctypes.POINTER(ctypes.c_int16),
-                                    ctypes.POINTER(ctypes.c_int16), ctypes.POINTER(ctypes.c_int16)]
-        get_sensor_info.restype = ctypes.c_int32
         close.argtypes = [ctypes.c_uint32]
         close.restype = ctypes.c_int32
 
         count = ctypes.c_uint32(0)
         status = find_rsrc(ctypes.c_uint32(0), ctypes.byref(count))
         if status < 0:
-            return {'devices': [], 'error': f'{prefix}findRsrc 返回错误码 {status}'}
+            return {'devices': [], 'error': _visa_error(prefix + 'findRsrc', status)}
 
         devices = []
+        errors = []
         for index in range(count.value):
-            resource_buf = ctypes.create_string_buffer(512)
-            model_buf = ctypes.create_string_buffer(256)
-            serial_buf = ctypes.create_string_buffer(256)
-            manufacturer_buf = ctypes.create_string_buffer(256)
-            get_rsrc_name(ctypes.c_uint32(0), ctypes.c_uint32(index), resource_buf)
-            available_flag = ctypes.c_int16(0)
-            info_status = get_rsrc_info(ctypes.c_uint32(0), ctypes.c_uint32(index), model_buf,
-                                       serial_buf, manufacturer_buf, ctypes.byref(available_flag))
-            rsrc_info_available = info_status >= 0 and available_flag.value != 0
-            device = {
-                'resource_name': _text(resource_buf.value),
-                'model_name': _text(model_buf.value),
-                'serial_number': _text(serial_buf.value),
-                'manufacturer': _text(manufacturer_buf.value),
+            resource_buf, device = _read_meter_resource(get_rsrc_name, get_rsrc_info, index, errors)
+            if device is None:
+                continue
+            device.update({
                 'available': False,
                 'in_use_by_other': True,
                 'sensor_name': None,
@@ -382,12 +430,10 @@ def probe_thorlabs_dll_inprocess(dll_path, loader=None):
                 'sensor_type': None,
                 'sensor_type_label': None,
                 'is_energy_sensor': False,
-                'rsrc_info_status': info_status,
-                'rsrc_info_available': rsrc_info_available,
                 'init_status': None,
                 'init_status_hex': None,
                 'status_label': '被其他程序占用（如 Thorlabs OPM）',
-            }
+            })
 
             session = ctypes.c_uint32(0)
             session_open = False
@@ -406,20 +452,22 @@ def probe_thorlabs_dll_inprocess(dll_path, loader=None):
                     sensor_type = ctypes.c_int16(0)
                     sensor_subtype = ctypes.c_int16(0)
                     sensor_flags = ctypes.c_int16(0)
-                    get_sensor_info(session, sensor_name_buf, sensor_serial_buf,
-                                    sensor_message_buf, ctypes.byref(sensor_type),
-                                    ctypes.byref(sensor_subtype), ctypes.byref(sensor_flags))
-                    sensor_name = _text(sensor_name_buf.value)
-                    sensor_serial = _text(sensor_serial_buf.value)
-                    type_value, type_name, type_label, is_energy = _sensor_type_fields(
-                        sensor_type.value, sensor_flags.value, sensor_name)
-                    device.update({
-                        'sensor_name': sensor_name,
-                        'sensor_serial': sensor_serial,
-                        'sensor_type': type_value,
-                        'sensor_type_label': type_label,
-                        'is_energy_sensor': is_energy,
-                    })
+                    sensor_status = get_sensor_info(session, sensor_name_buf, sensor_serial_buf,
+                                                    sensor_message_buf, ctypes.byref(sensor_type),
+                                                    ctypes.byref(sensor_subtype), ctypes.byref(sensor_flags))
+                    if sensor_status < 0:
+                        device['status_label'] = _visa_error('getSensorInfo', sensor_status, device['resource_name'])
+                    else:
+                        sensor_name = _text(sensor_name_buf.value)
+                        type_value, _, type_label, is_energy = _sensor_type_fields(
+                            sensor_type.value, sensor_flags.value, sensor_name)
+                        device.update({
+                            'sensor_name': sensor_name,
+                            'sensor_serial': _text(sensor_serial_buf.value),
+                            'sensor_type': type_value,
+                            'sensor_type_label': type_label,
+                            'is_energy_sensor': is_energy,
+                        })
                 except Exception as error:
                     device['status_label'] = f'探头信息读取异常：{type(error).__name__}'
                 try:
@@ -434,14 +482,12 @@ def probe_thorlabs_dll_inprocess(dll_path, loader=None):
                 device['init_status'] = init_status
                 device['init_status_hex'] = '0x%08X' % (init_status & 0xFFFFFFFF)
                 busy_code = init_status & 0xFFFFFFFF
-                in_use_by_other = (not rsrc_info_available) or busy_code in (0xBFFF0072, 0xBFFF000F, 0xBFFF0011)
+                in_use_by_other = busy_code in (0xBFFF0072, 0xBFFF000F)
                 device['in_use_by_other'] = in_use_by_other
-                device['status_label'] = (
-                    f'被其他程序占用（如 Thorlabs OPM，{device["init_status_hex"]}）' if in_use_by_other
-                    else f'初始化失败（{device["init_status_hex"]}）')
+                device['status_label'] = _visa_error('init', init_status, device['resource_name'])
             devices.append(device)
 
-        return {'devices': devices, 'error': None}
+        return {'devices': devices, 'error': '；'.join(errors) if errors and not devices else None}
     finally:
         if added_dir is not None and hasattr(added_dir, 'close'):
             try:
@@ -467,11 +513,12 @@ def run_thorlabs_probe_subprocess(dll_path, runner=subprocess.run, timeout=8, ar
         cwd = None
     if runner is subprocess.run:
         with _PROBE_LOCK:
-            proc = subprocess.Popen(command, cwd=cwd, close_fds=True,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   stdin=subprocess.DEVNULL,
-                                   creationflags=subprocess.CREATE_NO_WINDOW)
+            proc = None
             try:
+                proc = subprocess.Popen(command, cwd=cwd, close_fds=True,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        stdin=subprocess.DEVNULL,
+                                        creationflags=subprocess.CREATE_NO_WINDOW)
                 out_bytes, err_bytes = proc.communicate(timeout=timeout)
                 stdout = (out_bytes or b'').decode('utf-8', 'replace')
                 stderr = (err_bytes or b'').decode('utf-8', 'replace')
@@ -745,7 +792,7 @@ def probe_thorlabs_energymeter(config=None, runner=subprocess.run, bridge_exe=No
             'ready': False, 'configured': bool(cfg.get('dll_path')), 'driver': str(dll_path),
             'dll_path': str(dll_path), 'dll_found': True, 'devices': result_devices,
             'summary': f'Thorlabs 驱动加载/枚举失败：{result.get("error") or "未知原因"}',
-            'guidance': '请确认 DLL 未被占用、依赖 DLL 齐全，且无其他程序（如 Thorlabs OPM）独占设备。',
+            'guidance': '请根据失败阶段检查驱动路径、依赖和设备连接后重新检测。',
             'evidence': evidence + [f'子进程探测失败：{result.get("error")}'],
         }
     if not result_devices:
@@ -780,20 +827,36 @@ def probe_thorlabs_energymeter(config=None, runner=subprocess.run, bridge_exe=No
 
     serials = '、'.join(item.get('serial_number') or '未知序列号' for item in result_devices)
     detail_lines = ['检测到设备 %d 台，但均不可用' % len(result_devices)]
+    failures = []
+    busy_devices = 0
     for item in result_devices:
         hex_code = item.get('init_status_hex')
         hex_part = (', init_status_hex=' + str(hex_code)) if hex_code else ''
-        detail_lines.append('%s: rsrc_info_available=%s%s' % (
+        status = item.get('init_status')
+        if isinstance(status, int) and status < 0:
+            busy_devices += (status & 0xFFFFFFFF) in (0xBFFF0072, 0xBFFF000F)
+            reason = _visa_error('init', status, item.get('resource_name') or '')
+        else:
+            busy_devices += bool(item.get('in_use_by_other'))
+            reason = item.get('status_label') or '设备不可用'
+        failures.append(reason)
+        detail_lines.append('%s: rsrc_info_available=%s%s；%s' % (
             item.get('serial_number') or '未知序列号',
             item.get('rsrc_info_available'),
-            hex_part))
+            hex_part,
+            reason))
+    if busy_devices == len(result_devices):
+        summary = '当前被其他程序占用（如 Thorlabs OPM）'
+        guidance = '请释放占用能量计的 VISA 会话后重新检测。'
+    else:
+        summary = '；'.join(failures)
+        guidance = '请检查设备连接及对应的初始化错误后重新检测。'
     return {
         'id': 'energymeter', 'name': '能量计（Thorlabs PM100USB）', 'state': 'warning', 'arch': arch,
         'ready': False, 'configured': bool(cfg.get('dll_path')), 'driver': str(dll_path),
         'dll_path': str(dll_path), 'dll_found': True, 'devices': result_devices,
-        'summary': f'已检测到 {model}（序列号 {serials}），当前被其他程序占用（如 Thorlabs OPM）',
-        'guidance': '请关闭占用能量计的其他程序（如 Thorlabs OPM）后重新检测；本次检测为只读。'
-                    '也可检查系统托盘中的 Thorlabs OPM / NI MAX，或重新插拔 PM100USB 以释放残留 VISA 句柄。',
+        'summary': f'已检测到 {model}（序列号 {serials}），{summary}',
+        'guidance': guidance,
         'evidence': evidence + detail_lines,
     }
 
@@ -831,7 +894,7 @@ class _EnergyQueue:
 
 class EnergyMeterSessionClient:
     """管理 SimLIBS.EnergyMeterBridge.exe --session <dll_path>（x86）
-    或 64 位 --session-self 会话进程；stdin 写锁串行化，带超时与进程回收。"""
+    或 64 位 --session-self 会话进程；请求与响应串行化，带超时与进程回收。"""
 
     def __init__(self, exe_path=None, dll_path=None, arch=None, timeout=5.0):
         self.exe_path = exe_path or _DEFAULT_ENERGYMETER_BRIDGE_EXE
@@ -841,7 +904,7 @@ class EnergyMeterSessionClient:
         self._proc = None
         self._stdin = None
         self._lines = queue.Queue()
-        self._write_lock = threading.Lock()
+        self._request_lock = threading.Lock()
         self._id = 0
         self._reader = None
 
@@ -882,7 +945,7 @@ class EnergyMeterSessionClient:
 
     def request(self, cmd, args=None, timeout=None):
         timeout = timeout if timeout is not None else self.timeout
-        with self._write_lock:
+        with self._request_lock:
             self._id += 1
             rid = str(self._id)
             payload = {'id': rid, 'cmd': cmd, 'args': args or {}}
@@ -890,26 +953,29 @@ class EnergyMeterSessionClient:
                 self._stdin.write((json.dumps(payload, ensure_ascii=False) + '\n').encode('utf-8'))
                 self._stdin.flush()
             except (OSError, ValueError) as error:
-                raise EnergyMeterError('会话写入失败：%s' % error)
-        deadline = time.monotonic() + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise EnergyMeterError('会话响应超时（%ss）' % timeout)
-            try:
-                raw = self._lines.get(timeout=remaining)
-            except queue.Empty:
-                raise EnergyMeterError('会话响应超时（%ss）' % timeout)
-            if raw is None:
-                raise EnergyMeterError('会话进程已退出')
-            try:
-                resp = json.loads(raw.decode('utf-8', 'replace'))
-            except ValueError:
-                continue
-            if isinstance(resp, dict) and resp.get('id') == rid:
-                if resp.get('ok'):
-                    return resp.get('data') or {}
-                raise EnergyMeterError(resp.get('error') or '未知会话错误')
+                raise EnergyMeterError(f'{cmd} 会话写入失败：{error}')
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise EnergyMeterError(f'{cmd} 会话响应超时（{timeout}s）')
+                try:
+                    raw = self._lines.get(timeout=remaining)
+                except queue.Empty:
+                    raise EnergyMeterError(f'{cmd} 会话响应超时（{timeout}s）')
+                if raw is None:
+                    raise EnergyMeterError(f'{cmd}：会话进程已退出')
+                try:
+                    resp = json.loads(raw.decode('utf-8', 'replace'))
+                except ValueError:
+                    continue
+                if isinstance(resp, dict):
+                    if resp.get('id') is None and resp.get('error'):
+                        raise EnergyMeterError(resp['error'])
+                    if resp.get('id') == rid:
+                        if resp.get('ok'):
+                            return resp.get('data') or {}
+                        raise EnergyMeterError(resp.get('error') or '未知会话错误')
 
     def close(self):
         try:
@@ -923,6 +989,7 @@ class EnergyMeterSessionClient:
             except Exception:
                 try:
                     self._proc.kill()
+                    self._proc.wait(timeout=3)
                 except Exception:
                     pass
 
@@ -1072,7 +1139,11 @@ class EnergyMeterManager:
             else:
                 client = EnergyMeterSessionClient(dll_path=dll, arch='x64')
         client.start()
-        info = client.request('open')
+        try:
+            info = client.request('open')
+        except Exception:
+            client.close()
+            raise
         return client, info
 
     def start(self, wavelength_nm=None, range_value=None, trigger_threshold=None, mode=None,
@@ -1087,6 +1158,7 @@ class EnergyMeterManager:
                     raise EnergyMeterError(self.last_error)
                 self._client = client
                 self.connected = True
+                self.last_error = None
                 self.driver = info.get('resource_name') or 'thorlabs'
                 self.model_name = info.get('model_name')
                 self.serial_number = info.get('serial_number')
@@ -1351,15 +1423,12 @@ def _session_resolve_funcs(lib, prefix):
     def g(name):
         return getattr(lib, prefix + name)
     find_rsrc = g('findRsrc'); get_rsrc_name = g('getRsrcName'); get_rsrc_info = g('getRsrcInfo')
-    init = g('init'); get_sensor_info = g('getSensorInfo'); close = g('close')
+    init = g('init'); get_sensor_info = _bind_sensor_getter(lib, prefix); close = g('close')
     find_rsrc.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]; find_rsrc.restype = ctypes.c_int32
     get_rsrc_name.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]; get_rsrc_name.restype = ctypes.c_int32
     get_rsrc_info.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                               ctypes.POINTER(ctypes.c_int16)]; get_rsrc_info.restype = ctypes.c_int32
     init.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16, ctypes.POINTER(ctypes.c_uint32)]; init.restype = ctypes.c_int32
-    get_sensor_info.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                                ctypes.POINTER(ctypes.c_int16), ctypes.POINTER(ctypes.c_int16), ctypes.POINTER(ctypes.c_int16)]
-    get_sensor_info.restype = ctypes.c_int32
     close.argtypes = [ctypes.c_uint32]; close.restype = ctypes.c_int32
     optional = {}
     for base, names in (('getWavelength', ('getWavelength',)), ('getEnergyRange', ('getEnergyRange',)),
@@ -1447,13 +1516,20 @@ def run_session_self(dll_path):
         added = os.add_dll_directory(str(parent))
     except (AttributeError, OSError):
         added = None
-    lib = ctypes.WinDLL(str(dll_path)) if sys.platform == 'win32' else ctypes.CDLL(str(dll_path))
-    prefix = 'TLPMX_' if hasattr(lib, 'TLPMX_findRsrc') else 'TLPM_'
-    funcs = _session_resolve_funcs(lib, prefix)
     session = ctypes.c_uint32(0)
-    session_open = False
+    open_info = None
     out = sys.stdout
     try:
+        stage = 'LoadLibrary'
+        try:
+            lib = ctypes.WinDLL(str(dll_path)) if sys.platform == 'win32' else ctypes.CDLL(str(dll_path))
+            prefix = 'TLPMX_' if hasattr(lib, 'TLPMX_findRsrc') else 'TLPM_'
+            stage = prefix + ' 导出绑定'
+            funcs = _session_resolve_funcs(lib, prefix)
+        except Exception as error:
+            out.write(json.dumps({'id': None, 'ok': False, 'error': f'{stage}：{error}'}, ensure_ascii=False) + '\n')
+            out.flush()
+            return
         for line in iter(sys.stdin.readline, ''):
             line = line.strip()
             if not line:
@@ -1473,29 +1549,37 @@ def run_session_self(dll_path):
                 if cmd == 'ping':
                     resp = {'id': rid, 'ok': True, 'data': {'pong': True, 'arch': 'x64'}}
                 elif cmd == 'open':
-                    resp, opened = _session_open(funcs, args, session, prefix)
-                    if opened:
-                        session_open = True
+                    if open_info is None:
+                        resp, opened = _session_open(funcs, args, session, prefix)
+                        if opened:
+                            open_info = resp['data']
+                    else:
+                        resp = {'ok': True, 'data': open_info}
+                elif cmd == 'status':
+                    resp = {'ok': True, 'data': {**(open_info or {}), 'connected': open_info is not None}}
                 elif cmd == 'set_params':
-                    resp = _session_set_params(funcs, session, args, prefix)
+                    resp = (_session_set_params(funcs, session, args, prefix) if open_info is not None
+                            else {'ok': False, 'error': '尚未打开设备，请先 open'})
                 elif cmd == 'measure':
-                    resp = _session_measure(funcs, session, args)
+                    resp = (_session_measure(funcs, session, args) if open_info is not None
+                            else {'ok': False, 'error': '尚未打开设备，请先 open'})
                 elif cmd == 'close':
-                    if session_open:
+                    if open_info is not None:
                         try:
                             funcs['close'](session)
                         except Exception:
                             pass
-                        session_open = False
+                        open_info = None
                     resp = {'id': rid, 'ok': True, 'data': {'closed': True}}
                 else:
                     resp = {'id': rid, 'ok': False, 'error': '未知命令：%s' % cmd}
             except Exception as error:
                 resp = {'id': rid, 'ok': False, 'error': '%s: %s' % (type(error).__name__, error)}
+            resp['id'] = rid
             out.write(json.dumps(resp, ensure_ascii=False) + '\n')
             out.flush()
     finally:
-        if session_open:
+        if open_info is not None:
             try:
                 funcs['close'](session)
             except Exception:
@@ -1509,27 +1593,35 @@ def run_session_self(dll_path):
 
 def _session_open(funcs, args, session, prefix='TLPMX_'):
     count = ctypes.c_uint32(0)
-    if funcs['find_rsrc'](ctypes.c_uint32(0), ctypes.byref(count)) < 0:
-        return {'id': None, 'ok': False, 'error': 'findRsrc 返回错误'}, False
-    chosen = None
+    status = funcs['find_rsrc'](ctypes.c_uint32(0), ctypes.byref(count))
+    if status < 0:
+        return {'id': None, 'ok': False, 'error': _visa_error(prefix + 'findRsrc', status)}, False
+    errors = []
     for index in range(count.value):
-        resource_buf = ctypes.create_string_buffer(512)
-        funcs['get_rsrc_name'](ctypes.c_uint32(0), ctypes.c_uint32(index), resource_buf)
-        resource_name = _text(resource_buf.value)
-        test_session = ctypes.c_uint32(0)
-        if funcs['init'](resource_buf, ctypes.c_uint16(0), ctypes.c_uint16(0), ctypes.byref(test_session)) >= 0:
-            try:
-                funcs['close'](test_session)
-            except Exception:
-                pass
-            chosen = resource_name
+        resource_buf, device = _read_meter_resource(funcs['get_rsrc_name'], funcs['get_rsrc_info'], index, errors)
+        if device is None:
+            continue
+        candidate_session = ctypes.c_uint32(0)
+        init_status = funcs['init'](resource_buf, ctypes.c_uint16(0), ctypes.c_uint16(0),
+                                    ctypes.byref(candidate_session))
+        if init_status >= 0:
+            session.value = candidate_session.value
             break
-    if chosen is None:
-        return {'id': None, 'ok': False, 'error': '未找到可用设备'}, False
-    open_buf = ctypes.create_string_buffer(512)
-    open_buf.value = chosen.encode('utf-8')
-    if funcs['init'](open_buf, ctypes.c_uint16(0), ctypes.c_uint16(0), ctypes.byref(session)) < 0:
-        return {'id': None, 'ok': False, 'error': '打开设备失败'}, False
+        errors.append(_visa_error(prefix + 'init', init_status, device['resource_name']))
+    else:
+        return {'id': None, 'ok': False, 'error': '；'.join(errors) or '未检测到已连接的 Thorlabs 能量计'}, False
+
+    try:
+        return {'id': None, 'ok': True, 'data': _opened_meter_info(funcs, session, prefix, device)}, True
+    except Exception:
+        try:
+            funcs['close'](session)
+        except Exception:
+            pass
+        raise
+
+
+def _opened_meter_info(funcs, session, prefix, device):
     if funcs.get('setTimeoutValue') is not None:
         try:
             funcs['setTimeoutValue'](session, ctypes.c_uint32(500))
@@ -1539,24 +1631,33 @@ def _session_open(funcs, args, session, prefix='TLPMX_'):
     serial_buf = ctypes.create_string_buffer(256)
     msg_buf = ctypes.create_string_buffer(256)
     sensor_type = ctypes.c_int16(0); subtype = ctypes.c_int16(0); flags = ctypes.c_int16(0)
+    sensor_error = None
     try:
-        funcs['get_sensor_info'](session, sensor_name_buf, serial_buf, msg_buf, ctypes.byref(sensor_type),
-                               ctypes.byref(subtype), ctypes.byref(flags))
-    except Exception:
-        pass
-    sensor_name = _text(sensor_name_buf.value)
-    sensor_serial = _text(serial_buf.value)
-    type_value, type_name, type_label, is_energy = _sensor_type_fields(sensor_type.value, flags.value, sensor_name)
+        status = funcs['get_sensor_info'](session, sensor_name_buf, serial_buf, msg_buf, ctypes.byref(sensor_type),
+                                          ctypes.byref(subtype), ctypes.byref(flags))
+        if status < 0:
+            sensor_error = _visa_error('getSensorInfo', status, device['resource_name'])
+    except Exception as error:
+        sensor_error = f'getSensorInfo {device["resource_name"]}：{error}'
+    sensor_name = _text(sensor_name_buf.value) if sensor_error is None else ''
+    sensor_serial = _text(serial_buf.value) if sensor_error is None else ''
+    type_value, _, type_label, is_energy = _sensor_type_fields(
+        sensor_type.value if sensor_error is None else 0,
+        flags.value if sensor_error is None else 0, sensor_name)
     hw_lib = SimpleNamespace(**{prefix + k: v for k, v in funcs.items() if v is not None})
     try:
         hardware = _read_optional_hw(hw_lib, prefix, session) or {}
     except Exception:
         hardware = {}
-    return {'id': None, 'ok': True, 'data': {
-        'resource_name': chosen, 'model_name': chosen, 'serial_number': sensor_serial,
+    info = {
+        'resource_name': device['resource_name'], 'model_name': device['model_name'],
+        'serial_number': device['serial_number'] or sensor_serial,
         'sensor_name': sensor_name, 'sensor_type': type_value, 'sensor_type_label': type_label,
         'is_energy_sensor': is_energy, 'hardware': hardware, 'available': True, 'in_use_by_other': False,
-    }}, True
+    }
+    if sensor_error is not None:
+        info['sensor_error'] = sensor_error
+    return info
 
 
 def _session_set_params(funcs, session, args, prefix='TLPMX_'):
