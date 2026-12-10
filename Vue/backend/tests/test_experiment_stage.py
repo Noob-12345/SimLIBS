@@ -1043,14 +1043,27 @@ class StageManagerAsyncHomeTests(unittest.TestCase):
         return False
 
     def test_async_home_both_clears_only_after_completion(self):
-        fake = _FakeAsyncHomeClient(homing_calls=3, completed=True)
+        # Event 显式切换完成状态，避免计数式非确定性（后台轮询与显式读取共享计数会提前消耗读数）
+        allow = threading.Event()
+
+        class _EventHomeClient(_FakeAsyncHomeClient):
+            def read_status(self):
+                homing = not allow.is_set()
+                return {"homing": homing, "home_completed": (not homing and self._completed)}
+
+        fake = _EventHomeClient(completed=True)
         mgr = self._mgr(fake)
         mgr.stop()
         self.assertTrue(mgr.read_status()["require_home"])
         mgr.home("both")
-        # 刚发指令：homing 期间不解锁
+        # 刚发指令：homing=True 且门禁保持（Event 未置位，不依赖 sleep 计时）
+        st = mgr.read_status()
+        self.assertTrue(st["homing"])
+        self.assertTrue(st["require_home"])
         time.sleep(0.1)
         self.assertTrue(mgr.read_status()["require_home"])
+        # 显式允许回零完成后才解锁
+        allow.set()
         self.assertTrue(self._wait_require_home_clear(mgr))
         self.assertFalse(mgr.read_status()["require_home"])
         self.assertEqual(fake.home_calls, ["both"])
