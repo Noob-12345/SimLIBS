@@ -518,11 +518,6 @@ onMounted(() => {
           class="workbench-left"
         >
           <div class="workbench-module-card workbench-spec-card">
-            <div v-if="spectrometerUnavailable" class="workbench-unavailable-bar" :class="spectrometerDiagnostic?.state === 'warning' ? 'is-warning' : 'is-error'" role="status">
-              <span>光谱仪不可用：{{ spectrometerDiagnostic?.summary || '连接异常' }}</span>
-              <button type="button" class="btn sm" @click="openModule('spectrometer')">去修复</button>
-              <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
-            </div>
             <div class="workbench-device-content" :class="{ 'is-unavailable': spectrometerUnavailable }" :inert="spectrometerUnavailable">
             <ExperimentSpectrometerPanel
             :diagnostic="spectrometerDiagnostic"
@@ -531,6 +526,16 @@ onMounted(() => {
             @recheck="recheckRuntime"
             @open-browser="openSavedSpectrumBrowser"
           />
+            </div>
+            <div v-if="spectrometerUnavailable" class="workbench-unavailable-overlay" :class="spectrometerDiagnostic?.state === 'warning' ? 'is-warning' : 'is-error'" role="status">
+              <div class="workbench-unavailable-card">
+                <strong>光谱仪不可用</strong>
+                <span>{{ spectrometerDiagnostic?.summary || '连接异常' }}</span>
+                <div class="workbench-unavailable-actions">
+                  <button type="button" class="btn sm" @click="openModule('spectrometer')">去修复</button>
+                  <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
+                </div>
+              </div>
             </div>
           </div>
           <div
@@ -545,11 +550,6 @@ onMounted(() => {
             @keydown="resize.onRowKeydown"
           ></div>
           <div class="workbench-module-card workbench-energy-card">
-            <div v-if="energymeterUnavailable" class="workbench-unavailable-bar" :class="energymeterDiagnostic?.state === 'warning' ? 'is-warning' : 'is-error'" role="status">
-              <span>能量计不可用：{{ energymeterDiagnostic?.summary || '连接异常' }}</span>
-              <button type="button" class="btn sm" @click="openModule('energymeter')">去修复</button>
-              <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
-            </div>
             <div class="workbench-device-content" :class="{ 'is-unavailable': energymeterUnavailable }" :inert="energymeterUnavailable">
             <ExperimentEnergyPanel
             horizontal
@@ -558,6 +558,16 @@ onMounted(() => {
             @repair="openModule('energymeter')"
             @recheck="recheckRuntime"
           />
+            </div>
+            <div v-if="energymeterUnavailable" class="workbench-unavailable-overlay" :class="energymeterDiagnostic?.state === 'warning' ? 'is-warning' : 'is-error'" role="status">
+              <div class="workbench-unavailable-card">
+                <strong>能量计不可用</strong>
+                <span>{{ energymeterDiagnostic?.summary || '连接异常' }}</span>
+                <div class="workbench-unavailable-actions">
+                  <button type="button" class="btn sm" @click="openModule('energymeter')">去修复</button>
+                  <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -574,17 +584,22 @@ onMounted(() => {
         ></div>
         <div class="workbench-right">
           <div class="workbench-module-card workbench-stage-card">
-            <div v-if="stageUnavailable" class="workbench-unavailable-bar is-error" role="status">
-              <span>位移平台不可用：{{ stageDiagnostic?.summary || '连接异常' }}</span>
-              <button type="button" class="btn sm" @click="openModule('stage')">去修复</button>
-              <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
-            </div>
-            <div v-else-if="stageNeedsAttention" class="workbench-alert" :class="stageBannerClass" role="alert">
+            <div v-if="stageNeedsAttention && !stageUnavailable" class="workbench-alert" :class="stageBannerClass" role="alert">
               <span>{{ stageDiagnostic?.summary ?? '尚未取得位移平台检测结果' }}</span>
               <button type="button" class="btn sm" @click="openModule('stage')">去修复</button>
             </div>
             <div class="workbench-device-content" :class="{ 'is-unavailable': stageUnavailable }" :inert="stageUnavailable">
             <ExperimentStagePanel hide-messages compact-workbench />
+            </div>
+            <div v-if="stageUnavailable" class="workbench-unavailable-overlay is-error" role="status">
+              <div class="workbench-unavailable-card">
+                <strong>位移平台不可用</strong>
+                <span>{{ stageDiagnostic?.summary || '连接异常' }}</span>
+                <div class="workbench-unavailable-actions">
+                  <button type="button" class="btn sm" @click="openModule('stage')">去修复</button>
+                  <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -983,7 +998,7 @@ onMounted(() => {
 
 /* 联合实验工作台：左宽右控，单屏铺满 */
 .workbench-grid { display: grid; grid-template-columns: minmax(480px, var(--wb-left-pct)) 12px minmax(380px, 1fr); align-items: stretch; min-height: 760px; height: max(760px, calc(100dvh - 156px)) }
-.workbench-module-card { display: flex; flex-direction: column; min-height: 0; overflow: auto; background: var(--panel); border: 1px solid color-mix(in srgb, var(--border) 88%, transparent); border-radius: 14px; padding: 16px 18px; box-shadow: 0 1px 4px color-mix(in srgb, var(--text) 4%, transparent) }
+.workbench-module-card { position: relative; display: flex; flex-direction: column; min-height: 0; overflow: hidden; background: var(--panel); border: 1px solid color-mix(in srgb, var(--border) 88%, transparent); border-radius: 14px; padding: 16px 18px; box-shadow: 0 1px 4px color-mix(in srgb, var(--text) 4%, transparent) }
 :global(:root[data-theme=dark] .workbench-module-card) { box-shadow: 0 2px 12px #00000033 }
 .workbench-spec-card { border-top: 2px solid color-mix(in srgb, var(--accent) 40%, transparent) }
 .workbench-stage-card { border-top: 2px solid color-mix(in srgb, var(--good) 40%, transparent) }
@@ -1016,12 +1031,15 @@ onMounted(() => {
 .workbench-diagnostics-name { flex: none; font-weight: 600 }
 .workbench-diagnostics-reason { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; opacity: .92 }
 
-/* 不可用设备控制面板：整卡视觉淡化，inert 阻断鼠标点击与键盘提交 */
-.workbench-device-content { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto }
-.workbench-device-content.is-unavailable { opacity: .45; filter: grayscale(.75) }
-.workbench-unavailable-bar { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; padding: 6px 10px; border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--border)); border-radius: 9px; background: color-mix(in srgb, var(--bad) 8%, var(--panel)); font-size: var(--text-aux); color: var(--bad); line-height: 1.5 }
-.workbench-unavailable-bar.is-warning { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 8%, var(--panel)); color: var(--runtime-warning) }
-.workbench-unavailable-bar span { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere }
+/* 不可用设备：仅控制区加适度模糊、灰化与淡化；居中遮罩提示压在控制区上方，不随内容滚动偏离可见中心 */
+.workbench-device-content { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; overflow: auto }
+.workbench-device-content.is-unavailable { opacity: .55; filter: blur(3px) grayscale(.8); transition: opacity .18s ease, filter .18s ease }
+.workbench-unavailable-overlay { position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; padding: 18px; border-radius: inherit }
+.workbench-unavailable-card { display: flex; flex-direction: column; gap: 8px; width: min(420px, 100%); padding: 16px 18px; border-radius: 12px; background: color-mix(in srgb, var(--panel) 92%, transparent); backdrop-filter: blur(2px); border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--border)); box-shadow: 0 10px 30px color-mix(in srgb, var(--text) 18%, transparent) }
+.workbench-unavailable-card strong { font-size: var(--text-subsection); line-height: 1.5 }
+.workbench-unavailable-card span { font-size: var(--text-aux); line-height: 1.6; color: var(--text); overflow-wrap: anywhere }
+.workbench-unavailable-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px }
+.workbench-unavailable-overlay.is-warning .workbench-unavailable-card { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)) }
 
 @media (max-width: 720px) { .module-grid { grid-template-columns: 1fr } }
 @media (max-width: 520px) { .module-card { gap: 10px; padding: 15px } }

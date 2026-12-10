@@ -785,8 +785,9 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 .console-keys { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0 }
 /* 程序停止待双轴回零提示 */
 /* 执行程序置灰包裹：待回零时可悬停/可聚焦说明 */
-.exec-gate { display: inline-flex; min-width: 0 }
+.exec-gate { display: grid; min-width: 0 }
 .exec-gate.is-blocked { cursor: help }
+.exec-gate.is-blocked > .console-key { pointer-events: none }
 .console-key { position: relative; display: flex; align-items: center; justify-content: center; min-width: 0; min-height: 44px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-weight: 600; line-height: 1.2; white-space: nowrap; cursor: pointer; box-shadow: 0 2px 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 1px 3px #00000018; transition: transform .07s ease, box-shadow .07s ease, background .15s ease }
 .console-key:active:not(:disabled) { transform: translateY(2px); box-shadow: 0 0 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 0 0 #0000 }
 .console-key:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px }

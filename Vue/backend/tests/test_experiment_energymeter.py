@@ -10,6 +10,7 @@ import threading
 import unittest
 import importlib.util
 import http.client
+import io
 import queue
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,6 +52,7 @@ class FakeLpmLib:
         self.calls = []
         self.init_args = []
         self.sensor_sessions = []
+        self.sensor_channels = []
         self.close_sessions = []
         for name in ('findRsrc', 'getRsrcName', 'getRsrcInfo', 'init',
                      'getSensorInfo', 'close'):
@@ -87,9 +89,10 @@ class FakeLpmLib:
         return code
 
     def _getSensorInfo(self, session, name_buf, serial_buf, message_buf,
-                       type_ref, subtype_ref, flags_ref):
+                       type_ref, subtype_ref, flags_ref, *channel):
         self.calls.append('getSensorInfo')
         self.sensor_sessions.append(session)
+        self.sensor_channels.append(tuple(value.value for value in channel))
         if self.sensor_error is not None:
             raise self.sensor_error
         sensor = self.resources[0].get('sensor', {})
@@ -232,6 +235,7 @@ class InProcessProbeTests(unittest.TestCase):
                          ['findRsrc', 'getRsrcName', 'getRsrcInfo', 'init',
                           'getSensorInfo', 'close'])
         self.assertEqual(lib.init_args, [(0, 0)])
+        self.assertEqual(lib.sensor_channels, [(1,)])
         self.assertEqual(len(lib.close_sessions), 1)
 
     def test_tlpm_prefix_full_chain(self):
@@ -251,6 +255,7 @@ class InProcessProbeTests(unittest.TestCase):
                           'getSensorInfo', 'close'])
         self.assertEqual(result['devices'][0]['sensor_name'], 'ES220C')
         self.assertTrue(result['devices'][0]['is_energy_sensor'])
+        self.assertEqual(lib.sensor_channels, [()])
 
     def test_zero_available_recovers_when_init_succeeds(self):
         lib = FakeLpmLib('TLPMX_', [{
@@ -273,6 +278,63 @@ class InProcessProbeTests(unittest.TestCase):
         self.assertEqual(lib.calls.count('init'), 1)
         self.assertEqual(lib.calls.count('getSensorInfo'), 1)
         self.assertEqual(len(lib.close_sessions), 1)
+
+    def test_probe_does_not_initialize_or_report_unrelated_serial_port(self):
+        meter = {'resource_name': 'USB0::0x1313::0x8073::SN789::INSTR',
+                 'model_name': 'PM100USB', 'serial_number': 'SN789',
+                 'manufacturer': 'Thorlabs', 'available': 0}
+        serial_port = {'resource_name': 'ASRL4::INSTR', 'model_name': 'ASRL4::INSTR',
+                       'serial_number': '', 'manufacturer': '', 'available': 1,
+                       'init_status': -1073807360}
+        for prefix in ('TLPM_', 'TLPMX_'):
+            with self.subTest(prefix=prefix):
+                lib = FakeLpmLib(prefix, [meter, serial_port])
+                result = probe_thorlabs_dll_inprocess(self.dll, loader=lambda path: lib)
+                self.assertIsNone(result['error'])
+                self.assertEqual(lib.calls.count('init'), 1)
+                self.assertEqual([item['model_name'] for item in result['devices']], ['PM100USB'])
+                self.assertTrue(result['devices'][0]['available'])
+                self.assertEqual(len(lib.close_sessions), 1)
+
+    def test_session_open_skips_raw_serial_and_keeps_first_successful_handle(self):
+        lib = FakeLpmLib('TLPM_', [
+            {'resource_name': 'ASRL4::INSTR', 'model_name': 'ASRL4::INSTR',
+             'serial_number': '', 'manufacturer': '', 'available': 1},
+            {'resource_name': 'USB0::PM100USB', 'model_name': 'PM100USB',
+             'serial_number': 'SN789', 'manufacturer': 'Thorlabs', 'available': 0},
+        ])
+        funcs = em._session_resolve_funcs(lib, 'TLPM_')
+        session = ctypes.c_uint32(0)
+        response, opened = em._session_open(funcs, {}, session, 'TLPM_')
+        self.assertTrue(opened, response)
+        self.assertEqual(response['data']['resource_name'], 'USB0::PM100USB')
+        self.assertEqual(response['data']['model_name'], 'PM100USB')
+        self.assertEqual(response['data']['serial_number'], 'SN789')
+        self.assertEqual(lib.calls.count('init'), 1)
+        self.assertEqual(lib.close_sessions, [])
+        self.assertEqual(session.value, 12345)
+
+    def test_session_wire_ids_close_and_reopen(self):
+        lib = FakeLpmLib('TLPMX_', [{
+            'resource_name': 'USB0::PM100USB', 'model_name': 'PM100USB',
+            'serial_number': 'SN789', 'manufacturer': 'Thorlabs', 'available': 0,
+        }])
+        commands = ['open', 'status', 'open', 'close', 'status', 'open']
+        stdin = io.StringIO('\n'.join(json.dumps({'id': str(index), 'cmd': command})
+                                      for index, command in enumerate(commands)))
+        stdout = io.StringIO()
+        loader = 'WinDLL' if sys.platform == 'win32' else 'CDLL'
+        with patch.object(em.ctypes, loader, return_value=lib), \
+                patch.object(em.sys, 'stdin', stdin), patch.object(em.sys, 'stdout', stdout):
+            em.run_session_self(self.dll)
+        responses = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        self.assertEqual([item['id'] for item in responses], [str(i) for i in range(len(commands))])
+        self.assertTrue(all(item['ok'] for item in responses))
+        self.assertTrue(responses[1]['data']['connected'])
+        self.assertFalse(responses[4]['data']['connected'])
+        self.assertEqual(lib.calls.count('init'), 2)
+        self.assertEqual(len(lib.close_sessions), 2)
+        self.assertEqual(lib.sensor_channels, [(1,), (1,)])
 
     def test_zero_available_with_busy_init_stays_unavailable(self):
         lib = FakeLpmLib('TLPMX_', [{
@@ -813,6 +875,22 @@ class ProbeStateTests(unittest.TestCase):
         self.assertIn('rsrc_info_available=False', joined)
         self.assertIn('init_status_hex=0xBFFF0072', joined)
 
+    def test_resource_lost_message_is_not_reported_as_busy(self):
+        device = {
+            'resource_name': 'USB0::PM100USB', 'model_name': 'PM100USB',
+            'serial_number': 'SN999', 'available': False, 'in_use_by_other': False,
+            'rsrc_info_available': False, 'init_status': -1073807343,
+            'init_status_hex': '0xBFFF0011',
+        }
+        evidence = probe_thorlabs_energymeter(
+            config={'dll_path': str(self.x64)},
+            runner=self.runner_returning({'error': None, 'devices': [device]}))
+        self.assertEqual(evidence['state'], 'warning')
+        self.assertFalse(evidence['ready'])
+        self.assertIn('资源已不可见', evidence['summary'])
+        self.assertIn('init', '\n'.join(evidence['evidence']))
+        self.assertNotIn('被其他程序占用', evidence['summary'])
+
 
 class BridgeExeTests(unittest.TestCase):
     def test_bridge_exe_exists_and_is_x86(self):
@@ -1022,6 +1100,19 @@ class EnergyMeterManagerTests(unittest.TestCase):
         self.assertFalse(status['paused'])
         self.assertTrue(any(cmd == 'close' for cmd, _ in client.calls))
 
+    def test_failed_open_is_closed_and_retry_clears_the_old_error(self):
+        busy = MagicMock()
+        busy.request.side_effect = em.EnergyMeterError('init PM100USB：资源正被占用（0xBFFF0072）')
+        released = em.MockEnergyMeterClient()
+        manager = em.EnergyMeterManager(client_factory=MagicMock(side_effect=[busy, released]))
+        self.addCleanup(manager.stop)
+        with self.assertRaisesRegex(em.EnergyMeterError, '0xBFFF0072'):
+            manager.start()
+        busy.close.assert_called_once()
+        self.assertFalse(manager.status()['connected'])
+        self.assertTrue(manager.start()['connected'])
+        self.assertIsNone(manager.status()['last_error'])
+
     def test_subscribe_sse_and_shutdown_sentinel(self):
         manager, client = self._manager(pulses=[1.0, 2.0])
         q = manager.subscribe()
@@ -1160,6 +1251,43 @@ class EnergymeterHttpTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as ctx:
             urlopen(request, timeout=10)
         self.assertEqual(ctx.exception.code, 401)
+
+    def test_workbench_recheck_and_connection_with_legacy_probe_payloads(self):
+        from simlibs_ui import runtime_diagnostics as rd
+
+        dll = Path(self._tmp.name) / 'TLPM_32.dll'
+        make_pe_file(dll, em.PE_MACHINE_X86)
+        meter = {'resource_name': 'USB0::PM100USB', 'model_name': 'PM100USB',
+                 'serial_number': 'LEGACY-SN', 'sensor_name': 'ES220C',
+                 'is_energy_sensor': True, 'available': True}
+        stage = MagicMock()
+        old_device_lists = [[], [{**meter, 'available': False, 'in_use_by_other': True}], [meter], [meter]]
+        results = [{'ok': True, 'error': None, 'devices': devices} for devices in old_device_lists]
+
+        def recheck():
+            status, report = self.request('GET', '/api/diagnostics?recheck=1')
+            self.assertEqual(status, 200)
+            return report['experiment']['energymeter']
+
+        with patch.object(self.module, 'STAGE_MANAGER', stage), \
+                patch.object(rd, 'stage_evidence', return_value={'state': 'ok'}), \
+                patch.object(rd, 'spectrometer_evidence', return_value={'state': 'ok'}), \
+                patch.object(rd, 'dependency_evidence', return_value={'state': 'ok'}), \
+                patch.object(em, 'ENERGYMETER_CONFIG', MagicMock(get_config=lambda: {'dll_path': str(dll)})), \
+                patch.object(em, 'ENERGYMETER_MANAGER', self.mgr), \
+                patch.object(em, 'run_thorlabs_probe_subprocess', side_effect=results) as probe:
+            self.assertEqual(recheck()['state'], 'error')
+            self.assertEqual(recheck()['state'], 'warning')
+            self.assertTrue(recheck()['ready'])
+            _, connected = self.request('POST', '/api/experiment/energymeter/start', {})
+            self.assertTrue(connected['connected'])
+            self.assertTrue(recheck()['ready'])
+            self.assertEqual(probe.call_count, 3)
+            _, stopped = self.request('POST', '/api/experiment/energymeter/stop', {})
+            self.assertFalse(stopped['connected'])
+            self.assertTrue(recheck()['ready'])
+            self.assertEqual(probe.call_count, 4)
+        stage.auto_init_if_ready.assert_called_with(force_retry=True)
 
 
 if __name__ == '__main__':

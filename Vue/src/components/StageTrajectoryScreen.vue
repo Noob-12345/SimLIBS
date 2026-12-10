@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { buildArrowPath, computeScreenGeometry, SCREEN_VIEW_BOX } from '../lib/stageTrajectory'
+import { buildArrowPath, computeScreenGeometry, SCREEN_VIEW_BOX, SCREEN_VB_W, SCREEN_VB_H } from '../lib/stageTrajectory'
 
 const props = defineProps<{
   points: Array<[number, number]>
@@ -87,26 +87,26 @@ const boundsRect = computed(() => {
 const hasTrajectory = computed(() => geom.value.mapped.length > 1)
 
 const boundsLabelMinText = computed(() => props.boundsLabelMin || '0, 0')
-// ---- 滚轮缩放：指针为锚点，兼容 preserveAspectRatio 留白 ----
-const VB_W = 1000
-const VB_H = 560
+// ---- 视图缩放与平移：指针为锚点，兼容 preserveAspectRatio 留白 ----
 const MIN_ZOOM = 1
 const MAX_ZOOM = 8
 const zoom = ref(1)
 const panX = ref(0)
 const panY = ref(0)
+const isPanning = ref(false)
+let panStart: { x: number; y: number; panX: number; panY: number } | null = null
 
 const contentTransform = computed(() =>
   `translate(${panX.value.toFixed(2)} ${panY.value.toFixed(2)}) scale(${zoom.value.toFixed(4)})`)
 
-function pointerToViewBox(event: WheelEvent): { x: number; y: number } | null {
+function pointerToViewBox(event: MouseEvent): { x: number; y: number } | null {
   const svg = event.currentTarget as SVGSVGElement | null
   if (!svg) return null
   const rect = svg.getBoundingClientRect()
   if (rect.width <= 0 || rect.height <= 0) return null
-  const fitted = Math.min(rect.width / VB_W, rect.height / VB_H)
-  const offsetX = (rect.width - VB_W * fitted) / 2
-  const offsetY = (rect.height - VB_H * fitted) / 2
+  const fitted = Math.min(rect.width / SCREEN_VB_W, rect.height / SCREEN_VB_H)
+  const offsetX = (rect.width - SCREEN_VB_W * fitted) / 2
+  const offsetY = (rect.height - SCREEN_VB_H * fitted) / 2
   return {
     x: (event.clientX - rect.left - offsetX) / fitted,
     y: (event.clientY - rect.top - offsetY) / fitted,
@@ -132,12 +132,43 @@ function onWheel(event: WheelEvent) {
   zoom.value = next
   event.preventDefault()
 }
+
+function startPan(event: PointerEvent) {
+  if (event.button !== 1 || event.pointerType !== 'mouse') return
+  const start = pointerToViewBox(event)
+  if (!start) return
+  event.preventDefault()
+  panStart = { x: start.x, y: start.y, panX: panX.value, panY: panY.value }
+  isPanning.value = true
+  const svg = event.currentTarget as SVGSVGElement
+  try { svg.setPointerCapture(event.pointerId) } catch { /* capture is best effort */ }
+}
+
+function onPointerMove(event: PointerEvent) {
+  if (!panStart) return
+  const current = pointerToViewBox(event)
+  if (!current) return
+  panX.value = panStart.panX + (current.x - panStart.x)
+  panY.value = panStart.panY + (current.y - panStart.y)
+}
+
+function endPan() {
+  panStart = null
+  isPanning.value = false
+}
+
+function onMouseDown(event: MouseEvent) {
+  // 阻止图内中键触发浏览器自动滚动；其他按键保持原有行为。
+  if (event.button === 1) event.preventDefault()
+}
 </script>
 
 
 <template>
-  <div class="console-screen stage-trajectory-screen" :class="{ 'is-moving': isMoving, 'is-compact': compact }">
-    <svg class="screen-art" :viewBox="SCREEN_VIEW_BOX" preserveAspectRatio="xMidYMid meet" aria-hidden="true" @wheel="onWheel" @dblclick="resetView">
+    <div class="console-screen stage-trajectory-screen" :class="{ 'is-moving': isMoving, 'is-compact': compact, 'is-panning': isPanning }">
+    <svg class="screen-art" :viewBox="SCREEN_VIEW_BOX" preserveAspectRatio="xMidYMid meet" aria-hidden="true"
+      @wheel="onWheel" @dblclick="resetView" @pointerdown="startPan" @pointermove="onPointerMove"
+      @pointerup="endPan" @pointercancel="endPan" @lostpointercapture="endPan" @mousedown="onMouseDown">
       <g :transform="contentTransform">
       <g v-if="boundsRect" class="bounds" :class="{ 'is-out-of-range': boundsViolation }">
         <rect :x="boundsRect.x" :y="boundsRect.y" :width="boundsRect.w" :height="boundsRect.h" />
@@ -196,7 +227,8 @@ function onWheel(event: WheelEvent) {
   opacity: .6;
   pointer-events: none;
 }
-.screen-art { position: relative; z-index: 1; display: block; width: 100%; height: 100% }
+.screen-art { position: relative; z-index: 1; display: block; width: 100%; height: 100%; cursor: grab; user-select: none }
+.stage-trajectory-screen.is-panning .screen-art { cursor: grabbing }
 .trace {
   fill: none;
   stroke: #d97706;
