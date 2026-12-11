@@ -1305,8 +1305,6 @@ class EnergyMeterManager:
                 params['wavelength_nm'] = wavelength_nm
             if range_value is not None:
                 params['range_value'] = range_value
-            elif was_connected and self.range_value not in (None, 'auto') and self.range_value != hw.get('range_current'):
-                params['range_value'] = self.range_value
             # 显式阈值优先；仅首次开始时设备支持阈值则用默认 10% 下发（状态待读回确认）
             if trigger_threshold is not None:
                 params['trigger_threshold'] = trigger_threshold

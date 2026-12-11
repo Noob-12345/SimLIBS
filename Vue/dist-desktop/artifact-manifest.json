@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-11T06:29:47.331Z",
+  "collectedAt": "2026-12-11T06:42:15.629Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -12,14 +12,14 @@
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
       "bytes": 5298176,
-      "sha256": "a7870c42a6fad940e86ecd9ce28d2cd71aecf40fca1249cddca9c1754bd87c15"
+      "sha256": "619e3716dbcb489bce5a9939a686ca60780f9cd93a5db0186c9a72bafe86ba6e"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6221877,
-      "sha256": "17eff1118c20ab49f7746035e8387701a1cd758e1b6defe42f2b08071ab7c2c0"
+      "bytes": 6221977,
+      "sha256": "68552e9e1e2b951a0bca80435b7ce4a5f4253a79c328eafe40861dda5c6dff5e"
     },
     {
       "kind": "python-backend-resource",
@@ -102,8 +102,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_energymeter.py",
-      "bytes": 91827,
-      "sha256": "c8169944dafe9f79dfbf0b710cb5be18d8562ff642078609b557f4aa0de136ab"
+      "bytes": 91645,
+      "sha256": "0c69919429a1d7e47c3a64278022af9ace9ac1a1df75e1a1fc9251ea68e5421d"
     },
     {
       "kind": "python-backend-resource",
