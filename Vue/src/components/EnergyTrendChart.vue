@@ -9,8 +9,6 @@ const props = defineProps<{
   points: EnergyTrendPoint[]
   unitLabel: string
   fullScale: number | null
-  // 未取得已确认数字量程（自动量程）时为 true，自动尺度随新峰变化不打断缩放查看。
-  autoScale?: boolean
   axisLabel?: string
 }>()
 
@@ -22,6 +20,8 @@ let renderToken = 0
 interface EnergyView { t0: number; t1: number }
 const view = ref<EnergyView | null>(null)
 const MIN_SPAN_SECONDS = 0.02
+// 图表只消费最近 300 个采样；更早的点被新样本挤掉。
+const MAX_POINTS = 300
 
 interface ChartPoint { seconds: number; value: number; phase?: string }
 interface ChartGeometry {
@@ -41,7 +41,8 @@ function getChartGeometry(): ChartGeometry | null {
   const points = props.points
     .map(point => ({ seconds: timestampToSeconds(point.timestamp), value: point.value, phase: point.phase }))
     .filter(point => Number.isFinite(point.seconds) && point.seconds > 0)
-    .sort((a, b) => a.seconds - b.seconds) as ChartPoint[]
+    .sort((a, b) => a.seconds - b.seconds)
+    .slice(-MAX_POINTS) as ChartPoint[]
   const values = points.map(point => point.value)
   const fallbackScale = values.length ? Math.max(...values) * 1.2 : 1
   const scale = niceScale(props.fullScale ?? fallbackScale)
@@ -125,6 +126,8 @@ function draw() {
   const geo = getChartGeometry()
   if (!geo) return
   if (!geo.points.length) view.value = null
+  // 缩放查看旧数据时，只有整个所看区间被新样本淘汰后才恢复实时跟随。
+  if (view.value && geo.points.length && view.value.t1 <= geo.points[0].seconds) view.value = null
   const rect = canvas.getBoundingClientRect()
   const dpr = window.devicePixelRatio || 1
   canvas.width = Math.max(1, Math.round(rect.width * dpr))
@@ -158,7 +161,8 @@ function draw() {
   ctx.textAlign = 'center'
   ctx.textBaseline = 'top'
   // 默认全图标整秒；深度放大在窗内标真实亚秒。网格 x 直接用真实坐标，标签单独钳位。
-  const maxTicks = Math.max(2, Math.floor(plotW / 90))
+  // 极窄绘图区减少刻度，避免标签挤压。
+  const maxTicks = Math.max(2, plotW < 150 ? 2 : Math.floor(plotW / 90))
   const windowSpan = t1 - t0
   // 默认全图从第一个整秒开始；不足一秒时在窗内使用真实亚秒循环。
   const tickStep = windowSpan >= 1 ? Math.max(1, Math.ceil(windowSpan / maxTicks)) : windowSpan / maxTicks
@@ -187,7 +191,7 @@ function draw() {
     ctx.fillStyle = '#6d7280'
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
-    ctx.fillText('等待开始监控 · 横轴为真实时间（秒），纵轴满刻度使用设备应答量程', padLeft + plotW / 2, padTop + plotH / 2)
+    ctx.fillText('等待开始监控', padLeft + plotW / 2, padTop + plotH / 2)
     return
   }
 
@@ -221,8 +225,8 @@ function render() {
   requestAnimationFrame(() => { if (token === renderToken) draw() })
 }
 
-// 单一 watch 源：单位、量程模式以及真实量程任一变化都复位；自动尺度随新峰变化不在此列。
-watch(() => [props.unitLabel, props.autoScale, props.autoScale ? undefined : props.fullScale], () => {
+// 单位或真实量程变化时复位视图；自动尺度随新峰变化不在此列。
+watch(() => [props.unitLabel, props.fullScale], () => {
   view.value = null
   render()
 })

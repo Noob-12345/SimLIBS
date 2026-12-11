@@ -3,11 +3,13 @@ import { page } from './workbench'
 import type { Page } from './model'
 
 const STORAGE_KEY = 'simlibs.onboarding.completed.v1'
+const SHOWN_KEY = 'simlibs.onboarding.shown.v1'
 
 export interface OnboardingState {
   open: boolean
   step: number
   completed: boolean
+  shown: boolean
   activeTarget: string | null
 }
 
@@ -15,6 +17,7 @@ export const onboarding = reactive<OnboardingState>({
   open: false,
   step: 0,
   completed: (() => { try { return localStorage.getItem(STORAGE_KEY) === 'true' } catch { return false } })(),
+  shown: (() => { try { return localStorage.getItem(SHOWN_KEY) === 'true' } catch { return false } })(),
   activeTarget: null,
 })
 
@@ -99,9 +102,14 @@ const STEP_COUNT = ONBOARDING_STEPS.length
 let savedPage: Page | null = null
 
 export function maybeStartOnboardingOnFirstLaunch() {
-  if (onboarding.completed) return
+  if (onboarding.completed || onboarding.shown || onboarding.open) return
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
+      if (onboarding.completed || onboarding.shown || onboarding.open) return
+      try {
+        localStorage.setItem(SHOWN_KEY, 'true')
+        onboarding.shown = true
+      } catch { /* ignore */ }
       startOnboarding()
     })
   })

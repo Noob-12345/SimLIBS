@@ -53,6 +53,7 @@ from simlibs_ui.experiment_watch import HotFolderWatcher, WatchError, WATCH_CLOS
 HOT_FOLDER_WATCHER = HotFolderWatcher(SPECTRUM_BROWSER)
 from simlibs_ui.experiment_spectrometer import (
     SPECTROMETER_CONFIG, SPECTROMETER_MANAGER, SPECTROMETER_CLOSE_SENTINEL, SpectrometerError,
+    enumerate_avantes_devices,
 )
 from simlibs_ui.experiment_andor import (
     ANDOR_CONFIG, ANDOR_MANAGER, AndorError, probe_andor_sdk,
@@ -71,6 +72,49 @@ EXPERIMENT_COORDINATOR = ExperimentCoordinator(
     energymeter_manager=ENERGYMETER_MANAGER,
     watch_manager=HOT_FOLDER_WATCHER,
 )
+
+def _andor_device_entries():
+    """把 Andor probe cameras 映射成前端设备列表项；无相机或探测失败时抛异常。"""
+    probe = probe_andor_sdk()
+    if not probe.get('ok'):
+        raise RuntimeError(probe.get('error') or 'Andor SDK 探测失败')
+    cameras = probe.get('cameras') or []
+    try:
+        active_serial = str(ANDOR_MANAGER.status().get('serial_number') or '')
+    except Exception:
+        active_serial = ''
+    entries = []
+    for camera in cameras:
+        serial = str(camera.get('serial_number') or '').strip()
+        if not serial and camera.get('id') is not None:
+            serial = 'ANDOR-%s' % camera.get('id')
+        if not serial:
+            continue
+        entries.append({
+            'id': 'andor-' + serial,
+            'driver': 'andor',
+            'model': str(camera.get('model') or camera.get('name') or 'Andor'),
+            'serial_number': serial,
+            'available': bool(camera.get('available', True)),
+            'in_use_by_session': bool(active_serial and serial == active_serial),
+        })
+    return entries
+
+
+def _experiment_spectrometer_devices():
+    """GET /api/experiment/spectrometers：聚合 Avantes 与 Andor 设备列表。"""
+    devices = []
+    errors = {}
+    try:
+        devices.extend(enumerate_avantes_devices())
+    except Exception as exc:
+        errors['avantes'] = str(exc)
+    try:
+        devices.extend(_andor_device_entries())
+    except Exception as exc:
+        errors['andor'] = str(exc)
+    return {'devices': devices, 'errors': errors}
+
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -179,6 +223,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(SPECTROMETER_CONFIG.get_config())
             elif parts == ['api', 'experiment', 'spectrometer', 'status']:
                 self._json(SPECTROMETER_MANAGER.status())
+            elif parts == ['api', 'experiment', 'spectrometers']:
+                self._json(_experiment_spectrometer_devices())
             elif parts == ['api', 'experiment', 'spectrometer', 'latest']:
                 latest = SPECTROMETER_MANAGER.read_latest()
                 self._json(latest if latest is not None else {'ready': False})
@@ -191,6 +237,8 @@ class Handler(BaseHTTPRequestHandler):
             elif parts == ['api', 'experiment', 'andor', 'status']:
                 self._json(ANDOR_MANAGER.status())
             elif parts == ['api', 'experiment', 'andor', 'probe']:
+                self._json(probe_andor_sdk())
+            elif parts == ['api', 'experiment', 'andor', 'detect']:
                 self._json(probe_andor_sdk())
             elif parts == ['api', 'experiment', 'andor', 'latest']:
                 latest = ANDOR_MANAGER.read_latest()
@@ -440,7 +488,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(SPECTROMETER_CONFIG.set_dll_path(dll_path))
         elif parts == ['api', 'experiment', 'spectrometer', 'connect']:
             try:
-                self._json(SPECTROMETER_MANAGER.connect())
+                serial_number = body.get('serial_number')
+                if serial_number is not None and not isinstance(serial_number, str):
+                    raise ApiError(400, 'serial_number 必须为字符串或 null', 'validation')
+                self._json(SPECTROMETER_MANAGER.connect(
+                    serial_number=(serial_number or '').strip() or None))
             except SpectrometerError as exc:
                 raise ApiError(400, str(exc), 'validation')
         elif parts == ['api', 'experiment', 'spectrometer', 'measure']:
@@ -499,7 +551,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(ANDOR_CONFIG.get_config())
         elif parts == ['api', 'experiment', 'andor', 'connect']:
             try:
-                self._json(ANDOR_MANAGER.connect())
+                serial_number = body.get('serial_number')
+                if serial_number is not None and not isinstance(serial_number, str):
+                    raise ApiError(400, 'serial_number 必须为字符串或 null', 'validation')
+                self._json(ANDOR_MANAGER.connect(
+                    serial_number=(serial_number or '').strip() or None))
             except AndorError as exc:
                 raise ApiError(400, str(exc), 'validation')
         elif parts == ['api', 'experiment', 'andor', 'measure']:

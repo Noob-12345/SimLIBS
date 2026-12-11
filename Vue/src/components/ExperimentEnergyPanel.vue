@@ -91,16 +91,6 @@ const chartFullScale = computed(() => {
   return convertedMax && convertedMax > 0 ? convertedMax : 1
 })
 const chartAxisLabel = computed(() => energyState.mode === 'power' ? '功率' : '能量')
-// 未取得已确认数字量程时为 true，图表据此保持自动缩放查看。
-const chartAutoScale = computed(() => {
-  const rawRange = energyState.rangeValue
-  if (typeof rawRange === 'number' && rawRange > 0) {
-    const converted = toDisplayUnit(rawRange)
-    if (converted != null && converted > 0) return false
-  }
-  return true
-})
-
 // Resolution：Low/Medium/High 统一控制主读数与统计的显示位数，并持久化兼容旧值。
 function onResolutionChange() {
   persistDisplayDigits(digitsForResolution(energyDraft.resolution))
@@ -203,17 +193,6 @@ const resolutionOptions = [
 
 // 触发阈值
 const triggerSupported = computed(() => presets.value?.trigger_supported ?? energyState.mode === 'energy')
-const triggerRangeHint = computed(() => {
-  if (!presets.value || !triggerSupported.value) return ''
-  return `${presets.value.trigger_min ?? 1}–${presets.value.trigger_max ?? 99}%`
-})
-const wavelengthHint = computed(() => {
-  if (!presets.value) return ''
-  const min = presets.value.wavelength_min_nm
-  const max = presets.value.wavelength_max_nm
-  if (min != null && max != null) return `范围 ${min}–${max} nm`
-  return ''
-})
 
 // 自由输入校验：超出探头波长范围时拒绝下发并提示
 const wavelengthError = ref('')
@@ -241,11 +220,27 @@ function parseNumber(raw: string): number | null {
   const n = Number(trimmed)
   return Number.isFinite(n) ? n : null
 }
+
+// 采集时间面板以秒输入；本地 ref 保留原文，内部仍保持 REST/energyDraft 的毫秒字段。
+const avgTimeSecondsText = ref('')
+const avgTimeSecondsPlaceholder = computed(() => {
+  const ms = energyState.avgTimeMs
+  return ms != null && ms > 0 ? String(ms / 1000) : '10 s'
+})
+// 秒输入同步毫秒草稿，使一键采集与独立启采使用同一份参数；无效或空则清空。
+watch(avgTimeSecondsText, seconds => {
+  const s = parseNumber(seconds.trim())
+  energyDraft.avgTimeMs = s == null ? '' : String(Math.round(s * 1000))
+})
 function parseThreshold(raw: string): number | null {
   const cleaned = raw.replace('%', '').trim()
   if (cleaned === '') return null
   const n = Number(cleaned)
-  return Number.isFinite(n) && n > 0 && n <= 100 ? n : null
+  const min = presets.value?.trigger_min
+  const max = presets.value?.trigger_max
+  const lower = typeof min === 'number' && min > 0 ? min : 0
+  const upper = typeof max === 'number' && max > 0 ? max : 100
+  return Number.isFinite(n) && n >= lower && n <= upper ? n : null
 }
 function wavelengthInRange(wl: number | null): boolean {
   if (wl == null) return true
@@ -261,10 +256,16 @@ function validateEnergyDraft(): string {
     if (!rv || rv <= 0) return '量程需为正数'
   }
   const tl = parseThreshold(energyDraft.threshold)
-  if (triggerSupported.value && !tl) return '触发阈值需为 1–100%'
-  if (energyDraft.avgTimeMs.trim() !== '') {
-    const at = parseNumber(energyDraft.avgTimeMs)
-    if (!at || at <= 0) return '采集时间需为正数'
+  if (triggerSupported.value && tl == null) {
+    const min = presets.value?.trigger_min
+    const max = presets.value?.trigger_max
+    const lower = typeof min === 'number' && min > 0 ? min : 0
+    const upper = typeof max === 'number' && max > 0 ? max : 100
+    return '触发阈值需为 ' + lower + '–' + upper + '%'
+  }
+  if (avgTimeSecondsText.value.trim() !== '') {
+    const at = parseNumber(avgTimeSecondsText.value)
+    if (!at || at <= 0) return '采集时间需为正数（秒）'
   }
   if (energyDraft.avgCount.trim() !== '') {
     const ac = parseNumber(energyDraft.avgCount)
@@ -290,8 +291,8 @@ async function pushThreshold() {
 }
 async function pushAvg() {
   const params: { avg_time_ms?: number; avg_count?: number } = {}
-  const at = parseNumber(energyDraft.avgTimeMs)
-  if (at != null && at > 0) params.avg_time_ms = at
+  const atSeconds = parseNumber(avgTimeSecondsText.value)
+  if (atSeconds != null && atSeconds > 0) params.avg_time_ms = Math.round(atSeconds * 1000)
   const ac = parseNumber(energyDraft.avgCount)
   if (ac != null && ac > 0) params.avg_count = Math.floor(ac)
   if (params.avg_time_ms == null && params.avg_count == null) return
@@ -309,7 +310,21 @@ function onWavelengthBlur() {
   if (energyState.connected) void pushWavelength()
 }
 function onRangeChange() { if (energyState.connected) void pushRange() }
-function onThresholdBlur() { if (energyState.connected) void pushThreshold() }
+// 有效数字统一补 %；断开时也正规化，探头范围仍由启动校验把关。
+function normalizeThresholdInput() {
+  const raw = energyDraft.threshold.trim()
+  if (raw === '') return
+  const n = parseNumber(raw.replace('%', ''))
+  const min = presets.value?.trigger_min
+  const max = presets.value?.trigger_max
+  const lower = typeof min === 'number' && min > 0 ? min : 0
+  const upper = typeof max === 'number' && max > 0 ? max : 100
+  if (n != null && n >= lower && n <= upper) energyDraft.threshold = n + '%'
+}
+function onThresholdBlur() {
+  normalizeThresholdInput()
+  if (energyState.connected) void pushThreshold()
+}
 function onAvgTimeBlur() { if (energyState.connected) void pushAvg() }
 function onAvgCountBlur() { if (energyState.connected) void pushAvg() }
 
@@ -326,8 +341,8 @@ async function onStart() {
   }
   const tl = parseThreshold(energyDraft.threshold)
   if (tl != null && triggerSupported.value) options.trigger_threshold = tl
-  const at = parseNumber(energyDraft.avgTimeMs)
-  if (at != null && at > 0) options.avg_time_ms = at
+  const atSeconds = parseNumber(avgTimeSecondsText.value)
+  if (atSeconds != null && atSeconds > 0) options.avg_time_ms = Math.round(atSeconds * 1000)
   const ac = parseNumber(energyDraft.avgCount)
   if (ac != null && ac > 0) options.avg_count = Math.floor(ac)
   options.resolution = energyDraft.resolution
@@ -339,7 +354,13 @@ async function onPause() { await pauseEnergyMonitor() }
 async function onStop() { await stopEnergyMonitor() }
 async function onClear() { await clearEnergyStats() }
 
-onMounted(() => { void ensureEnergyConnected() })
+onMounted(() => {
+  if (!avgTimeSecondsText.value) {
+    const ms = parseNumber(energyDraft.avgTimeMs)
+    if (ms != null && ms > 0) avgTimeSecondsText.value = String(ms / 1000)
+  }
+  void ensureEnergyConnected()
+})
 onBeforeUnmount(() => { disposeEnergyStream() })
 </script>
 
@@ -370,10 +391,9 @@ onBeforeUnmount(() => { disposeEnergyStream() })
       <div class="energy-chart-card">
         <div class="energy-chart-head">
           <strong>实时能量趋势</strong>
-          <span>{{ chartAxisLabel }} · 满刻度 {{ chartFullScale.toFixed(chartFullScale >= 100 ? 0 : 1) }} {{ energyState.displayUnit }} · 横轴真实时间</span>
         </div>
         <div class="energy-chart-wrap">
-          <EnergyTrendChart :points="chartPoints" :unit-label="energyState.displayUnit" :full-scale="chartFullScale" :auto-scale="chartAutoScale" :axis-label="chartAxisLabel" />
+          <EnergyTrendChart :points="chartPoints" :unit-label="energyState.displayUnit" :full-scale="chartFullScale" :axis-label="chartAxisLabel" />
         </div>
       </div>
 
@@ -421,25 +441,17 @@ onBeforeUnmount(() => { disposeEnergyStream() })
           <label class="ctl" :class="{ disabled: !triggerSupported }">触发阈值
             <input v-model="energyDraft.threshold" type="text" aria-label="触发阈值" :disabled="!triggerSupported" @blur="onThresholdBlur" @keyup.enter="onThresholdBlur" />
           </label>
-          <label class="ctl">采集时间 (ms)
-            <input v-model="energyDraft.avgTimeMs" type="text" inputmode="decimal" list="avgtime-options" aria-label="采集时间" :placeholder="energyState.avgTimeMs != null ? String(energyState.avgTimeMs) : '沿用硬件默认'" @blur="onAvgTimeBlur" @keyup.enter="onAvgTimeBlur" />
+          <label class="ctl">采集时间 (s)
+            <input v-model="avgTimeSecondsText" type="text" inputmode="decimal" list="avgtime-options" aria-label="采集时间（秒）" :placeholder="avgTimeSecondsPlaceholder" @blur="onAvgTimeBlur" @keyup.enter="onAvgTimeBlur" />
             <datalist id="avgtime-options">
-              <option v-for="v in [1, 10, 50, 100, 500, 1000]" :key="v" :value="v">{{ v }} ms</option>
+              <option v-for="v in [10, 30, 60]" :key="v" :value="v">{{ v }} s</option>
             </datalist>
           </label>
           <label class="ctl">平均次数
             <input v-model="energyDraft.avgCount" type="text" inputmode="numeric" aria-label="平均次数" @blur="onAvgCountBlur" @keyup.enter="onAvgCountBlur" />
           </label>
         </div>
-        <div class="energy-hint-line">
-          <span v-if="wavelengthError" class="hint-error">{{ wavelengthError }}</span>
-          <span v-else-if="wavelengthHint">{{ wavelengthHint }}</span>
-          <span v-if="wavelengthHint && triggerRangeHint"> · </span>
-          <span v-if="triggerRangeHint && triggerSupported">阈值范围 {{ triggerRangeHint }}</span>
-          <span v-if="triggerRangeHint && !triggerSupported">当前探头不支持触发阈值</span>
-          <span v-if="triggerRangeHint"> · </span>
-          <span>平均 1 = 逐脉冲 / &gt;1 = 多发平均</span>
-        </div>
+        <p v-if="wavelengthError" class="energy-hint-line hint-error">{{ wavelengthError }}</p>
       </div>
     </div>
   </section>
@@ -507,5 +519,20 @@ onBeforeUnmount(() => { disposeEnergyStream() })
   .energy-body.is-standalone .energy-side { grid-area: controls }
   .energy-body.is-standalone .energy-chart-card { grid-area: chart }
   .energy-fields { grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)) }
+}
+/* 极窄容器：卡片与图表平铺项允许收缩，统计按可用宽度取列数，其余文字可换行。 */
+@container energy-panel (max-width: 420px) {
+  .energy-body.is-horizontal, .energy-body.is-standalone { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: 'chart' 'controls'; min-width: 0 }
+  .energy-body.is-standalone .energy-side { grid-area: controls }
+  .energy-body.is-standalone .energy-chart-card { grid-area: chart }
+  .energy-chart-card, .energy-chart-wrap, .energy-side { min-width: 0 }
+  .energy-chart-wrap { min-height: 180px }
+  .energy-title { flex-wrap: wrap }
+  .energy-title h3 { white-space: normal }
+  .energy-chart-head strong { white-space: normal }
+  .energy-stats { grid-template-columns: repeat(auto-fit, minmax(68px, 1fr)) }
+  .energy-buttons { grid-template-columns: repeat(auto-fit, minmax(88px, 1fr)) }
+  .energy-fields { grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)) }
+  .energy-hint-line { flex-wrap: wrap; white-space: normal }
 }
 </style>

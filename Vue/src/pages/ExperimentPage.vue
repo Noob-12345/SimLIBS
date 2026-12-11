@@ -15,6 +15,7 @@ import {
 import { checkRuntime, openRuntimeDiagnostics, recheckRuntime, runtime, service, type ExperimentDeviceDiagnostic } from '../lib/backend'
 import { coordinatorState, ensureCoordinatorConnected, startOneClickAcquisition, stopOneClickAcquisition, type OneClickStartPayload } from '../lib/experimentCoordinator'
 import { specMeasurePayload, specRunBlockedForStart, specState } from '../lib/experimentSpectrometer'
+import { probeSpectrometers, selectedDevice, spectrometerDevices, spectrometerSessionReady } from '../lib/spectrometerDevices'
 import { energyState, energyDraft } from '../lib/experimentEnergy'
 import { page } from '../lib/workbench'
 import { spectrumBrowserSource } from '../lib/workbench'
@@ -94,6 +95,13 @@ const spectrometerBadgeText = computed(() => {
   if (spectrometer.state === 'warning') return '光谱仪被占用'
   return '光谱仪未检出'
 })
+// 共用上方型号显示：探测中 / 未检测到 / 所选设备型号
+const spectrometerModelLabel = computed(() => {
+  if (spectrometerDevices.probing) return '检测中…'
+  if (spectrometerDevices.devices.length === 0) return '未检测到'
+  return selectedDevice.value?.model ?? '未检测到'
+})
+const spectrometerHasSelectableDevice = computed(() => spectrometerDevices.devices.some((d) => d.available))
 
 const energymeterBadgeText = computed(() => {
   const em = energymeterDiagnostic.value
@@ -214,6 +222,8 @@ const deviceCapsules = computed<DeviceCapsule[]>(() => [
 // 探测中（runtime.checking 且尚无报告）与「已检测可启动但尚未打开采集会话」均保持入口可达，不置灰。
 const stageUnavailable = computed(() => stageDiagnostic.value?.state === 'error')
 const spectrometerUnavailable = computed(() => {
+  // 统一枚举里有可选设备（含探测中）时，型号入口必须可达，沿用 Avantes 遮罩会锁死仅 Andor 或尚未选中的局面。
+  if (spectrometerHasSelectableDevice.value) return false
   const deviceState = spectrometerDiagnostic.value?.state
   return deviceState === 'error' || deviceState === 'warning'
 })
@@ -250,7 +260,7 @@ const workbenchDeviceIssues = computed<WorkbenchDeviceIssue[]>(() => {
 const workbenchProbing = computed(() => runtime.checking && !runtime.report)
 const workbenchNoReport = computed(() => !runtime.checking && !runtime.report)
 // 联合采集按所需设备（位移平台）的实际可用性判断：平台真正不可用时禁止开始。
-const oneClickStartBlocked = computed(() => stageUnavailable.value || specRunBlockedForStart())
+const oneClickStartBlocked = computed(() => stageUnavailable.value || specRunBlockedForStart() || spectrometerDevices.switching)
 
 // 遮罩关闭：仅本次页面会话有效；设备成功复联后清除，重新断开会再次提示
 const dismissedMasks = reactive(new Set<string>())
@@ -385,15 +395,25 @@ function onStartOneClick() {
     state.error = '量程输入无效，请选择自动或填写正数'
     return
   }
-  const thresholdValue = Number(energyDraft.threshold.replace('%', '').trim())
-  if (!Number.isFinite(thresholdValue) || thresholdValue <= 0 || thresholdValue > 100) {
-    state.error = '触发阈值需为 1–100%'
+  const triggerSupported = energyPresets?.trigger_supported ?? energyState.mode === 'energy'
+  const thresholdCleaned = energyDraft.threshold.replace('%', '').trim()
+  // 一键联合采集后端按 Avantes LIBS 实现；已选 Andor 时明确拒绝，避免落到默认设备。
+  if (selectedDevice.value?.driver === 'andor') {
+    state.error = '一键联合采集暂不支持已选 Andor 光谱仪，请改选 Avantes 或使用单设备采集'
+    return
+  }
+  const useSpectrometer = spectrometerSessionReady()
+  const useEnergymeter = energymeterDiagnostic.value?.state === 'ok'
+  const thresholdNumber = thresholdCleaned === '' ? null : Number(thresholdCleaned)
+  const triggerLower = typeof energyPresets?.trigger_min === 'number' && energyPresets.trigger_min > 0 ? energyPresets.trigger_min : 0
+  const triggerUpper = typeof energyPresets?.trigger_max === 'number' && energyPresets.trigger_max > 0 ? energyPresets.trigger_max : 100
+  const thresholdValid = thresholdNumber != null && Number.isFinite(thresholdNumber) && thresholdNumber >= triggerLower && thresholdNumber <= triggerUpper
+  if (useEnergymeter && triggerSupported && !thresholdValid) {
+    state.error = '触发阈值需为 ' + triggerLower + '–' + triggerUpper + '%'
     return
   }
   const avgTimeValue = positiveNumber(energyDraft.avgTimeMs)
   const avgCountValue = positiveNumber(energyDraft.avgCount)
-  const useSpectrometer = spectrometerDiagnostic.value?.state === 'ok'
-  const useEnergymeter = energymeterDiagnostic.value?.state === 'ok'
   if (!useSpectrometer && !useEnergymeter) { state.error = '一键采集需要至少一个可用设备（光谱仪或能量计），请先修复后再开始'; return }
   // 仅实际使用光谱仪时校验 specDraft；其他就绪失败用各自准确提示
   let specParams: OneClickStartPayload['spec_params'] | undefined
@@ -411,7 +431,7 @@ function onStartOneClick() {
     energy_params: {
       wavelength_nm: wl ?? undefined,
       range_value: rangeValue ?? undefined,
-      trigger_threshold: thresholdValue,
+      trigger_threshold: useEnergymeter && triggerSupported && thresholdValid ? thresholdNumber : undefined,
       mode: energyState.mode,
       avg_time_ms: avgTimeValue ?? undefined,
       avg_count: avgCountValue ?? undefined,
@@ -424,6 +444,7 @@ function onStopOneClick() { void stopOneClickAcquisition() }
 onMounted(() => {
   void ensureExperimentConnected().catch((e) => { state.error = e instanceof Error ? e.message : '连接失败' })
   void ensureCoordinatorConnected()
+  void probeSpectrometers()
   if (service.connected && !runtime.checkedAt && !runtime.checking) void checkRuntime(true).catch(() => {})
 })
 </script>
@@ -468,7 +489,7 @@ onMounted(() => {
         <button type="button" class="module-card" :class="spectrometerCardClass" :aria-label="'光谱仪：' + spectrometerCardLabel" @click="openModule('spectrometer')">
           <span class="module-card-main">
             <span class="module-card-head"><span class="module-dot" /><strong>光谱仪</strong></span>
-            <span class="module-sub">Avantes AvaSpec-ULS2048CL-EVO-RS</span>
+            <span class="module-sub">{{ spectrometerModelLabel }}</span>
             <span class="module-state" :class="{ 'is-bad': spectrometerCardState === 'error' }">{{ spectrometerCardLabel }}</span>
             <span class="module-summary">{{ spectrometerCardSummary }}</span>
             <span class="module-action" :class="{ 'is-error': spectrometerCardState === 'error' }">{{ spectrometerCardAction }}</span>
@@ -742,7 +763,7 @@ onMounted(() => {
       <div class="detail-shell">
         <div class="detail-topbar">
           <button type="button" class="btn sm" @click="backToHub"><AppIcon name="arrow" :size="14" />返回实验总览</button>
-          <h2>光谱仪（Avantes AvaSpec-ULS2048CL-EVO-RS）</h2>
+          <h2>光谱仪（{{ spectrometerModelLabel }}）</h2>
           <span v-if="spectrometerDiagnostic" class="experiment-tag spectrometer-tag" :class="spectrometerDiagnostic.state">{{ spectrometerBadgeText }}</span>
           <div class="detail-topbar-actions">
             <button type="button" class="btn sm primary" @click="openModule('workbench')"><AppIcon name="experiment" :size="14" />进入联合工作台</button>

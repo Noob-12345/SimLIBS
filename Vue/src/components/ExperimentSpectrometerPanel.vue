@@ -1,40 +1,31 @@
 ﻿<template>
   <section class="spec-panel" aria-label="光谱仪采集界面">
-    <div class="spec-driver-bar">
-      <label class="param">驱动器
-        <select v-model="driver" aria-label="驱动器">
-          <option value="avantes">Avantes</option>
-          <option value="andor">Andor</option>
-        </select>
-      </label>
-    </div>
     <header class="spec-head">
       <div class="spec-title">
         <h3>光谱仪</h3>
-        <span class="spec-model">Avantes AvaSpec-ULS2048CL-EVO-RS</span>
-        <span class="state-badge" :class="badgeClass">{{ badgeText }}{{ state === 'ok' && serial ? ' · SN: ' + serial : '' }}</span>
-        <span v-if="archTag" class="arch-tag">{{ archTag }}</span>
+        <select
+          v-if="showModelSelector"
+          class="spec-model-select"
+          :value="spectrometerDevices.selectedId"
+          :disabled="modelSelectDisabled"
+          aria-label="光谱仪型号"
+          @change="onDeviceChange"
+        >
+          <option value="" disabled>{{ spectrometerDevices.selectedId ? '选择光谱仪型号' : '请选择光谱仪型号' }}</option>
+          <option v-for="d in spectrometerDevices.devices" :key="d.id" :value="d.id">{{ d.model }} · {{ d.serial_number }}</option>
+        </select>
+        <span v-else class="spec-model">{{ modelDisplayText }}</span>
+        <span class="state-badge" :class="activeBadgeClass">{{ activeBadgeText }}</span>
+        <span v-if="activeArchTag" class="arch-tag">{{ activeArchTag }}</span>
       </div>
       <div class="spec-actions">
-        <button v-if="needsAttention" type="button" class="btn sm" :class="state === 'error' ? 'danger' : 'warn'" @click="emit('repair')">去修复</button>
-        <button type="button" class="btn sm ghost" @click="emit('recheck')">重新检测</button>
+        <button v-if="needsAttention && driver === 'avantes'" type="button" class="btn sm" :class="state === 'error' ? 'danger' : 'warn'" @click="emit('repair')">去修复</button>
+        <button type="button" class="btn sm ghost" :disabled="spectrometerDevices.probing" @click="onRecheck">重新检测</button>
         <button type="button" class="btn sm ghost" @click="emit('open-browser')">打开光谱浏览</button>
-        <button v-if="specState.connected && !specState.acquiring" type="button" class="btn sm ghost" :disabled="specState.busy" @click="disconnectSpec">释放设备</button>
+        <button v-if="activeState.connected && !activeState.acquiring" type="button" class="btn sm ghost" :disabled="activeState.busy" @click="onRelease">释放设备</button>
       </div>
     </header>
 
-    <header v-if="driver === 'andor'" class="spec-head">
-      <div class="spec-title">
-        <h3>光谱仪（Andor）</h3>
-        <span class="spec-model">{{ andorModelLabel }}</span>
-        <span class="state-badge" :class="andorBadgeClass">{{ andorBadgeText }}</span>
-        <span v-if="andorState.arch" class="arch-tag">{{ andorState.arch }}</span>
-      </div>
-      <div class="spec-actions">
-        <button type="button" class="btn sm" :disabled="andorState.busy" @click="andorDetect">重新检测</button>
-        <button v-if="andorState.connected && !andorState.acquiring" type="button" class="btn sm ghost" :disabled="andorState.busy" @click="andorDisconnect">释放设备</button>
-      </div>
-    </header>
 
     <div v-if="driver === 'andor'" class="spec-andor-detect">
       <div class="spec-andor-detect-row">
@@ -46,7 +37,7 @@
         <span v-for="(e, i) in andorState.evidence" :key="i" class="spec-andor-evidence-line">{{ e }}</span>
       </div>
       <div class="spec-andor-connect-row">
-        <button type="button" class="btn primary sm" :disabled="andorState.busy || !andorState.found" @click="andorConnect">连接 Andor</button>
+        <button type="button" class="btn primary sm" :disabled="andorState.busy || !andorState.found" @click="onAndorConnect">连接 Andor</button>
         <span class="spec-andor-wavelength">波长来源：{{ andorWavelengthSourceLabel }}</span>
       </div>
       <div v-if="andorNoCalibration" class="spec-alert is-error" role="alert">无校准波长轴，采集已被阻止。请配置波长校准（控制器或用户校准）。</div>
@@ -67,7 +58,7 @@
         <label class="param check"><input v-model="andorDraft.subtractDark" type="checkbox" />扣暗背景</label>
         <div class="spec-actions-bar">
           <button type="button" class="btn" :disabled="andorState.busy || andorState.acquiring" @click="andorCaptureDark">{{ andorDarkButtonLabel }}</button>
-          <button type="button" class="btn primary" :disabled="andorState.busy || andorState.acquiring || andorNoCalibration" @click="onAndorStart">{{ andorStartButtonLabel }}</button>
+          <button type="button" class="btn primary" :disabled="andorState.busy || andorState.acquiring || andorNoCalibration || !spectrometerSelectionMatchesSession()" @click="onAndorStart">{{ andorStartButtonLabel }}</button>
           <button type="button" class="btn" :disabled="!andorState.acquiring" @click="andorStopMeasure">停止</button>
           <button type="button" class="btn" :disabled="andorState.wavelengths.length === 0" @click="onAndorSendToBrowser">保存/送入光谱浏览</button>
         </div>
@@ -94,12 +85,13 @@
         <label class="param check"><input v-model="specDraft.subtractDark" type="checkbox" />扣暗背景</label>
         <div class="spec-actions-bar">
           <button type="button" class="btn" :disabled="needsAttention || specState.acquiring || specState.busy" :title="needsAttention ? '设备异常，请先修复' : specState.acquiring ? '采集中，请先停止' : '采暗谱'" @click="captureSpecDark">{{ darkButtonLabel }}</button>
-          <button type="button" class="btn primary" :disabled="needsAttention || specState.acquiring || specState.busy" :title="validationError || (needsAttention ? '设备异常' : '启动采集')" @click="onStart">{{ startButtonLabel }}</button>
+          <button type="button" class="btn primary" :disabled="needsAttention || specState.acquiring || specState.busy || !spectrometerSelectionMatchesSession()" :title="validationError || (needsAttention ? '设备异常' : '启动采集')" @click="onStart">{{ startButtonLabel }}</button>
           <button type="button" class="btn" :disabled="!specState.acquiring" :title="specState.acquiring ? '停止采集' : '未采集中'" @click="stopSpecMeasure">停止</button>
           <button type="button" class="btn" :disabled="specState.wavelengths.length === 0" :title="specState.wavelengths.length === 0 ? '尚未从光谱上获取光谱' : '送入光谱浏览'" @click="onSendToBrowser">保存/送入光谱浏览</button>
         </div>
       </div>
     </div>
+    <p v-if="spectrometerDevices.error" class="error-text" role="alert">{{ spectrometerDevices.error }}</p>
     <p v-if="driver === 'avantes' && validationError" class="error-text" role="alert">{{ validationError }}</p>
     <p v-if="driver === 'avantes' && libsSettingsHint" class="spec-libs-hint" role="status">{{ libsSettingsHint }}</p>
     <p v-if="activeState.appliedNotice" class="spec-receipt">{{ activeState.appliedNotice }}</p>
@@ -229,9 +221,13 @@ import {
   effectiveSpecTriggerMode, previewState, previewWavelengths,
 } from '../lib/experimentSpectrometer'
 import {
-  andorState, andorDraft, andorDetect, andorConnect, andorStartMeasure, andorStopMeasure, andorCaptureDark, andorDisconnect,
-  andorLoadLatestFrame, andorSendToBrowser, validateAndorDraft, andorPreviewState,
+  andorState, andorDraft, andorDetect, andorStartMeasure, andorStopMeasure, andorCaptureDark, andorDisconnect,
+  andorLoadLatestFrame, andorSendToBrowser, validateAndorDraft, andorPreviewState, andorPreviewWavelengths,
 } from '../lib/experimentAndor'
+import {
+  spectrometerDevices, selectedDevice, selectedDriver, probeSpectrometers, selectSpectrometer,
+} from '../lib/spectrometerDevices'
+import { spectrometerSelectionMatchesSession } from '../lib/spectrometerDevices'
 
 const props = defineProps<{ diagnostic: ExperimentDeviceDiagnostic | null; checking?: boolean }>()
 const emit = defineEmits<{ (e: 'repair'): void; (e: 'recheck'): void; (e: 'open-browser'): void }>()
@@ -259,9 +255,21 @@ const archTag = computed(() => {
 // AvaSoft 8 热目录自动导入（与光谱浏览共享 watchState，SSE 实时入谱）
 const watchExpanded = ref(false)
 
-const driver = ref<'avantes' | 'andor'>('avantes')
+const driver = computed(() => selectedDriver.value)
 const activeState = computed(() => (driver.value === 'andor' ? andorState : specState))
 const activePreviewState = computed(() => (driver.value === 'andor' ? andorPreviewState : previewState))
+
+// 共用上方型号显示：0 台未检测到/检测中，1 台纯文本，2+ 台可键盘操作的型号菜单
+const showModelSelector = computed(() => !spectrometerDevices.probing && spectrometerDevices.devices.length >= 2)
+const modelDisplayText = computed(() => {
+  if (spectrometerDevices.probing) return '检测中…'
+  if (spectrometerDevices.devices.length === 0) return '未检测到'
+  return selectedDevice.value?.model ?? ''
+})
+const modelSelectDisabled = computed(() => spectrometerDevices.probing || spectrometerDevices.switching || activeState.value.acquiring || activeState.value.busy)
+const activeBadgeClass = computed(() => (driver.value === 'andor' ? andorBadgeClass.value : badgeClass.value))
+const activeBadgeText = computed(() => (driver.value === 'andor' ? andorBadgeText.value : badgeText.value))
+const activeArchTag = computed(() => (driver.value === 'andor' ? (andorState.arch ?? '') : archTag.value))
 
 const modeLabel = computed(() => {
   switch (specDraft.mode) {
@@ -462,12 +470,6 @@ const phaseText = computed(() => {
 })
 
 // ---- 本轮全帧叠加预览（新增）----
-const andorModelLabel = computed(() => {
-  if (andorState.serialNumber) return andorState.serialNumber
-  if (andorState.userFriendlyName) return andorState.userFriendlyName
-  if (andorState.driver) return andorState.driver
-  return 'Andor SDK'
-})
 const andorBadgeClass = computed(() => {
   if (!andorState.connected && !andorState.acquiring) return 'is-muted'
   return andorState.acquiring ? 'is-ok' : 'is-warning'
@@ -527,18 +529,41 @@ watch(() => activeState.value.framesAcquired, () => nextTick(drawPreview))
 watch(() => activeState.value.wavelengths, () => nextTick(drawPreview))
 watch(hiddenFrames, () => drawPreview(), { deep: true })
 
-onMounted(() => {
+onMounted(async () => {
+  await probeSpectrometers()
+  // 单台自动选中后即建立会话，保证首次采集落到正确设备；多台等待用户选择。
+  if (spectrometerDevices.selectedId && selectedDevice.value?.available) {
+    await selectSpectrometer(spectrometerDevices.selectedId)
+  }
   if (driver.value === 'andor') {
     void andorDetect()
     void andorLoadLatestFrame()
-    nextTick(drawPreview)
   } else {
     void ensureSpecConnected()
     void loadLatestSpecFrame()
     void ensureWatchConnected()
-    nextTick(drawPreview)
   }
+  nextTick(drawPreview)
 })
+
+function onDeviceChange(event: Event) {
+  const value = (event.target as HTMLSelectElement).value
+  if (value && value !== spectrometerDevices.selectedId) void selectSpectrometer(value)
+}
+async function onRecheck() {
+  await probeSpectrometers()
+  if (spectrometerDevices.selectedId && selectedDevice.value?.available) {
+    await selectSpectrometer(spectrometerDevices.selectedId)
+  }
+  emit('recheck')
+}
+function onRelease() {
+  if (driver.value === 'andor') void andorDisconnect()
+  else void disconnectSpec()
+}
+function onAndorConnect() {
+  if (spectrometerDevices.selectedId) void selectSpectrometer(spectrometerDevices.selectedId)
+}
 function drawPreview() {
   const canvas = previewCanvas.value
   if (!canvas) return
@@ -555,8 +580,8 @@ function drawPreview() {
   ctx.clearRect(0, 0, cssWidth, cssHeight)
   const css = getComputedStyle(canvas)
   const mutedColor = css.color || '#888'
-  const wavelengths = previewWavelengths()
-  const visible = previewState.frames.filter((f) => !hiddenFrames.has(f.index) && f.intensities.length)
+  const wavelengths = driver.value === 'andor' ? andorPreviewWavelengths() : previewWavelengths()
+  const visible = activePreviewState.value.frames.filter((f) => !hiddenFrames.has(f.index) && f.intensities.length)
   if (!wavelengths.length || !visible.length) {
     ctx.fillStyle = mutedColor
     ctx.font = '13px sans-serif'
@@ -627,6 +652,7 @@ function drawPreview() {
 .spec-title { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap }
 .spec-title h3 { margin: 0; font-size: var(--text-subsection); font-weight: 600 }
 .spec-model { font-size: var(--text-aux); color: var(--muted); font-weight: 400; white-space: nowrap }
+.spec-model-select { font-size: var(--text-aux); color: var(--text); font-weight: 400; max-width: 340px; min-height: 28px; padding: 2px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); font-family: var(--font-ui) }
 .state-badge { flex: none; padding: 2px 9px; border-radius: 999px; font-size: var(--text-aux); border: 1px solid var(--border); color: var(--muted); white-space: nowrap }
 .state-badge.is-ok { color: var(--good); border-color: color-mix(in srgb, var(--good) 45%, var(--border)); background: color-mix(in srgb, var(--good) 10%, var(--panel)) }
 .state-badge.is-warning { color: var(--runtime-warning); border-color: color-mix(in srgb, var(--runtime-warning) 45%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 10%, var(--panel)) }

@@ -42,7 +42,7 @@ AndorError = SpectrometerError
 
 # SDK 家族 -> 候选 DLL 文件名（按优先级）
 ANDOR_SDK_FILES = {
-    'SDK3': ('SDK3_x64.dll', 'SDK3.dll'),
+    'SDK3': ('SDK3_x64.dll', 'SDK3.dll', 'atcore.dll', 'atcore_x64.dll'),
     'SDK2': ('AndorCCD32.dll',),
     'Solis': ('SolisAPI.dll',),
 }
@@ -152,7 +152,7 @@ ANDOR_CONFIG = AndorConfig()
 # ---------------------------------------------------------------------------
 def _family_for(filename):
     name = (filename or '').lower()
-    if 'sdk3' in name:
+    if 'sdk3' in name or 'atcore' in name:
         return 'SDK3'
     if 'andorccd' in name:
         return 'SDK2'
@@ -728,6 +728,45 @@ def _load_andor_library(path):
         return None, None
 
 
+AT_HANDLE_SYSTEM = 0
+AT_SUCCESS = 0
+
+
+def _is_simcam_device(model, serial):
+    text = ' '.join(part for part in (model or '', serial or '') if part).lower()
+    return 'simcam' in text
+
+
+def _bind_at_core(lib):
+    """绑定官方 atcore.dll 标准导出（AT_ 前缀）；缺失时返回 None，绝不猜测。"""
+    init = getattr(lib, 'AT_InitialiseLibrary', None)
+    finalise = getattr(lib, 'AT_FinaliseLibrary', None)
+    open_cam = getattr(lib, 'AT_Open', None)
+    close_cam = getattr(lib, 'AT_Close', None)
+    get_int = getattr(lib, 'AT_GetInt', None)
+    get_string = getattr(lib, 'AT_GetString', None)
+    if not all([init, finalise, open_cam, close_cam, get_int, get_string]):
+        return None
+    init.argtypes = []
+    init.restype = ctypes.c_int
+    finalise.argtypes = []
+    finalise.restype = ctypes.c_int
+    open_cam.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+    open_cam.restype = ctypes.c_int
+    close_cam.argtypes = [ctypes.c_void_p]
+    close_cam.restype = ctypes.c_int
+    get_int.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
+                        ctypes.POINTER(ctypes.c_int64)]
+    get_int.restype = ctypes.c_int
+    get_string.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                           ctypes.c_int]
+    get_string.restype = ctypes.c_int
+    return {
+        'init': init, 'finalise': finalise, 'open': open_cam,
+        'close': close_cam, 'get_int': get_int, 'get_string': get_string,
+    }
+
+
 _SDK3_INT_CANDIDATES = {
     'sensor_width': ('ANDORSDK3_INT_SENSORWIDTH', 'ANDORSDK3_INT_WIDTH'),
     'sensor_height': ('ANDORSDK3_INT_SENSORHEIGHT', 'ANDORSDK3_INT_HEIGHT'),
@@ -764,62 +803,65 @@ def _andor_probe_main(sdk_path):
                              'sdk': 'SDK3', 'cameras': [], 'evidence': evidence},
                             ensure_ascii=False))
             return
+        at_core = _bind_at_core(lib)
+        if at_core is None:
+            print(json.dumps({'ok': False,
+                             'error': 'atcore.dll 缺少必需导出函数'
+                                      '（AT_InitialiseLibrary/AT_GetInt/AT_Open/'
+                                      'AT_GetString/AT_Close/AT_FinaliseLibrary）',
+                             'sdk': 'SDK3', 'cameras': [], 'evidence': evidence},
+                            ensure_ascii=False))
+            return
         try:
-            init = getattr(lib, 'AndorSDK3Initialize', None)
-            get_id = getattr(lib, 'AndorSDK3GetCameraID', None)
-            open_cam = getattr(lib, 'AndorSDK3Open', None)
-            close_cam = getattr(lib, 'AndorSDK3Close', None)
-            if not all([init, get_id, open_cam, close_cam]):
-                print(json.dumps({'ok': False,
-                                 'error': 'SDK3 缺少必需导出函数（离线未验证常量名）',
-                                 'sdk': 'SDK3', 'cameras': [], 'evidence': evidence},
-                                ensure_ascii=False))
-                return
-            init.argtypes = [ctypes.c_uint32]
-            init.restype = ctypes.c_int
-            get_id.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
-            get_id.restype = ctypes.c_int
-            open_cam.argtypes = [ctypes.c_uint32]
-            open_cam.restype = ctypes.c_int
-            close_cam.argtypes = [ctypes.c_uint32]
-            close_cam.restype = ctypes.c_int
-            if init(0) != 0:
-                print(json.dumps({'ok': False, 'error': 'AndorSDK3Initialize 失败',
+            if at_core['init']() != 0:
+                print(json.dumps({'ok': False, 'error': 'AT_InitialiseLibrary 失败',
                                   'sdk': 'SDK3', 'cameras': [], 'evidence': evidence},
                                  ensure_ascii=False))
                 return
-            camera_id = ctypes.c_uint32(0xFFFFFFFF)
-            ret = get_id(0, ctypes.byref(camera_id))
-            if ret != 0 or camera_id.value == 0xFFFFFFFF:
+            device_count = ctypes.c_int64(0)
+            ret = at_core['get_int'](AT_HANDLE_SYSTEM, 'DeviceCount',
+                                     ctypes.byref(device_count))
+            if ret != 0 or device_count.value <= 0:
                 print(json.dumps({'ok': True, 'error': None, 'sdk': 'SDK3',
-                                  'cameras': [], 'evidence': evidence + ['未枚举到相机']},
+                                  'cameras': [],
+                                  'evidence': evidence + ['未枚举到 Andor 相机（DeviceCount=0）']},
                                  ensure_ascii=False))
                 return
-            width = _read_sdk3_int(lib, 'sensor_width')
-            height = _read_sdk3_int(lib, 'sensor_height')
-            temperature = _read_sdk3_int(lib, 'temperature')
-            evidence.append('sensor=%sx%s temperature=%s（常量名离线未验证）'
-                            % (width, height, temperature))
-            cameras.append({
-                'id': int(camera_id.value),
-                'sensor_width': width,
-                'sensor_height': height,
-                'temperature_c': temperature,
-                'trigger_modes': ['software', 'hardware'],
-                'integration_time_min_us': 100,
-                'integration_time_max_us': 10000000,
-                'wavelength_source': 'none',
-            })
+            for index in range(int(device_count.value)):
+                handle = ctypes.c_void_p()
+                if at_core['open'](index, ctypes.byref(handle)) != 0:
+                    evidence.append('设备索引 %d 打开失败，已跳过' % index)
+                    continue
+                model_buf = ctypes.create_unicode_buffer(256)
+                serial_buf = ctypes.create_unicode_buffer(256)
+                at_core['get_string'](handle, 'CameraModel', model_buf, 256)
+                at_core['get_string'](handle, 'SerialNumber', serial_buf, 256)
+                model = model_buf.value
+                serial = serial_buf.value
+                try:
+                    at_core['close'](handle)
+                except Exception:
+                    pass
+                if _is_simcam_device(model, serial):
+                    evidence.append('设备索引 %d 为 SDK SimCam，已过滤（%s）'
+                                    % (index, model or serial or '未知'))
+                    continue
+                cameras.append({
+                    'id': index,
+                    'model': model,
+                    'serial_number': serial,
+                    'available': True,
+                })
+            if not cameras:
+                evidence.append(
+                    '未发现物理 Andor 相机（DeviceCount=%d，可能全部为 SimCam 或无硬件）'
+                    % device_count.value)
             print(json.dumps({'ok': True, 'error': None, 'sdk': 'SDK3',
                               'cameras': cameras, 'evidence': evidence},
                              ensure_ascii=False))
         finally:
             try:
-                close_cam(camera_id.value)
-            except Exception:
-                pass
-            try:
-                getattr(lib, 'AndorSDK3Uninitialize', lambda: 0)()
+                at_core['finalise']()
             except Exception:
                 pass
             if added is not None and hasattr(added, 'close'):
@@ -838,7 +880,8 @@ def _andor_session_main(sdk_path, controller, calibration):
     sys.stdout.reconfigure(encoding='utf-8')
     sys.stderr.reconfigure(encoding='utf-8')
     lib, added = _load_andor_library(sdk_path)
-    camera_handle = ctypes.c_uint32(0)
+    at_core = _bind_at_core(lib) if lib is not None else None
+    camera_handle = None
     connected = False
     capabilities = {}
     wavelengths = []
@@ -874,25 +917,49 @@ def _andor_session_main(sdk_path, controller, calibration):
         args = request.get('args') or {}
         try:
             if cmd == 'connect':
-                init = getattr(lib, 'AndorSDK3Initialize', None)
-                get_id = getattr(lib, 'AndorSDK3GetCameraID', None)
-                open_cam = getattr(lib, 'AndorSDK3Open', None)
-                if not all([init, get_id, open_cam]):
-                    raise AndorError('SDK3 缺少必需导出函数')
-                init.argtypes = [ctypes.c_uint32]
-                init.restype = ctypes.c_int
-                get_id.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
-                get_id.restype = ctypes.c_int
-                open_cam.argtypes = [ctypes.c_uint32]
-                open_cam.restype = ctypes.c_int
-                if init(0) != 0:
-                    raise AndorError('AndorSDK3Initialize 失败')
-                camera_id = ctypes.c_uint32(0xFFFFFFFF)
-                if get_id(0, ctypes.byref(camera_id)) != 0 or camera_id.value == 0xFFFFFFFF:
-                    raise AndorError('未枚举到 Andor 相机')
-                if open_cam(camera_id.value) != 0:
-                    raise AndorError('AndorSDK3Open 失败')
-                camera_handle.value = camera_id.value
+                if at_core is None:
+                    raise AndorError('atcore.dll 缺少必需导出函数')
+                if at_core['init']() != 0:
+                    raise AndorError('AT_InitialiseLibrary 失败')
+                device_count = ctypes.c_int64(0)
+                ret = at_core['get_int'](AT_HANDLE_SYSTEM, 'DeviceCount',
+                                         ctypes.byref(device_count))
+                if ret != 0 or device_count.value <= 0:
+                    raise AndorError('未枚举到 Andor 相机（DeviceCount=0）')
+                requested = args.get('serial_number')
+                chosen = None
+                for index in range(int(device_count.value)):
+                    handle = ctypes.c_void_p()
+                    if at_core['open'](index, ctypes.byref(handle)) != 0:
+                        continue
+                    model_buf = ctypes.create_unicode_buffer(256)
+                    serial_buf = ctypes.create_unicode_buffer(256)
+                    at_core['get_string'](handle, 'CameraModel', model_buf, 256)
+                    at_core['get_string'](handle, 'SerialNumber', serial_buf, 256)
+                    model = model_buf.value
+                    serial = serial_buf.value
+                    if _is_simcam_device(model, serial):
+                        try:
+                            at_core['close'](handle)
+                        except Exception:
+                            pass
+                        continue
+                    matched = requested is None or (
+                        serial is not None and serial == str(requested))
+                    if matched:
+                        chosen = (index, handle, model, serial)
+                        break
+                    try:
+                        at_core['close'](handle)
+                    except Exception:
+                        pass
+                if chosen is None:
+                    if requested is not None:
+                        raise AndorError(
+                            '未找到序列号为 %s 的物理 Andor 相机（已过滤 SimCam）' % requested)
+                    raise AndorError('未发现可用的物理 Andor 相机（已过滤 SimCam）')
+                index, handle, model, serial = chosen
+                camera_handle = handle
                 width = _read_sdk3_int(lib, 'sensor_width')
                 height = _read_sdk3_int(lib, 'sensor_height')
                 num_pixels = int((width or 0)) * int((height or 0))
@@ -918,8 +985,10 @@ def _andor_session_main(sdk_path, controller, calibration):
                 }
                 connected = True
                 respond({'ok': True, 'data': {
-                    'serial_number': 'ANDOR-%d' % camera_id.value,
-                    'user_friendly_name': 'Andor sCMOS (SDK3)',
+                    'serial_number': serial,
+                    'model': model,
+                    'id': index,
+                    'user_friendly_name': 'Andor %s' % (model or 'sCMOS'),
                     'num_pixels': num_pixels,
                     'wavelengths': wavelengths,
                     'capabilities': capabilities,
@@ -945,15 +1014,13 @@ def _andor_session_main(sdk_path, controller, calibration):
             elif cmd == 'set_trigger':
                 respond({'ok': True, 'data': {'set': True}})
             elif cmd == 'disconnect':
-                close_cam = getattr(lib, 'AndorSDK3Close', None)
-                if camera_handle.value and close_cam:
+                close_cam = at_core['close'] if at_core else None
+                if camera_handle is not None and close_cam:
                     try:
-                        close_cam.argtypes = [ctypes.c_uint32]
-                        close_cam.restype = ctypes.c_int
-                        close_cam(camera_handle.value)
+                        close_cam(camera_handle)
                     except Exception:
                         pass
-                camera_handle.value = 0
+                camera_handle = None
                 connected = False
                 respond({'ok': True, 'data': {'disconnected': True}})
             else:

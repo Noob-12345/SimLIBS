@@ -98,11 +98,20 @@ onMounted(async () => { try { await connectBackend(false, savedPreferences.value
 let autoOnboardingScheduled = false
 let autoOnboardingTimer: ReturnType<typeof setTimeout> | undefined
 watch(() => service.connected && !envSetup.active, (ready) => {
-  if (!ready || autoOnboardingScheduled || onboarding.completed) return
+  if (!ready) {
+    autoOnboardingScheduled = false
+    if (autoOnboardingTimer) { clearTimeout(autoOnboardingTimer); autoOnboardingTimer = undefined }
+    return
+  }
+  if (autoOnboardingScheduled || onboarding.completed || onboarding.shown) return
   autoOnboardingScheduled = true
   autoOnboardingTimer = setTimeout(() => {
     autoOnboardingTimer = undefined
-    if (service.connected && !envSetup.active && !onboarding.completed) maybeStartOnboardingOnFirstLaunch()
+    if (service.connected && !envSetup.active && !onboarding.completed && !onboarding.shown) {
+      maybeStartOnboardingOnFirstLaunch()
+    } else {
+      autoOnboardingScheduled = false
+    }
   }, 500)
 })
 onUnmounted(() => { if (autoOnboardingTimer) clearTimeout(autoOnboardingTimer); disposeTimers(); disposePreferences() })
