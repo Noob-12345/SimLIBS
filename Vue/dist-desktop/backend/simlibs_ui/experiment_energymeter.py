@@ -26,6 +26,7 @@ import math
 import threading
 import queue
 import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -1155,6 +1156,8 @@ class EnergyMeterManager:
         self.min_value = None
         self.max_value = None
         self.history = []
+        self._trend_history = deque(maxlen=300)
+        self._last_no_pulse_time = None
         self._hardware = {}
         self._collection_phase = None
         self.waiting_pulse = False
@@ -1170,7 +1173,15 @@ class EnergyMeterManager:
         self.last_value = None
         self.last_timestamp = None
         self.history = []
+        self._trend_history.clear()
+        self._last_no_pulse_time = None
         self._collection_phase = None
+
+    def _history_point(self, value, timestamp):
+        point = {'value': value, 'timestamp': timestamp, 'index': self.shot_count}
+        if self._collection_phase:
+            point['phase'] = self._collection_phase
+        return point
 
     def _broadcast(self):
         status = self.status()
@@ -1194,6 +1205,7 @@ class EnergyMeterManager:
                 'last_value': self.last_value, 'last_timestamp': self.last_timestamp, 'shot_count': self.shot_count,
                 'mean': self.mean, 'rsd_percent': self.rsd_percent, 'min_value': self.min_value, 'max_value': self.max_value,
                 'history': list(self.history), 'waiting_pulse': self.waiting_pulse, 'last_error': self.last_error,
+                'trend_history': list(self._trend_history),
                 'hardware': dict(self._hardware),
             }
 
@@ -1322,6 +1334,7 @@ class EnergyMeterManager:
                 self.monitoring = True
                 self.paused = False
                 self.waiting_pulse = False
+                self._last_no_pulse_time = None
                 deadline = self._deadline = None if duration_s is None else time.monotonic() + duration_s
                 self._thread = threading.Thread(
                     target=self._run, args=(self._client, self.mode, stop_event, deadline), daemon=True)
@@ -1367,11 +1380,21 @@ class EnergyMeterManager:
                         self._broadcast()
                 return
             with self._lock:
-                if stop_event.is_set() or (deadline is not None and time.monotonic() >= deadline):
+                now = time.monotonic()
+                if stop_event.is_set() or (deadline is not None and now >= deadline):
                     return
                 if data.get('timeout'):
+                    waiting_changed = not self.waiting_pulse
                     self.waiting_pulse = True
-                    self._broadcast()
+                    last_no_pulse = self._last_no_pulse_time
+                    added_zero = mode == 'energy' and (last_no_pulse is None or now - last_no_pulse >= 1.0)
+                    if added_zero:
+                        point = self._history_point(0.0, datetime.now().isoformat())
+                        point['no_pulse'] = True
+                        self._trend_history.append(point)
+                        self._last_no_pulse_time = now
+                    if waiting_changed or added_zero:
+                        self._broadcast()
                 else:
                     value = data.get('value')
                     if value is not None and isinstance(value, (int, float)) and math.isfinite(value):
@@ -1388,11 +1411,9 @@ class EnergyMeterManager:
                                 var = sum((v - self.mean) ** 2 for v in self._values) / (len(self._values) - 1)
                                 std = math.sqrt(var)
                                 self.rsd_percent = abs(std / self.mean) * 100.0
-                        point = {'value': float(value), 'timestamp': self.last_timestamp}
-                        if self._collection_phase:
-                            point['phase'] = self._collection_phase
+                        point = self._history_point(self.last_value, self.last_timestamp)
                         self.history.append(point)
-                        self.history[-1]['index'] = self.shot_count
+                        self._trend_history.append(point)
                         if len(self.history) > 500:
                             self.history = self.history[-500:]
                         self._broadcast()
