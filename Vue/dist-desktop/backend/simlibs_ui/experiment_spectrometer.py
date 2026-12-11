@@ -14,7 +14,9 @@
 
 from __future__ import annotations
 
+import csv
 import ctypes
+import io
 import json
 import os
 import subprocess
@@ -24,6 +26,7 @@ import time
 import itertools
 import math
 import queue
+from array import array
 from pathlib import Path
 
 from simlibs_ui.experiment_stage import default_data_dir
@@ -926,6 +929,7 @@ class SpectrometerManager:
         self.run = None
         self.run_id = None
         self._preview_frames = []
+        self._preview_wavelengths = []
         self.preview_capacity = 256
         self.mode = None
         self.integration_time_ms = 1.05
@@ -1138,6 +1142,7 @@ class SpectrometerManager:
             self.run = run
             self.run_id = f'run-{run.generation}'
             self._preview_frames = []
+            self._preview_wavelengths = run.wavelengths
         run.thread.start()
         self._broadcast()
         return self.status()
@@ -1276,6 +1281,8 @@ class SpectrometerManager:
 
     def _on_frame(self, run, intensities):
         with self._lock:
+            if self.run is not run:
+                return
             raw = [float(v) for v in intensities]
             run.latest_frame = list(raw)
             if run.subtract_dark and run.dark_intensities is not None \
@@ -1295,12 +1302,11 @@ class SpectrometerManager:
             self.saturated = bool(max(raw) >= 65000.0)
             run.last_acquired_at = time.time()
             self.last_acquired_at = run.last_acquired_at
-            if run.mode == 'libs':
-                self._preview_frames.append({
-                    'index': run.frames_acquired,
-                    'intensities': list(displayed),
-                    'acquired_at': run.last_acquired_at,
-                })
+            self._preview_frames.append({
+                'index': run.frames_acquired,
+                'intensities': array('d', displayed),
+                'acquired_at': run.last_acquired_at,
+            })
         self._broadcast()
 
     def stop(self, run_id=None):
@@ -1355,7 +1361,7 @@ class SpectrometerManager:
         return run.armed_ok
 
     def preview_frames(self, run_id=None, after=0, limit=32):
-        """返回本轮 LIBS 已保留的全部有效帧（分页）；旧 run_id 不混入新批。"""
+        """分页返回本轮已保留的有效帧；旧 run_id 不混入新批。"""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise SpectrometerError('limit 必须为正整数')
         if isinstance(after, bool) or not isinstance(after, int) or after < 0:
@@ -1365,9 +1371,9 @@ class SpectrometerManager:
             if run_id is not None and run_id != current:
                 return {'run_id': current, 'wavelengths': list(self.wavelengths),
                         'frames': [], 'total': 0}
-            frames = [dict(item) for item in self._preview_frames if item['index'] > after]
-            frames = frames[:limit]
-            return {'run_id': current, 'wavelengths': list(self.wavelengths),
+            frames = [dict(item, intensities=list(item['intensities']))
+                      for item in self._preview_frames[after:after + limit]]
+            return {'run_id': current, 'wavelengths': list(self._preview_wavelengths or self.wavelengths),
                     'frames': frames, 'total': len(self._preview_frames)}
 
     def disconnect(self):
@@ -1402,20 +1408,93 @@ class SpectrometerManager:
             return None
         return data
 
-    def send_to_browser(self, browser_store, name=None):
+    def send_to_browser(self, browser_store, name=None, all_frames=False):
+        if not isinstance(all_frames, bool):
+            raise SpectrometerError('all_frames 必须为布尔值')
+        if name is None:
+            stamp = time.strftime('%Y%m%d-%H%M%S')
+            name = f'avantes_{stamp}.csv'
+        if all_frames:
+            return self._send_all_frames_to_browser(browser_store, name)
         with self._lock:
             wavelengths = list(self.wavelengths)
             intensities = list(self.intensities)
         if not wavelengths or not intensities:
             raise SpectrometerError('当前尚未采集到光谱数据')
-        if name is None:
-            stamp = time.strftime('%Y%m%d-%H%M%S')
-            name = f'avantes_{stamp}.csv'
         lines = ['Wavelength (nm),Intensity (counts)']
         lines.extend(f'{w:.2f},{i:.4f}' for w, i in zip(wavelengths, intensities))
         csv_bytes = ('\n'.join(lines) + '\n').encode('utf-8')
         ingested = browser_store.ingest_bytes(name, csv_bytes)
         return {'file': name, 'payload': ingested}
+
+    def _send_all_frames_to_browser(self, browser_store, name):
+        from simlibs_ui import spectrum_browser
+
+        if not isinstance(name, str):
+            raise SpectrometerError('name 必须为字符串')
+        frames_per_file = 16  # 光谱浏览一次最多选择 16 列曲线。
+        with self._lock:
+            frame_count = len(self._preview_frames)
+            if not frame_count:
+                raise SpectrometerError('本轮尚未采集到光谱数据')
+            max_frames = frames_per_file * spectrum_browser.MAX_DOCUMENTS
+            if frame_count > max_frames:
+                raise SpectrometerError(f'本轮 {frame_count} 帧超过光谱浏览单批上限 {max_frames} 帧，已保留采集历史')
+            # 这些数组和波长轴在加入历史后不再修改，下一轮只替换列表。
+            frames = tuple(self._preview_frames)
+            wavelengths = self._preview_wavelengths
+        if not wavelengths or any(len(frame['intensities']) != len(wavelengths) for frame in frames):
+            raise SpectrometerError('本轮光谱数据与波长轴长度不匹配，已保留采集历史')
+
+        if not browser_store.gate.acquire(timeout=5.0):
+            raise SpectrometerError('已有两个导入请求，请等待或取消')
+        try:
+            # 先在独立缓存中解析整批。命中总容量时，ingest_bytes 会淘汰旧分片；
+            # 检出后整批报错，共享缓存只在所有分片都可保留时才更新。
+            staged = spectrum_browser.BrowserStore()
+            documents = []
+            raw_bytes = 0
+            stem, suffix = os.path.splitext(name)
+            for start in range(0, frame_count, frames_per_file):
+                chunk = frames[start:start + frames_per_file]
+                part = start // frames_per_file + 1
+                filename = name if part == 1 else f'{stem}-{part}{suffix or ".csv"}'
+                with io.StringIO() as output:
+                    writer = csv.writer(output, lineterminator='\n')
+                    labels = [f"Frame {frame['index']} (counts)" for frame in chunk]
+                    writer.writerow(['Wavelength (nm)', *labels])
+                    for row in zip(wavelengths, *(frame['intensities'] for frame in chunk)):
+                        writer.writerow(row)
+                        # 表头与数值均为 ASCII，字符数即 CSV 字节数。
+                        if output.tell() > spectrum_browser.MAX_BYTES:
+                            raise SpectrometerError('本轮单份 CSV 超过光谱浏览文件上限，已保留采集历史')
+                    data = output.getvalue().encode('ascii')
+                raw_bytes += len(data)
+                if raw_bytes > spectrum_browser.MAX_RAW:
+                    raise SpectrometerError('本轮原始文件总量超过光谱浏览容量，已保留采集历史')
+                try:
+                    documents.append(staged.ingest_bytes(filename, data))
+                except ValueError as exc:
+                    raise SpectrometerError(f'本轮光谱导入失败，已保留采集历史：{exc}') from exc
+                if len(staged.documents) != len(documents):
+                    raise SpectrometerError('本轮解析数据总量超过光谱浏览缓存容量，已保留采集历史')
+
+            cache_bytes = sum(doc['_cache_bytes'] for _, doc in staged.documents.values())
+            with browser_store.lock:
+                cache = browser_store.documents
+                now = time.monotonic()
+                for key in [key for key, (stamp, _) in cache.items() if now - stamp > spectrum_browser.CACHE_TTL]:
+                    cache.pop(key)
+                while cache and (
+                    len(cache) + len(documents) > spectrum_browser.MAX_DOCUMENTS
+                    or sum(doc['bytes'] for _, doc in cache.values()) + raw_bytes > spectrum_browser.MAX_RAW
+                    or sum(doc['_cache_bytes'] for _, doc in cache.values()) + cache_bytes > spectrum_browser.MAX_CACHE
+                ):
+                    cache.popitem(last=False)
+                cache.update((key, (now, doc)) for key, (_, doc) in staged.documents.items())
+            return {'file': name, 'documents': documents, 'frame_count': frame_count}
+        finally:
+            browser_store.gate.release()
 
     # ---- 状态与 SSE ----
 
