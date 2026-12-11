@@ -98,6 +98,7 @@ namespace SimLIBS.EnergyMeterBridge
         private const int InfoBufSize = 256;
         private const int SessionTimeoutMs = 500;
         private const int VIsaTimeout = -1073807339; // 0xBFFF0015 VI_ERROR_TMO
+        private const int ViInstrWarnNan = 0x3FFC0903; // VI_INSTR_WARN_NAN
 
         private static int Main(string[] args)
         {
@@ -902,7 +903,7 @@ namespace SimLIBS.EnergyMeterBridge
                 if (s.measPower == null && s.measPowerX == null) return SessionErr(id, "当前 DLL 未导出 measPower，无法测量功率");
                 status = CallMeasPower(s, s.session, ref value);
             }
-            if (status == VIsaTimeout)
+            if (status == VIsaTimeout || status == ViInstrWarnNan)
             {
                 return SessionOk(id, new Dictionary<string, object> { { "value", null }, { "unit", unit }, { "timeout", true } });
             }

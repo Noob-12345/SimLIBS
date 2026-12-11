@@ -36,6 +36,9 @@ from simlibs_ui.experiment_stage import default_data_dir
 PE_MACHINE_X64 = 0x8664
 PE_MACHINE_X86 = 0x014C
 
+VI_ERROR_TMO = -1073807339  # 0xBFFF0015
+VI_INSTR_WARN_NAN = 0x3FFC0903
+
 # IVI TLPM 传感器类型常量映射
 SENSOR_TYPE_INFO = {
     0x0: ('NO_SENSOR', '未接探头'),
@@ -1098,11 +1101,16 @@ class EnergyMeterManager:
 
     def __init__(self, client_factory=None, interval=0.12):
         self._lock = threading.RLock()
+        # 释放旧会话期间允许读取状态，但新会话须等设备释放。
+        self._lifecycle_lock = threading.Lock()
+        # 暂停后恢复会复用会话，等上一次脉冲读取返回后再读。
+        self._measure_lock = threading.Lock()
         self._client_factory = client_factory
         self._interval = interval
         self._client = None
         self._thread = None
         self._stop_event = threading.Event()
+        self._deadline = None
         self._subscribers = set()
         self._values = []
         self.connected = False
@@ -1209,8 +1217,17 @@ class EnergyMeterManager:
         return client, info
 
     def start(self, wavelength_nm=None, range_value=None, trigger_threshold=None, mode=None,
-              avg_time_ms=None, avg_count=None):
-        with self._lock:
+              avg_time_ms=None, avg_count=None, duration_s=None):
+        if duration_s is not None:
+            try:
+                if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)):
+                    raise ValueError
+                duration_s = float(duration_s)
+                if not math.isfinite(duration_s) or duration_s <= 0:
+                    raise ValueError
+            except (ValueError, OverflowError):
+                raise EnergyMeterError('duration_s 必须为有限正数（秒）') from None
+        with self._lifecycle_lock, self._lock:
             was_connected = self.connected
             hw = getattr(self, '_hardware', None) or {}
             threshold_supported = hw.get('trigger_threshold') is not None or hw.get('trigger_threshold_min') is not None
@@ -1255,8 +1272,6 @@ class EnergyMeterManager:
                     self.avg_time_ms = hw.get('avg_time_ms')
                 if hw.get('avg_count') is not None:
                     self.avg_count = hw.get('avg_count')
-            if self.paused:
-                self.paused = False
             if wavelength_nm is not None:
                 try:
                     w = float(wavelength_nm)
@@ -1309,32 +1324,59 @@ class EnergyMeterManager:
                 # 部分/完全失败：不启动监控，向调用方报错（已确认部分仍在 status/SSE）
                 raise EnergyMeterError(partial_error)
             self.last_error = None  # 成功更新/重试清除旧参数错误
-            if not self.monitoring and self.connected:
-                self._stop_event.clear()
+            if not self.monitoring or duration_s is not None or self._deadline is not None:
+                self._stop_event.set()
+                stop_event = self._stop_event = threading.Event()
                 self.monitoring = True
-                self._thread = threading.Thread(target=self._run, daemon=True)
+                self.paused = False
+                self.waiting_pulse = False
+                deadline = self._deadline = None if duration_s is None else time.monotonic() + duration_s
+                self._thread = threading.Thread(
+                    target=self._run, args=(self._client, self.mode, stop_event, deadline), daemon=True)
                 self._thread.start()
+                if deadline is not None:
+                    threading.Thread(target=self._wait_for_deadline,
+                                     args=(stop_event, deadline), daemon=True).start()
             self._broadcast()
 
         return self.status()
 
-    def _run(self):
-        while not self._stop_event.is_set() and self.monitoring:
+    def _wait_for_deadline(self, stop_event, deadline):
+        # 会话读取可能正在等待脉冲，到时仍应更新监控状态。
+        remaining = deadline - time.monotonic()
+        while remaining > 0:
+            if stop_event.wait(min(remaining, threading.TIMEOUT_MAX)):
+                return
+            remaining = deadline - time.monotonic()
+        with self._lock:
+            if not stop_event.is_set():
+                self.pause()
+
+    def _run(self, client, mode, stop_event, deadline):
+        while not stop_event.is_set():
             try:
-                data = self._client.request('measure', {'mode': self.mode})
+                with self._measure_lock:
+                    if stop_event.is_set() or (deadline is not None and time.monotonic() >= deadline):
+                        return
+                    data = client.request('measure', {'mode': mode})
             except Exception as error:
-                self.last_error = str(error)
-                self.monitoring = False
-                self._broadcast()
-                break
-            if data.get('timeout'):
-                self.waiting_pulse = True
-                self._broadcast()
-            else:
-                value = data.get('value')
-                if value is not None and isinstance(value, (int, float)) and math.isfinite(value):
-                    self.waiting_pulse = False
-                    with self._lock:
+                with self._lock:
+                    if not stop_event.is_set() and (deadline is None or time.monotonic() < deadline):
+                        stop_event.set()
+                        self.last_error = str(error)
+                        self.monitoring = False
+                        self._broadcast()
+                return
+            with self._lock:
+                if stop_event.is_set() or (deadline is not None and time.monotonic() >= deadline):
+                    return
+                if data.get('timeout'):
+                    self.waiting_pulse = True
+                    self._broadcast()
+                else:
+                    value = data.get('value')
+                    if value is not None and isinstance(value, (int, float)) and math.isfinite(value):
+                        self.waiting_pulse = False
                         self._values.append(float(value))
                         self.shot_count = len(self._values)
                         self.last_value = float(value)
@@ -1354,8 +1396,8 @@ class EnergyMeterManager:
                         self.history[-1]['index'] = self.shot_count
                         if len(self.history) > 500:
                             self.history = self.history[-500:]
-                    self._broadcast()
-            time.sleep(0.005 if self.mode == 'energy' else self._interval)
+                        self._broadcast()
+            stop_event.wait(0.005 if mode == 'energy' else self._interval)
 
     def set_collection_phase(self, phase):
         """联合采集阶段标记：pre_roll / stage_moving；None 释放。
@@ -1365,32 +1407,38 @@ class EnergyMeterManager:
 
     def pause(self):
         with self._lock:
+            self._stop_event.set()
+            self._deadline = None
             self.paused = True
             self.monitoring = False
+            self.waiting_pulse = False
             self._broadcast()
 
         return self.status()
 
     def stop(self):
-        with self._lock:
-            self._collection_phase = None
-            self.monitoring = False
-            self.paused = False
-            self._stop_event.set()
-            client = self._client
-            self._client = None
-            self.connected = False
-        if client is not None:
-            try:
-                client.request('close')
-            except Exception:
-                pass
-            try:
-                client.close()
-            except Exception:
-                pass
-        with self._lock:
-            self._broadcast()
+        with self._lifecycle_lock:
+            with self._lock:
+                self._collection_phase = None
+                self._stop_event.set()
+                self._deadline = None
+                self.monitoring = False
+                self.paused = False
+                self.waiting_pulse = False
+                client = self._client
+                self._client = None
+                self.connected = False
+            if client is not None:
+                try:
+                    client.request('close')
+                except Exception:
+                    pass
+                try:
+                    client.close()
+                except Exception:
+                    pass
+            with self._lock:
+                self._broadcast()
 
         return self.status()
 
@@ -1902,7 +1950,7 @@ def _session_measure(funcs, session, args):
         if funcs.get('measPower') is None:
             return {'id': None, 'ok': False, 'error': '未导出 measPower'}
         status = _invoke_meas(funcs['measPower'], session, ctypes.byref(value))
-    if status == -1073807339:
+    if status in (VI_ERROR_TMO, VI_INSTR_WARN_NAN):
         return {'id': None, 'ok': True, 'data': {'value': None, 'unit': unit, 'timeout': True}}
     if status < 0 or not math.isfinite(value.value):
         return {'id': None, 'ok': False, 'error': '测量失败（0x%08X）' % (status & 0xFFFFFFFF)}

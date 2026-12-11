@@ -16,7 +16,7 @@ import { checkRuntime, openRuntimeDiagnostics, recheckRuntime, runtime, service,
 import { coordinatorState, ensureCoordinatorConnected, startOneClickAcquisition, stopOneClickAcquisition, type OneClickStartPayload } from '../lib/experimentCoordinator'
 import { specMeasurePayload, specRunBlockedForStart, specState } from '../lib/experimentSpectrometer'
 import { probeSpectrometers, selectedDevice, spectrometerDevices, spectrometerSessionReady } from '../lib/spectrometerDevices'
-import { energyState, energyDraft } from '../lib/experimentEnergy'
+import { energyState, energyDraft, energyDurationSeconds, energyAvgCountChange } from '../lib/experimentEnergy'
 import { page } from '../lib/workbench'
 import { spectrumBrowserSource } from '../lib/workbench'
 import { useWorkbenchResize } from '../lib/useWorkbenchResize'
@@ -412,8 +412,11 @@ function onStartOneClick() {
     state.error = '触发阈值需为 ' + triggerLower + '–' + triggerUpper + '%'
     return
   }
-  const avgTimeValue = positiveNumber(energyDraft.avgTimeMs)
-  const avgCountValue = positiveNumber(energyDraft.avgCount)
+  const duration = energyDurationSeconds.value
+  if (useEnergymeter && energyDraft.durationSeconds.trim() && duration == null) {
+    state.error = '采集时间需为正数（秒）'
+    return
+  }
   if (!useSpectrometer && !useEnergymeter) { state.error = '一键采集需要至少一个可用设备（光谱仪或能量计），请先修复后再开始'; return }
   // 仅实际使用光谱仪时校验 specDraft；其他就绪失败用各自准确提示
   let specParams: OneClickStartPayload['spec_params'] | undefined
@@ -422,7 +425,7 @@ function onStartOneClick() {
     if (!specBuilt.ok) { state.error = specBuilt.message || '光谱参数无效，请检查积分时间、平均次数与采集次数'; return }
     specParams = specBuilt.payload as unknown as OneClickStartPayload['spec_params']
   }
-  const payload = {
+  const payload: OneClickStartPayload = {
     stage_script: script,
     use_energymeter: useEnergymeter,
     use_spectrometer: useSpectrometer,
@@ -433,8 +436,8 @@ function onStartOneClick() {
       range_value: rangeValue ?? undefined,
       trigger_threshold: useEnergymeter && triggerSupported && thresholdValid ? thresholdNumber : undefined,
       mode: energyState.mode,
-      avg_time_ms: avgTimeValue ?? undefined,
-      avg_count: avgCountValue ?? undefined,
+      duration_s: useEnergymeter ? duration : undefined,
+      avg_count: useEnergymeter ? energyAvgCountChange() : undefined,
     },
   }
   void startOneClickAcquisition(payload)

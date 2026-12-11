@@ -60,7 +60,7 @@
           <button type="button" class="btn" :disabled="andorState.busy || andorState.acquiring" @click="andorCaptureDark">{{ andorDarkButtonLabel }}</button>
           <button type="button" class="btn primary" :disabled="andorState.busy || andorState.acquiring || andorNoCalibration || !spectrometerSelectionMatchesSession()" @click="onAndorStart">{{ andorStartButtonLabel }}</button>
           <button type="button" class="btn" :disabled="!andorState.acquiring" @click="andorStopMeasure">停止</button>
-          <button type="button" class="btn" :disabled="andorState.wavelengths.length === 0" @click="onAndorSendToBrowser">保存/送入光谱浏览</button>
+          <button type="button" class="btn" :disabled="!canSendToBrowser" @click="onSendToBrowser">{{ activeState.exporting ? '正在保存…' : '保存/送入光谱浏览' }}</button>
         </div>
       </div>
     </div>
@@ -87,7 +87,7 @@
           <button type="button" class="btn" :disabled="needsAttention || specState.acquiring || specState.busy" :title="needsAttention ? '设备异常，请先修复' : specState.acquiring ? '采集中，请先停止' : '采暗谱'" @click="captureSpecDark">{{ darkButtonLabel }}</button>
           <button type="button" class="btn primary" :disabled="needsAttention || specState.acquiring || specState.busy || !spectrometerSelectionMatchesSession()" :title="validationError || (needsAttention ? '设备异常' : '启动采集')" @click="onStart">{{ startButtonLabel }}</button>
           <button type="button" class="btn" :disabled="!specState.acquiring" :title="specState.acquiring ? '停止采集' : '未采集中'" @click="stopSpecMeasure">停止</button>
-          <button type="button" class="btn" :disabled="specState.wavelengths.length === 0" :title="specState.wavelengths.length === 0 ? '尚未从光谱上获取光谱' : '送入光谱浏览'" @click="onSendToBrowser">保存/送入光谱浏览</button>
+          <button type="button" class="btn" :disabled="!canSendToBrowser" @click="onSendToBrowser">{{ activeState.exporting ? '正在保存…' : '保存/送入光谱浏览' }}</button>
         </div>
       </div>
     </div>
@@ -145,7 +145,7 @@
         <span class="axis-y" title="强度 Intensity (counts)">计数</span>
         <span class="axis-x" title="波长 λ (nm)">λ (nm)</span>
 
-        <div v-if="specState.acquiring" class="acquiring-pill">{{ acquiringPillText }}</div>
+        <div v-if="activeState.acquiring" class="acquiring-pill">{{ acquiringPillText }}</div>
 
         <svg v-if="plot" class="spec-svg" :viewBox="'0 0 ' + SVG_WIDTH + ' ' + SVG_HEIGHT" preserveAspectRatio="xMidYMid meet" role="img" aria-label="实时光谱曲线">
           <line v-for="t in plot.yTicks" :key="'y' + t.y" class="spec-grid" :x1="PAD.left" :y1="t.py" :x2="SVG_WIDTH - PAD.right" :y2="t.py" />
@@ -184,33 +184,10 @@
         </div>
       </div>
     </div>
-
-    <div class="spec-preview">
-      <div class="spec-preview-head">
-        <strong>本轮光谱预览（全部帧叠加）</strong>
-        <span v-if="activePreviewState.total" class="spec-frame-count">共 {{ previewVisibleCount }} / {{ activePreviewState.total }} 帧可见</span>
-        <button class="btn sm ghost" @click="showAllFrames" :disabled="!activePreviewState.frames.length">全部显示</button>
-        <button class="btn sm ghost" @click="hideAllFrames" :disabled="!activePreviewState.frames.length">全部隐藏</button>
-      </div>
-      <div class="spec-preview-canvas-wrap">
-        <canvas ref="previewCanvas" class="spec-preview-canvas" width="640" height="240" aria-label="本轮全部光谱帧叠加预览"></canvas>
-        <p v-if="activePreviewState.frames.length && !previewVisibleCount" class="spec-preview-empty">所有帧已隐藏，点击图例或「全部显示」恢复</p>
-      </div>
-      <div v-if="activePreviewState.frames.length" class="spec-legend" role="group" aria-label="帧图例：点击或回车显示/隐藏一帧">
-        <button v-for="frame in activePreviewState.frames" :key="frame.index" class="spec-legend-item"
-          :class="{ 'is-hidden': hiddenFrames.has(frame.index) }"
-          :aria-pressed="!hiddenFrames.has(frame.index)"
-          :title="'第 ' + frame.index + ' 帧（' + (frame.acquiredAt ? new Date(frame.acquiredAt * 1000).toLocaleTimeString() : '时间未知') + '）'"
-          @click="toggleFrameVisible(frame.index)">
-          <span class="spec-legend-mark"></span>
-          <span class="spec-legend-label">第 {{ frame.index }} 帧</span>
-        </button>
-      </div>
-    </div>
   </section>
 </template>
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import type { ExperimentDeviceDiagnostic, SpectrometerDeviceInfo } from '../lib/backend'
 import {
   watchState, ensureWatchConnected, chooseWatchDirectory, openWatchDirectory, startWatch, stopWatch, importLatestFromWatch,
@@ -218,11 +195,11 @@ import {
 import {
   specDraft, specState, ensureSpecConnected,
   captureSpecDark, startSpecMeasure, stopSpecMeasure, disconnectSpec, sendSpecToBrowser, loadLatestSpecFrame,
-  effectiveSpecTriggerMode, previewState, previewWavelengths,
+  effectiveSpecTriggerMode,
 } from '../lib/experimentSpectrometer'
 import {
   andorState, andorDraft, andorDetect, andorStartMeasure, andorStopMeasure, andorCaptureDark, andorDisconnect,
-  andorLoadLatestFrame, andorSendToBrowser, validateAndorDraft, andorPreviewState, andorPreviewWavelengths,
+  andorLoadLatestFrame, andorSendToBrowser, validateAndorDraft,
 } from '../lib/experimentAndor'
 import {
   spectrometerDevices, selectedDevice, selectedDriver, probeSpectrometers, selectSpectrometer,
@@ -257,7 +234,10 @@ const watchExpanded = ref(false)
 
 const driver = computed(() => selectedDriver.value)
 const activeState = computed(() => (driver.value === 'andor' ? andorState : specState))
-const activePreviewState = computed(() => (driver.value === 'andor' ? andorPreviewState : previewState))
+const canSendToBrowser = computed(() => {
+  const { hasLatestFrame, framesAcquired } = activeState.value
+  return hasLatestFrame && framesAcquired > 0 && !specState.exporting && !andorState.exporting
+})
 
 // 共用上方型号显示：0 台未检测到/检测中，1 台纯文本，2+ 台可键盘操作的型号菜单
 const showModelSelector = computed(() => !spectrometerDevices.probing && spectrometerDevices.devices.length >= 2)
@@ -287,7 +267,10 @@ const startButtonLabel = computed(() => {
     default: return '开始单次采集'
   }
 })
-const showProgress = computed(() => specDraft.mode === 'libs' || specDraft.mode === 'time-series' || specDraft.mode === 'continuous')
+const showProgress = computed(() => {
+  if (activeState.value.acquiring || activeState.value.framesAcquired > 0) return activeState.value.mode !== 'single'
+  return (driver.value === 'andor' ? andorDraft.mode : specDraft.mode) !== 'single'
+})
 
 const effectiveTriggerHardware = computed(() => effectiveSpecTriggerMode(specDraft.mode, specDraft.triggerMode) === 'hardware')
 
@@ -364,8 +347,10 @@ function onStart() {
   if (!validateDraft()) return
   void startSpecMeasure()
 }
-function onSendToBrowser() {
-  void sendSpecToBrowser().then(() => emit('open-browser'))
+async function onSendToBrowser() {
+  if (!canSendToBrowser.value) return
+  const result = await (driver.value === 'andor' ? andorSendToBrowser() : sendSpecToBrowser())
+  if (result) emit('open-browser')
 }
 // ---- 真实实时光谱画布（SVG 矢量，回退热目录最新）----
 const MAX_POINTS = 1024
@@ -374,19 +359,13 @@ const SVG_HEIGHT = 380
 const PAD = { left: 52, right: 18, top: 18, bottom: 30 }
 
 const spectrumData = computed(() => {
-  let xs: number[] = []
-  let ys: number[] = []
-  let source = ''
-  if (specState.wavelengths.length > 0 && specState.intensities.length > 0) {
-    xs = specState.wavelengths
-    ys = specState.intensities
-    source = '直连实时采谱'
-  } else if (watchState.latestSpectrum) {
+  let xs = activeState.value.wavelengths
+  let ys = activeState.value.intensities
+  if ((!xs.length || xs.length !== ys.length) && driver.value === 'avantes' && watchState.latestSpectrum) {
     xs = watchState.latestSpectrum.wavelengths
     ys = watchState.latestSpectrum.intensities
-    source = '热目录最新：' + watchState.latestSpectrum.file
   }
-  if (!xs.length || !ys.length) return null
+  if (!xs.length || xs.length !== ys.length) return null
   const stride = Math.max(1, Math.ceil(xs.length / MAX_POINTS))
   const dx: number[] = []
   const dy: number[] = []
@@ -394,7 +373,7 @@ const spectrumData = computed(() => {
     dx.push(xs[i])
     dy.push(ys[i])
   }
-  return { xs: dx, ys: dy, source, fullLength: xs.length }
+  return { xs: dx, ys: dy, fullLength: xs.length }
 })
 
 const plot = computed(() => {
@@ -433,23 +412,23 @@ const plot = computed(() => {
 })
 
 const statusRange = computed(() => {
-  if (specState.wavelengthMin != null && specState.wavelengthMax != null) {
-    return specState.wavelengthMin.toFixed(1) + ' – ' + specState.wavelengthMax.toFixed(1) + ' nm'
+  if (activeState.value.wavelengthMin != null && activeState.value.wavelengthMax != null) {
+    return activeState.value.wavelengthMin.toFixed(1) + ' – ' + activeState.value.wavelengthMax.toFixed(1) + ' nm'
   }
   const p = plot.value
   if (p) return p.xMin.toFixed(1) + ' – ' + p.xMax.toFixed(1) + ' nm'
   return '-- nm'
 })
-const statusPixels = computed(() => specState.numPixels > 0 ? String(specState.numPixels) : (spectrumData.value ? String(spectrumData.value.fullLength) : '2048'))
+const statusPixels = computed(() => activeState.value.numPixels > 0 ? String(activeState.value.numPixels) : (spectrumData.value ? String(spectrumData.value.fullLength) : '2048'))
 const statusPeak = computed(() => {
-  if (specState.peakIntensity != null && specState.peakWavelengthNm != null) {
-    return specState.peakIntensity + ' counts @ ' + specState.peakWavelengthNm.toFixed(1) + ' nm'
+  if (activeState.value.peakIntensity != null && activeState.value.peakWavelengthNm != null) {
+    return activeState.value.peakIntensity + ' counts @ ' + activeState.value.peakWavelengthNm.toFixed(1) + ' nm'
   }
   const p = plot.value
   if (p) return p.peakY.toFixed(0) + ' counts @ ' + p.peakX.toFixed(1) + ' nm'
   return '-- counts'
 })
-const statusSaturated = computed(() => specState.saturated)
+const statusSaturated = computed(() => activeState.value.saturated)
 
 const acquiringPillText = computed(() => {
   if (activeState.value.triggerMode === 'hardware') return '等待外触发…'
@@ -465,11 +444,10 @@ const phaseText = computed(() => {
     case 'acquiring': return '正在采集帧'
     case 'stopping': return '正在停止采集'
     case 'error': return '采集出错'
-    default: return '空闲'
+    default: return activeState.value.completionNotice || '空闲'
   }
 })
 
-// ---- 本轮全帧叠加预览（新增）----
 const andorBadgeClass = computed(() => {
   if (!andorState.connected && !andorState.acquiring) return 'is-muted'
   return andorState.acquiring ? 'is-ok' : 'is-warning'
@@ -508,27 +486,6 @@ function onAndorStart() {
   andorValidationError.value = ''
   void andorStartMeasure()
 }
-function onAndorSendToBrowser() {
-  void andorSendToBrowser().then(() => emit('open-browser'))
-}
-
-const previewCanvas = ref<HTMLCanvasElement | null>(null)
-const hiddenFrames = reactive(new Set<number>())
-const previewVisibleCount = computed(() => activePreviewState.value.frames.filter((f) => !hiddenFrames.has(f.index)).length)
-
-function toggleFrameVisible(index: number) {
-  if (hiddenFrames.has(index)) hiddenFrames.delete(index)
-  else hiddenFrames.add(index)
-  drawPreview()
-}
-function showAllFrames() { hiddenFrames.clear(); drawPreview() }
-function hideAllFrames() { for (const frame of activePreviewState.value.frames) hiddenFrames.add(frame.index); drawPreview() }
-
-watch(() => activePreviewState.value.frames.length, () => nextTick(drawPreview))
-watch(() => activeState.value.framesAcquired, () => nextTick(drawPreview))
-watch(() => activeState.value.wavelengths, () => nextTick(drawPreview))
-watch(hiddenFrames, () => drawPreview(), { deep: true })
-
 onMounted(async () => {
   await probeSpectrometers()
   // 单台自动选中后即建立会话，保证首次采集落到正确设备；多台等待用户选择。
@@ -543,7 +500,6 @@ onMounted(async () => {
     void loadLatestSpecFrame()
     void ensureWatchConnected()
   }
-  nextTick(drawPreview)
 })
 
 function onDeviceChange(event: Event) {
@@ -563,85 +519,6 @@ function onRelease() {
 }
 function onAndorConnect() {
   if (spectrometerDevices.selectedId) void selectSpectrometer(spectrometerDevices.selectedId)
-}
-function drawPreview() {
-  const canvas = previewCanvas.value
-  if (!canvas) return
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return
-  const dpr = window.devicePixelRatio || 1
-  const cssWidth = canvas.clientWidth || 640
-  const cssHeight = canvas.clientHeight || 240
-  if (canvas.width !== Math.round(cssWidth * dpr) || canvas.height !== Math.round(cssHeight * dpr)) {
-    canvas.width = Math.round(cssWidth * dpr)
-    canvas.height = Math.round(cssHeight * dpr)
-  }
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-  ctx.clearRect(0, 0, cssWidth, cssHeight)
-  const css = getComputedStyle(canvas)
-  const mutedColor = css.color || '#888'
-  const wavelengths = driver.value === 'andor' ? andorPreviewWavelengths() : previewWavelengths()
-  const visible = activePreviewState.value.frames.filter((f) => !hiddenFrames.has(f.index) && f.intensities.length)
-  if (!wavelengths.length || !visible.length) {
-    ctx.fillStyle = mutedColor
-    ctx.font = '13px sans-serif'
-    ctx.fillText(visible.length ? '所有帧已隐藏' : '暂无光谱帧', 16, cssHeight / 2)
-    return
-  }
-  const pad = { left: 44, right: 16, top: 14, bottom: 28 }
-  const plotW = cssWidth - pad.left - pad.right
-  const plotH = cssHeight - pad.top - pad.bottom
-  const xMin = wavelengths[0]
-  const xMax = wavelengths[wavelengths.length - 1]
-  // 批量帧可能超过 Math.max 参数上限：循环求最大值
-  let yMax = 1
-  for (const frame of visible) { for (const v of frame.intensities) { if (v > yMax) yMax = v } }
-  yMax *= 1.08
-  const x = (w: number) => pad.left + ((w - xMin) / (xMax - xMin || 1)) * plotW
-  const y = (v: number) => pad.top + plotH - (v / yMax) * plotH
-
-  ctx.strokeStyle = 'rgba(127,127,127,0.25)'
-  ctx.fillStyle = mutedColor
-  ctx.font = '11px sans-serif'
-  ctx.lineWidth = 1
-  for (let i = 0; i <= 4; i++) {
-    const gy = pad.top + (plotH * i) / 4
-    ctx.beginPath(); ctx.moveTo(pad.left, gy); ctx.lineTo(pad.left + plotW, gy); ctx.stroke()
-    ctx.fillText(String(Math.round(yMax * (1 - i / 4))), 6, gy + 4)
-  }
-  ctx.fillText(String(Math.round(xMin)), pad.left, cssHeight - 8)
-  ctx.fillText(String(Math.round(xMax)), pad.left + plotW - 24, cssHeight - 8)
-
-  // 统一主题色：曲线不靠颜色区分，编号区分
-  const stroke = css.getPropertyValue('--accent').trim() || css.color || '#0af'
-  ctx.strokeStyle = stroke
-  ctx.lineWidth = 1.4
-  const labelSlots: Array<{ y: number; label: string }> = []
-  for (const frame of visible) {
-    ctx.beginPath()
-    let started = false
-    for (let i = 0; i < frame.intensities.length; i++) {
-      const px = x(wavelengths[i])
-      const py = y(frame.intensities[i])
-      if (!started) { ctx.moveTo(px, py); started = true }
-      else ctx.lineTo(px, py)
-    }
-    ctx.stroke()
-    // 编号标记：放在曲线峰值附近，重叠时纵向避让，不裁在图外
-    let peakValue = -Infinity
-    for (const v of frame.intensities) { if (v > peakValue) peakValue = v }
-    const peakIdx = frame.intensities.indexOf(peakValue)
-    const label = '第' + frame.index + '帧'
-    let labelY = y(frame.intensities[peakIdx]) - 6
-    for (const slot of labelSlots) {
-      if (Math.abs(slot.y - labelY) < 14) labelY = slot.y - 14
-    }
-    labelY = Math.max(pad.top + 12, Math.min(labelY, pad.top + plotH - 4))
-    const labelX = Math.max(pad.left + 2, Math.min(x(wavelengths[peakIdx]) + 4, pad.left + plotW - 44))
-    labelSlots.push({ y: labelY, label })
-    ctx.fillStyle = stroke
-    ctx.fillText(label, labelX, labelY)
-  }
 }
 </script>
 
@@ -717,20 +594,6 @@ function drawPreview() {
 .spec-watch-options{display:flex;gap:10px;flex-wrap:wrap;align-items:end;border-top:1px solid var(--border);padding-top:8px}
 .spec-watch-last{margin:0;font-size:var(--text-aux);color:var(--muted);overflow-wrap:anywhere}
 .link-btn{margin-left:8px;padding:0;border:0;background:none;color:var(--accent-text);text-decoration:underline;cursor:pointer;font-size:var(--text-aux)}
-.spec-preview { display: flex; flex-direction: column; gap: 8px }
-.spec-preview-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap }
-.spec-preview-head strong { font-size: var(--text-subsection) }
-.spec-frame-count { font-size: var(--text-aux); color: var(--muted) }
-.spec-preview-canvas-wrap { position: relative; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft); padding: 6px }
-.spec-preview-canvas { display: block; width: 100%; height: 240px }
-.spec-preview-empty { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; color: var(--muted); font-size: var(--text-aux); pointer-events: none }
-.spec-legend { display: flex; flex-wrap: wrap; gap: 6px; max-height: 96px; overflow-y: auto; padding: 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-soft) }
-.spec-legend-item { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-aux); cursor: pointer }
-.spec-legend-item:hover { border-color: var(--faint) }
-.spec-legend-item:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px }
-.spec-legend-item.is-hidden { opacity: .45; text-decoration: line-through }
-.spec-legend-mark { width: 8px; height: 8px; border-radius: 50%; background: var(--accent) }
-.spec-legend-item.is-hidden .spec-legend-mark { background: var(--muted) }
 @media (max-width: 640px) { .spec-params-controls { justify-content: flex-start } }
 .spec-driver-bar{display:flex;align-items:center;gap:10px;padding:8px 14px;border-bottom:1px solid var(--border,#e3e8ef)}
 .spec-driver-bar .param{margin:0}

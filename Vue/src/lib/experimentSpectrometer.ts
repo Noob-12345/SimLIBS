@@ -109,6 +109,7 @@ export const specState = reactive({
   hasLatestFrame: false,
   streamConnected: false,
   busy: false,
+  exporting: false,
   notice: '',
   error: '',
   phase: 'idle' as SpecPhase,
@@ -318,6 +319,10 @@ function applyStatus(status: SpectrometerStatus | null | undefined) {
   specState.lastError = status.last_error
   specState.hasLatestFrame = status.has_latest_frame ?? (specState.intensities.length > 0)
   specState.runId = status.run_id ?? specState.runId
+  const completed = status.phase === 'idle' && !status.acquiring && !status.last_error
+    && status.frames_acquired > 0 && status.mode !== 'continuous'
+    && (status.mode === 'single' || status.frames_acquired >= status.frame_count)
+  specState.completionNotice = completed ? '采集完成（' + status.frames_acquired + ' 帧）' : ''
 }
 
 // ---- 运行守卫：防止重复启动（直接 vs 直接、直接 vs 联合）----
@@ -347,7 +352,6 @@ export async function refreshSpecStatus() {
   applyStatusTrusted(status, specRun.value != null || coordinatorState.active)
   if (specState.phase === 'acquiring' || specState.phase === 'arming' || specState.phase === 'waiting-trigger') {
     specRun.value = specRun.value ?? { kind: 'direct', startedAt: Date.now() }
-    if (specState.runId) void syncPreviewFrames()
   }
   return status
 }
@@ -372,128 +376,6 @@ export async function readLatestSpecFrame(): Promise<{ ready: boolean; intensiti
   } catch {
     return null
   }
-}
-
-// ---- LIBS 预览：全部有效帧按序号追加，缺口用补取接口补齐 ----
-
-export interface PreviewFrame { index: number; intensities: number[]; acquiredAt: number | null }
-
-export const previewState = reactive({
-  runId: null as string | null,
-  wavelengths: [] as number[],
-  frames: [] as PreviewFrame[],
-  total: 0,
-  loading: false,
-  error: '',
-  lastConfirmedIndex: 0,
-})
-
-export const previewSelection = reactive({ index: 0, autoFollow: true })
-
-export function clearPreviewFrames() {
-  previewState.runId = null
-  previewState.wavelengths = []
-  previewState.frames = []
-  previewState.total = 0
-  previewState.lastConfirmedIndex = 0
-  previewSelection.index = 0
-  previewSelection.autoFollow = true
-}
-
-function previewHasFrame(index: number): boolean {
-  return previewState.frames.some((f) => f.index === index)
-}
-
-function recomputeConfirmedIndex() {
-  let n = 0
-  while (previewHasFrame(n + 1)) n += 1
-  previewState.lastConfirmedIndex = n
-}
-
-interface PreviewPageData { run_id: string | null; wavelengths: number[]; frames: Array<{ index: number; intensities: number[]; acquired_at: number | null }>; total: number }
-
-function ingestPreviewFrames(frames: PreviewFrame[], runId: string | null, total: number | null): boolean {
-  if (runId && previewState.runId && runId !== previewState.runId) return false
-  if (runId && !previewState.runId) previewState.runId = runId
-  for (const frame of frames) {
-    if (!previewHasFrame(frame.index)) previewState.frames.push(frame)
-  }
-  if (frames.length) previewState.frames.sort((a, b) => a.index - b.index)
-  if (total != null) previewState.total = total
-  recomputeConfirmedIndex()
-  return true
-}
-
-// 从已确认连续索引按页取到总数：校验 run_id、去重排序，避免混序/旧响应落入下一批
-export async function syncPreviewFrames(): Promise<void> {
-  const runId = specState.runId
-  if (!runId || previewState.loading) return
-  if (previewState.total > 0 && previewState.lastConfirmedIndex >= previewState.total) return
-  previewState.loading = true
-  previewState.error = ''
-  try {
-    let after = previewState.lastConfirmedIndex
-    let pages = 0
-    while (pages < 64) {
-      pages += 1
-      const query: URLSearchParams = new URLSearchParams({ run_id: runId, after: String(after), limit: '32' })
-      const data: PreviewPageData | null = await request<PreviewPageData>('/experiment/spectrometer/preview-frames?' + query.toString())
-      if (!data || (data.run_id && data.run_id !== runId)) break
-      if (data.wavelengths?.length) previewState.wavelengths = data.wavelengths
-      const mapped: PreviewFrame[] = (data.frames || []).map((f) => ({ index: f.index, intensities: f.intensities, acquiredAt: f.acquired_at ?? null }))
-      const ok = ingestPreviewFrames(mapped, data.run_id, data.total ?? null)
-      if (!ok) break
-      if (!mapped.length) break
-      const maxIndex = mapped.reduce((m, f) => Math.max(m, f.index), 0)
-      after = maxIndex
-      if (previewState.lastConfirmedIndex >= previewState.total) break
-      if (mapped.length < 32) break
-    }
-  } catch {
-    previewState.error = '预览帧补取失败，仅展示已收到的帧'
-  } finally {
-    previewState.loading = false
-  }
-}
-
-// SSE 新帧到达：追加已知帧，缺口按序号补取；用户看旧帧时不被抢回
-export function onPreviewFrameArrived(status: SpectrometerStatus) {
-  if (!status.intensities?.length || status.wavelengths?.length !== status.intensities.length) return
-  const acquiredIndex = specState.framesAcquired
-  if (acquiredIndex <= 0) return
-  if (status.run_id && status.run_id !== previewState.runId) {
-    clearPreviewFrames()
-    previewState.runId = status.run_id ?? null
-  }
-  const frame: PreviewFrame = { index: acquiredIndex, intensities: status.intensities, acquiredAt: status.last_acquired_at ?? null }
-  if (!previewHasFrame(frame.index)) previewState.frames.push(frame)
-  recomputeConfirmedIndex()
-  previewState.total = Math.max(previewState.total, acquiredIndex)
-  if (previewSelection.autoFollow) previewSelection.index = frame.index
-  // 有缺口则按序号补取（SSE 跳号/断流恢复）
-  if (acquiredIndex > previewState.lastConfirmedIndex + 1 || previewState.lastConfirmedIndex + 1 < previewState.total) {
-    void syncPreviewFrames()
-  }
-}
-
-export function selectPreviewFrame(index: number) {
-  previewSelection.autoFollow = false
-  previewSelection.index = index
-}
-
-export function followLatestPreviewFrame() {
-  previewSelection.autoFollow = true
-  const max = previewState.frames.reduce((m, f) => Math.max(m, f.index), 0)
-  previewSelection.index = max
-}
-
-export function currentPreviewFrame(): PreviewFrame | null {
-  if (!previewState.frames.length) return null
-  return previewState.frames.find((f) => f.index === previewSelection.index) ?? previewState.frames[previewState.frames.length - 1]
-}
-
-export function previewWavelengths(): number[] {
-  return previewState.wavelengths.length ? previewState.wavelengths : specState.wavelengths
 }
 
 // ---- SSE 实时流消费（fetch + ReadableStream，禁用 EventSource）----
@@ -563,18 +445,7 @@ async function consumeSpecStream(signal: AbortSignal) {
         try {
           const event = JSON.parse(payload) as { type?: string; status?: SpectrometerStatus }
           if (event.status) {
-            const wasIdle = specState.phase === 'idle'
             applyStatusTrusted(event.status, specRun.value != null || coordinatorState.active)
-            if (event.status.run_id && event.status.run_id !== previewState.runId) {
-              clearPreviewFrames()
-              previewState.runId = event.status.run_id ?? null
-            }
-            if (wasIdle && specState.phase !== 'idle' && specState.phase !== 'stopping') {
-              // 新一批开始：清空上一批视图
-              clearPreviewFrames()
-              previewState.runId = event.status.run_id ?? null
-            }
-            onPreviewFrameArrived(event.status)
           }
         } catch {
           // 忽略无法解析的单帧
@@ -595,11 +466,6 @@ async function consumeSpecStream(signal: AbortSignal) {
 watch(() => specState.connected || coordinatorState.active, (value) => {
   if (value) startSpecStream()
   else stopSpecStream()
-})
-
-// 重连后按序号补齐缺口（不重开手动隐藏的帧）
-watch(() => specState.streamConnected, (connected) => {
-  if (connected && specState.runId) void syncPreviewFrames()
 })
 
 export async function ensureSpecConnected() {
@@ -653,7 +519,6 @@ export async function startSpecMeasure() {
       specState.notice = '参数已提交，SDK 应用回执待确认'
     }
     specState.completionNotice = ''
-    clearPreviewFrames()
     startSpecStream()
     specRun.value = { kind: 'direct', startedAt: Date.now() }
   } catch (e) {
@@ -671,7 +536,6 @@ export async function stopSpecMeasure() {
     const status = await request<SpectrometerStatus>('/experiment/spectrometer/stop', {})
     applyStatusTrusted(status, true)
     specState.notice = '已停止采集（人工停止，未达采集次数目标）'
-    void syncPreviewFrames()
   } catch (e) {
     specState.error = String(e instanceof Error ? e.message : e)
   } finally {
@@ -693,27 +557,34 @@ export async function disconnectSpec() {
   } finally { specState.busy = false }
 }
 
+export interface SpectrumExport {
+  file: string
+  documents: Array<{ info: ImportInfo; selection: Selection; measurement: Measurement }>
+  frame_count: number
+}
+
 export async function sendSpecToBrowser(name?: string) {
+  if (specState.exporting || !specState.hasLatestFrame || specState.framesAcquired <= 0) return null
+  specState.exporting = true
+  specState.error = ''
   try {
-    const data = await request<{ file: string; payload: ImportInfo }>('/experiment/spectrometer/send-to-browser', {
+    const data = await request<SpectrumExport>('/experiment/spectrometer/send-to-browser', {
       name,
-    }, true)
-    const measurement: Measurement = {
-      name: data.file, format: 'csv', sha256: '', unit: 'nm', nodes: specState.wavelengths.length,
-      xs: specState.wavelengths,
-      curves: [{ id: 'spectrometer', label: data.file, ys: specState.intensities }],
-      provenance: { source: 'spectrometer' },
+      all_frames: true,
+    })
+    if (!data.documents?.length) throw new Error('未返回可导入的光谱数据')
+    for (const { info, selection, measurement } of data.documents) {
+      ingestWatchedSpectrum(info, measurement, selection, { mode: 'append', keepView: true })
     }
-    const selection: Selection = { sheet: '', start: '', x: 'Wavelength (nm)', ys: [data.file], unit: 'nm', duplicates: 'keep', frame: '', curves: [] }
-    ingestWatchedSpectrum(data.payload, measurement, selection, { mode: 'append', keepView: true })
-    specState.notice = '已送入光谱浏览器：' + data.file
+    specState.notice = '已送入光谱浏览器：' + data.file + '（' + data.frame_count + ' 帧）'
     return data
   } catch (e) {
     specState.error = String(e instanceof Error ? e.message : e)
     return null
+  } finally {
+    specState.exporting = false
   }
 }
-
 
 export function disposeSpecStream() {
   specDisposed = true

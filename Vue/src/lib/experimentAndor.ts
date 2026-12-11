@@ -1,6 +1,7 @@
 import { reactive, ref, watch } from 'vue'
 import { request, service } from './backend'
-import { ingestWatchedSpectrum, type ImportInfo, type Measurement, type Selection } from './spectrumBrowser'
+import { ingestWatchedSpectrum } from './spectrumBrowser'
+import type { SpectrumExport } from './experimentSpectrometer'
 import { coordinatorState } from './experimentCoordinator'
 
 // Andor live spectrometer additive contract (mirrors experimentSpectrometer.ts; unit differences noted below).
@@ -125,6 +126,7 @@ export const andorState = reactive({
   hasLatestFrame: false,
   streamConnected: false,
   busy: false,
+  exporting: false,
   notice: '',
   error: '',
   phase: 'idle' as AndorPhase,
@@ -366,6 +368,10 @@ function applyStatus(status: AndorStatus | null | undefined) {
   andorState.lastError = status.last_error
   andorState.hasLatestFrame = status.has_latest_frame ?? (andorState.intensities.length > 0)
   andorState.runId = status.run_id ?? andorState.runId
+  const completed = status.phase === 'idle' && !status.acquiring && !status.last_error
+    && status.frames_acquired > 0 && status.mode !== 'continuous'
+    && (status.mode === 'single' || status.frames_acquired >= status.frame_count)
+  andorState.completionNotice = completed ? '采集完成（' + status.frames_acquired + ' 帧）' : ''
   const caps = status.capabilities
   if (caps) {
     andorState.integrationTimeMinUs = caps.integration_time_min_us
@@ -402,7 +408,6 @@ export async function refreshAndorStatus() {
   applyStatusTrusted(status, andorRun.value != null || coordinatorState.active)
   if (andorState.phase === 'acquiring' || andorState.phase === 'arming' || andorState.phase === 'waiting-trigger') {
     andorRun.value = andorRun.value ?? { kind: 'direct', startedAt: Date.now() }
-    if (andorState.runId) void syncAndorPreviewFrames()
   }
   return status
 }
@@ -485,125 +490,6 @@ export async function readLatestAndorFrame(): Promise<{ ready: boolean; intensit
   }
 }
 
-// ---- Andor preview: all-frame overlay preview, gaps filled via fetch endpoint ----
-
-export interface AndorPreviewFrame { index: number; intensities: number[]; acquiredAt: number | null }
-
-export const andorPreviewState = reactive({
-  runId: null as string | null,
-  wavelengths: [] as number[],
-  frames: [] as AndorPreviewFrame[],
-  total: 0,
-  loading: false,
-  error: '',
-  lastConfirmedIndex: 0,
-})
-
-export const andorPreviewSelection = reactive({ index: 0, autoFollow: true })
-
-export function clearAndorPreviewFrames() {
-  andorPreviewState.runId = null
-  andorPreviewState.wavelengths = []
-  andorPreviewState.frames = []
-  andorPreviewState.total = 0
-  andorPreviewState.lastConfirmedIndex = 0
-  andorPreviewSelection.index = 0
-  andorPreviewSelection.autoFollow = true
-}
-
-function andorPreviewHasFrame(index: number): boolean {
-  return andorPreviewState.frames.some((f) => f.index === index)
-}
-
-function andorRecomputeConfirmedIndex() {
-  let n = 0
-  while (andorPreviewHasFrame(n + 1)) n += 1
-  andorPreviewState.lastConfirmedIndex = n
-}
-
-interface AndorPreviewPageData { run_id: string | null; wavelengths: number[]; frames: Array<{ index: number; intensities: number[]; acquired_at: number | null }>; total: number }
-
-function ingestAndorPreviewFrames(frames: AndorPreviewFrame[], runId: string | null, total: number | null): boolean {
-  if (runId && andorPreviewState.runId && runId !== andorPreviewState.runId) return false
-  if (runId && !andorPreviewState.runId) andorPreviewState.runId = runId
-  for (const frame of frames) {
-    if (!andorPreviewHasFrame(frame.index)) andorPreviewState.frames.push(frame)
-  }
-  if (frames.length) andorPreviewState.frames.sort((a, b) => a.index - b.index)
-  if (total != null) andorPreviewState.total = total
-  andorRecomputeConfirmedIndex()
-  return true
-}
-
-export async function syncAndorPreviewFrames(): Promise<void> {
-  const runId = andorState.runId
-  if (!runId || andorPreviewState.loading) return
-  if (andorPreviewState.total > 0 && andorPreviewState.lastConfirmedIndex >= andorPreviewState.total) return
-  andorPreviewState.loading = true
-  andorPreviewState.error = ''
-  try {
-    let after = andorPreviewState.lastConfirmedIndex
-    let pages = 0
-    while (pages < 64) {
-      pages += 1
-      const query: URLSearchParams = new URLSearchParams({ run_id: runId, after: String(after), limit: '32' })
-      const data: AndorPreviewPageData | null = await request<AndorPreviewPageData>('/experiment/andor/preview-frames?' + query.toString())
-      if (!data || (data.run_id && data.run_id !== runId)) break
-      if (data.wavelengths?.length) andorPreviewState.wavelengths = data.wavelengths
-      const mapped: AndorPreviewFrame[] = (data.frames || []).map((f) => ({ index: f.index, intensities: f.intensities, acquiredAt: f.acquired_at ?? null }))
-      const ok = ingestAndorPreviewFrames(mapped, data.run_id, data.total ?? null)
-      if (!ok) break
-      if (!mapped.length) break
-      const maxIndex = mapped.reduce((m, f) => Math.max(m, f.index), 0)
-      after = maxIndex
-      if (andorPreviewState.lastConfirmedIndex >= andorPreviewState.total) break
-      if (mapped.length < 32) break
-    }
-  } catch {
-    andorPreviewState.error = 'preview frame backfill failed; showing received frames only'
-  } finally {
-    andorPreviewState.loading = false
-  }
-}
-
-export function onAndorPreviewFrameArrived(status: AndorStatus) {
-  if (!status.intensities?.length || status.wavelengths?.length !== status.intensities.length) return
-  const acquiredIndex = andorState.framesAcquired
-  if (acquiredIndex <= 0) return
-  if (status.run_id && status.run_id !== andorPreviewState.runId) {
-    clearAndorPreviewFrames()
-    andorPreviewState.runId = status.run_id ?? null
-  }
-  const frame: AndorPreviewFrame = { index: acquiredIndex, intensities: status.intensities, acquiredAt: status.last_acquired_at ?? null }
-  if (!andorPreviewHasFrame(frame.index)) andorPreviewState.frames.push(frame)
-  andorRecomputeConfirmedIndex()
-  andorPreviewState.total = Math.max(andorPreviewState.total, acquiredIndex)
-  if (andorPreviewSelection.autoFollow) andorPreviewSelection.index = frame.index
-  if (acquiredIndex > andorPreviewState.lastConfirmedIndex + 1 || andorPreviewState.lastConfirmedIndex + 1 < andorPreviewState.total) {
-    void syncAndorPreviewFrames()
-  }
-}
-
-export function selectAndorPreviewFrame(index: number) {
-  andorPreviewSelection.autoFollow = false
-  andorPreviewSelection.index = index
-}
-
-export function followLatestAndorPreviewFrame() {
-  andorPreviewSelection.autoFollow = true
-  const max = andorPreviewState.frames.reduce((m, f) => Math.max(m, f.index), 0)
-  andorPreviewSelection.index = max
-}
-
-export function currentAndorPreviewFrame(): AndorPreviewFrame | null {
-  if (!andorPreviewState.frames.length) return null
-  return andorPreviewState.frames.find((f) => f.index === andorPreviewSelection.index) ?? andorPreviewState.frames[andorPreviewState.frames.length - 1]
-}
-
-export function andorPreviewWavelengths(): number[] {
-  return andorPreviewState.wavelengths.length ? andorPreviewState.wavelengths : andorState.wavelengths
-}
-
 // ---- SSE live stream consumption (fetch + ReadableStream; EventSource forbidden) ----
 
 let andorStreamController: AbortController | undefined
@@ -670,17 +556,7 @@ async function consumeAndorStream(signal: AbortSignal) {
         try {
           const event = JSON.parse(payload) as { type?: string; status?: AndorStatus }
           if (event.status) {
-            const wasIdle = andorState.phase === 'idle'
             applyStatusTrusted(event.status, andorRun.value != null || coordinatorState.active)
-            if (event.status.run_id && event.status.run_id !== andorPreviewState.runId) {
-              clearAndorPreviewFrames()
-              andorPreviewState.runId = event.status.run_id ?? null
-            }
-            if (wasIdle && andorState.phase !== 'idle' && andorState.phase !== 'stopping') {
-              clearAndorPreviewFrames()
-              andorPreviewState.runId = event.status.run_id ?? null
-            }
-            onAndorPreviewFrameArrived(event.status)
           }
         } catch {
           // ignore unparseable single frames
@@ -700,10 +576,6 @@ async function consumeAndorStream(signal: AbortSignal) {
 watch(() => andorState.connected || coordinatorState.active, (value) => {
   if (value) startAndorStream()
   else stopAndorStream()
-})
-
-watch(() => andorState.streamConnected, (connected) => {
-  if (connected && andorState.runId) void syncAndorPreviewFrames()
 })
 
 export async function andorCaptureDark() {
@@ -748,7 +620,6 @@ export async function andorStartMeasure() {
       andorState.notice = 'parameters submitted; SDK apply receipt pending'
     }
     andorState.completionNotice = ''
-    clearAndorPreviewFrames()
     startAndorStream()
     andorRun.value = { kind: 'direct', startedAt: Date.now() }
   } catch (e) {
@@ -766,7 +637,6 @@ export async function andorStopMeasure() {
     const status = await request<AndorStatus>('/experiment/andor/stop', {})
     applyStatusTrusted(status, true)
     andorState.notice = 'acquisition stopped (manual; target frame count not reached)'
-    void syncAndorPreviewFrames()
   } catch (e) {
     andorState.error = String(e instanceof Error ? e.message : e)
   } finally {
@@ -789,23 +659,25 @@ export async function andorDisconnect() {
 }
 
 export async function andorSendToBrowser(name?: string) {
+  if (andorState.exporting || !andorState.hasLatestFrame || andorState.framesAcquired <= 0) return null
+  andorState.exporting = true
+  andorState.error = ''
   try {
-    const data = await request<{ file: string; payload: ImportInfo }>('/experiment/andor/send-to-browser', {
+    const data = await request<SpectrumExport>('/experiment/andor/send-to-browser', {
       name,
-    }, true)
-    const measurement: Measurement = {
-      name: data.file, format: 'csv', sha256: '', unit: 'nm', nodes: andorState.wavelengths.length,
-      xs: andorState.wavelengths,
-      curves: [{ id: 'andor', label: data.file, ys: andorState.intensities }],
-      provenance: { source: 'andor' },
+      all_frames: true,
+    })
+    if (!data.documents?.length) throw new Error('未返回可导入的光谱数据')
+    for (const { info, selection, measurement } of data.documents) {
+      ingestWatchedSpectrum(info, measurement, selection, { mode: 'append', keepView: true })
     }
-    const selection: Selection = { sheet: '', start: '', x: 'Wavelength (nm)', ys: [data.file], unit: 'nm', duplicates: 'keep', frame: '', curves: [] }
-    ingestWatchedSpectrum(data.payload, measurement, selection, { mode: 'append', keepView: true })
-    andorState.notice = 'sent to spectrum browser: ' + data.file
+    andorState.notice = '已送入光谱浏览器：' + data.file + '（' + data.frame_count + ' 帧）'
     return data
   } catch (e) {
     andorState.error = String(e instanceof Error ? e.message : e)
     return null
+  } finally {
+    andorState.exporting = false
   }
 }
 

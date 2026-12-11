@@ -4,6 +4,8 @@ import type { EnergyMeterDeviceInfo, ExperimentDeviceDiagnostic } from '../lib/b
 import {
   energyState,
   energyDraft,
+  energyDurationSeconds,
+  energyAvgCountChange,
   ensureEnergyConnected,
   startEnergyMonitor,
   pauseEnergyMonitor,
@@ -15,6 +17,7 @@ import {
   toDisplayUnit,
   persistDisplayDigits,
   digitsForResolution,
+  type StartEnergyMonitorOptions,
 } from '../lib/experimentEnergy'
 import EnergyTrendChart from './EnergyTrendChart.vue'
 
@@ -208,7 +211,7 @@ const effectiveWavelength = computed(() => {
 // ---- 按钮状态 ----
 const canStart = computed(() => !energyState.busy && state.value !== 'error' && state.value !== 'warning' && (energyState.paused || !energyState.monitoring))
 const canPause = computed(() => energyState.monitoring && !energyState.paused && !energyState.busy)
-const canStop = computed(() => energyState.monitoring && !energyState.busy)
+const canStop = computed(() => (energyState.connected || energyState.monitoring) && !energyState.busy)
 const canClear = computed(() => energyState.shotCount > 0 && !energyState.busy)
 const isPaused = computed(() => energyState.paused && energyState.monitoring)
 const startLabel = computed(() => isPaused.value ? '继续监控' : '开始监控')
@@ -221,17 +224,6 @@ function parseNumber(raw: string): number | null {
   return Number.isFinite(n) ? n : null
 }
 
-// 采集时间面板以秒输入；本地 ref 保留原文，内部仍保持 REST/energyDraft 的毫秒字段。
-const avgTimeSecondsText = ref('')
-const avgTimeSecondsPlaceholder = computed(() => {
-  const ms = energyState.avgTimeMs
-  return ms != null && ms > 0 ? String(ms / 1000) : '10 s'
-})
-// 秒输入同步毫秒草稿，使一键采集与独立启采使用同一份参数；无效或空则清空。
-watch(avgTimeSecondsText, seconds => {
-  const s = parseNumber(seconds.trim())
-  energyDraft.avgTimeMs = s == null ? '' : String(Math.round(s * 1000))
-})
 function parseThreshold(raw: string): number | null {
   const cleaned = raw.replace('%', '').trim()
   if (cleaned === '') return null
@@ -263,10 +255,7 @@ function validateEnergyDraft(): string {
     const upper = typeof max === 'number' && max > 0 ? max : 100
     return '触发阈值需为 ' + lower + '–' + upper + '%'
   }
-  if (avgTimeSecondsText.value.trim() !== '') {
-    const at = parseNumber(avgTimeSecondsText.value)
-    if (!at || at <= 0) return '采集时间需为正数（秒）'
-  }
+  if (energyDraft.durationSeconds.trim() && energyDurationSeconds.value == null) return '采集时间需为正数（秒）'
   if (energyDraft.avgCount.trim() !== '') {
     const ac = parseNumber(energyDraft.avgCount)
     if (!ac || ac <= 0) return '平均次数需为正整数'
@@ -288,15 +277,6 @@ async function pushThreshold() {
   const tl = parseThreshold(energyDraft.threshold)
   if (tl == null || !triggerSupported.value) return
   await applyEnergyParams({ trigger_threshold: tl })
-}
-async function pushAvg() {
-  const params: { avg_time_ms?: number; avg_count?: number } = {}
-  const atSeconds = parseNumber(avgTimeSecondsText.value)
-  if (atSeconds != null && atSeconds > 0) params.avg_time_ms = Math.round(atSeconds * 1000)
-  const ac = parseNumber(energyDraft.avgCount)
-  if (ac != null && ac > 0) params.avg_count = Math.floor(ac)
-  if (params.avg_time_ms == null && params.avg_count == null) return
-  await applyEnergyParams(params)
 }
 function onWavelengthBlur() {
   const wl = parseNumber(energyDraft.wavelength)
@@ -325,14 +305,20 @@ function onThresholdBlur() {
   normalizeThresholdInput()
   if (energyState.connected) void pushThreshold()
 }
-function onAvgTimeBlur() { if (energyState.connected) void pushAvg() }
-function onAvgCountBlur() { if (energyState.connected) void pushAvg() }
+function onAvgCountBlur() {
+  const count = energyAvgCountChange()
+  if (energyState.connected && count != null) void applyEnergyParams({ avg_count: count })
+}
 
 async function onStart() {
   const invalid = validateEnergyDraft()
   if (invalid) { wavelengthError.value = invalid; return }
   wavelengthError.value = ''
-  const options: { wavelength_nm?: number; range_value?: string | number; trigger_threshold?: number; mode?: 'energy' | 'power'; avg_time_ms?: number; avg_count?: number; resolution?: 1 | 2 | 3 } = {}
+  const options: StartEnergyMonitorOptions = {
+    duration_s: energyDurationSeconds.value,
+    avg_count: energyAvgCountChange(),
+    resolution: energyDraft.resolution,
+  }
   const wl = effectiveWavelength.value
   if (wl != null) options.wavelength_nm = wl
   if (energyDraft.range !== 'auto') {
@@ -341,11 +327,6 @@ async function onStart() {
   }
   const tl = parseThreshold(energyDraft.threshold)
   if (tl != null && triggerSupported.value) options.trigger_threshold = tl
-  const atSeconds = parseNumber(avgTimeSecondsText.value)
-  if (atSeconds != null && atSeconds > 0) options.avg_time_ms = Math.round(atSeconds * 1000)
-  const ac = parseNumber(energyDraft.avgCount)
-  if (ac != null && ac > 0) options.avg_count = Math.floor(ac)
-  options.resolution = energyDraft.resolution
   if (presets.value?.mode) options.mode = presets.value.mode
   await startEnergyMonitor(options)
 }
@@ -354,13 +335,7 @@ async function onPause() { await pauseEnergyMonitor() }
 async function onStop() { await stopEnergyMonitor() }
 async function onClear() { await clearEnergyStats() }
 
-onMounted(() => {
-  if (!avgTimeSecondsText.value) {
-    const ms = parseNumber(energyDraft.avgTimeMs)
-    if (ms != null && ms > 0) avgTimeSecondsText.value = String(ms / 1000)
-  }
-  void ensureEnergyConnected()
-})
+onMounted(() => { void ensureEnergyConnected() })
 onBeforeUnmount(() => { disposeEnergyStream() })
 </script>
 
@@ -414,7 +389,7 @@ onBeforeUnmount(() => { disposeEnergyStream() })
         <div class="energy-buttons">
           <button type="button" class="btn primary" :disabled="!canStart" :title="!canStart ? (state === 'error' ? '设备连接异常' : state === 'warning' ? '设备被占用' : '请先检测设备') : ''" @click="onStart">{{ startLabel }}</button>
           <button type="button" class="btn" :disabled="!canPause" :title="!canPause ? (energyState.monitoring ? (energyState.paused ? '已暂停' : '监控中无法暂停') : '未开始监控') : ''" @click="onPause">暂停监控</button>
-          <button type="button" class="btn" :disabled="!canStop" :title="!canStop ? '未开始监控' : ''" @click="onStop">停止释放</button>
+          <button type="button" class="btn" :disabled="!canStop" :title="energyState.busy ? '正在处理能量计请求' : !canStop ? '能量计未连接' : ''" @click="onStop">停止释放</button>
           <button type="button" class="btn" :disabled="!canClear" :title="!canClear ? (energyState.shotCount === 0 ? '暂无数据' : '统计中无法清零') : ''" @click="onClear">清零统计</button>
         </div>
 
@@ -442,13 +417,13 @@ onBeforeUnmount(() => { disposeEnergyStream() })
             <input v-model="energyDraft.threshold" type="text" aria-label="触发阈值" :disabled="!triggerSupported" @blur="onThresholdBlur" @keyup.enter="onThresholdBlur" />
           </label>
           <label class="ctl">采集时间 (s)
-            <input v-model="avgTimeSecondsText" type="text" inputmode="decimal" list="avgtime-options" aria-label="采集时间（秒）" :placeholder="avgTimeSecondsPlaceholder" @blur="onAvgTimeBlur" @keyup.enter="onAvgTimeBlur" />
-            <datalist id="avgtime-options">
+            <input v-model="energyDraft.durationSeconds" type="text" inputmode="decimal" list="energy-duration-options" aria-label="采集时间（秒）" placeholder="留空持续采集" />
+            <datalist id="energy-duration-options">
               <option v-for="v in [10, 30, 60]" :key="v" :value="v">{{ v }} s</option>
             </datalist>
           </label>
           <label class="ctl">平均次数
-            <input v-model="energyDraft.avgCount" type="text" inputmode="numeric" aria-label="平均次数" @blur="onAvgCountBlur" @keyup.enter="onAvgCountBlur" />
+            <input v-model="energyDraft.avgCount" type="text" inputmode="numeric" aria-label="平均次数" :placeholder="String(energyState.avgCount ?? 1)" @blur="onAvgCountBlur" @keyup.enter="onAvgCountBlur" />
           </label>
         </div>
         <p v-if="wavelengthError" class="energy-hint-line hint-error">{{ wavelengthError }}</p>

@@ -695,6 +695,55 @@ class SpectrometerAcquireHttpTests(unittest.TestCase):
         self.assertEqual(body['file'], 'spec-http.csv')
         self.assertEqual(len(self.store.ingested), 1)
 
+    def test_send_all_continuous_frames_to_browser(self):
+        from simlibs_ui.spectrum_browser import BrowserStore
+
+        frames = [[index + pixel * 0.123456789012345 for pixel in range(16)]
+                  for index in range(17)]
+        self.client = _ScriptedClient(frames=frames, num_pixels=16)
+        self.addCleanup(self.mgr.stop)
+        store = BrowserStore()
+        self.mgr.start_measure(mode='continuous', interval_ms=0)
+        deadline = time.monotonic() + 5
+        while self.mgr.status()['frames_acquired'] < len(frames) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.mgr.stop()['frames_acquired'], len(frames))
+
+        with patch.object(self.module, 'SPECTRUM_BROWSER', store):
+            status, body = self.request('POST', '/api/experiment/spectrometer/send-to-browser',
+                                        {'name': 'spec-batch.csv', 'all_frames': True})
+
+        self.assertEqual(status, 200)
+        self.assertEqual(body['file'], 'spec-batch.csv')
+        self.assertEqual(body.get('frame_count'), len(frames))
+        documents = body['documents']
+        self.assertEqual([len(doc['selection']['ys']) for doc in documents], [16, 1])
+        self.assertEqual(len(store.documents), 2)
+        curves = []
+        for doc in documents:
+            table = doc['info']['tables'][0]
+            self.assertEqual(table['columns'][0], 'Wavelength (nm)')
+            self.assertEqual(len(table['columns']), 1 + len(doc['selection']['ys']))
+            self.assertEqual(doc['measurement']['xs'], self.client.wavelengths)
+            curves.extend(doc['measurement']['curves'])
+        self.assertEqual([curve['label'].split(': ', 1)[-1] for curve in curves],
+                         [f'Frame {index} (counts)' for index in range(1, len(frames) + 1)])
+        self.assertEqual([curve['ys'] for curve in curves], frames)
+
+        saved_docs = list(store.documents)
+        cache_limit = sum(doc['_cache_bytes'] for _, doc in store.documents.values()) - 1
+        with patch.object(self.module, 'SPECTRUM_BROWSER', store):
+            with patch('simlibs_ui.spectrum_browser.MAX_CACHE', cache_limit):
+                with self.assertRaises(HTTPError) as ctx:
+                    self.request('POST', '/api/experiment/spectrometer/send-to-browser',
+                                 {'name': 'spec-batch.csv', 'all_frames': True})
+        self.assertEqual(ctx.exception.code, 400)
+        with ctx.exception as error:
+            failure = json.loads(error.read().decode('utf-8'))
+        self.assertIn('超过光谱浏览缓存容量', failure['error'])
+        self.assertEqual(list(store.documents), saved_docs)
+        self.assertEqual(self.mgr.preview_frames()['total'], len(frames))
+
     def test_measure_validation_returns_400(self):
         request = Request(self.url + '/api/experiment/spectrometer/measure',
                           data=json.dumps({'mode': 'bogus'}).encode('utf-8'), method='POST',

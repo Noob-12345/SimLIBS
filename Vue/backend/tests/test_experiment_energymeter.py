@@ -315,6 +315,26 @@ class InProcessProbeTests(unittest.TestCase):
         self.assertEqual(lib.close_sessions, [])
         self.assertEqual(session.value, 12345)
 
+    def test_measure_skips_nan_warning_before_reading_next_pulse(self):
+        readings = iter([(0x3FFC0903, float('nan')), (0x3FFC0903, 1.0), (0, 2.0)])
+
+        def measure(session, ref, channel):
+            status, value = next(readings)
+            ctypes.cast(ref, ctypes.POINTER(ctypes.c_double))[0] = value
+            return status
+
+        measure.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_double), ctypes.c_uint16]
+        funcs = {'measEnergy': measure}
+        for buffer in ('NaN', 'finite'):
+            with self.subTest(buffer=buffer):
+                response = em._session_measure(funcs, 7, {'mode': 'energy'})
+                self.assertTrue(response['ok'], response)
+                self.assertEqual(response['data'], {'value': None, 'unit': 'J', 'timeout': True})
+
+        response = em._session_measure(funcs, 7, {'mode': 'energy'})
+        self.assertTrue(response['ok'], response)
+        self.assertEqual(response['data'], {'value': 2.0, 'unit': 'J', 'timeout': False})
+
     def test_session_wire_ids_close_and_reopen(self):
         lib = FakeLpmLib('TLPMX_', [{
             'resource_name': 'USB0::PM100USB', 'model_name': 'PM100USB',
@@ -560,19 +580,14 @@ class EnergyPhaseTests(unittest.TestCase):
     """回归：能量历史点携带 phase 字段（pre_roll / stage_moving），已存点不被重染。"""
 
     def _collect(self, n, phase=None):
-        manager = em.EnergyMeterManager()
-        manager._client = em.MockEnergyMeterClient(pulses=[1.0] * n)
-        manager.connected = True
-        manager.monitoring = True
+        client = em.MockEnergyMeterClient(pulses=[1.0] * n)
+        manager = em.EnergyMeterManager(client_factory=lambda dll, arch: client)
+        self.addCleanup(manager.stop)
         if phase:
             manager.set_collection_phase(phase)
-        t = threading.Thread(target=manager._run, daemon=True)
-        t.start()
-        deadline = time.time() + 4
-        while time.time() < deadline and manager.shot_count < n:
-            time.sleep(0.01)
+        manager.start()
+        self.assertTrue(_wait_for(manager, 'shot_count', n))
         manager.stop()
-        t.join(timeout=2)
         return manager
 
     def test_history_point_carries_phase(self):
@@ -583,22 +598,15 @@ class EnergyPhaseTests(unittest.TestCase):
 
     def test_set_collection_phase_stage_moving(self):
         # 两个阶段各采一点：先 pre_roll 后 stage_moving
-        manager = em.EnergyMeterManager()
-        manager._client = em.MockEnergyMeterClient(pulses=[1.0, 2.0])
-        manager.connected = True
-        manager.monitoring = True
+        client = em.MockEnergyMeterClient(pulses=[1.0])
+        manager = em.EnergyMeterManager(client_factory=lambda dll, arch: client)
+        self.addCleanup(manager.stop)
         manager.set_collection_phase('pre_roll')
-        t = threading.Thread(target=manager._run, daemon=True)
-        t.start()
-        deadline = time.time() + 4
-        while time.time() < deadline and manager.shot_count < 1:
-            time.sleep(0.01)
+        manager.start()
+        self.assertTrue(_wait_for(manager, 'shot_count', 1))
         manager.set_collection_phase('stage_moving')
-        deadline = time.time() + 4
-        while time.time() < deadline and manager.shot_count < 2:
-            time.sleep(0.01)
-        manager.stop()
-        t.join(timeout=2)
+        client.pulses.append(2.0)
+        self.assertTrue(_wait_for(manager, 'shot_count', 2))
         self.assertEqual(manager.history[0]['phase'], 'pre_roll')
         self.assertEqual(manager.history[-1]['phase'], 'stage_moving')
 
@@ -1369,6 +1377,46 @@ class EnergyMeterManagerTests(unittest.TestCase):
         self.assertEqual(status['shot_count'], 3)
         self.assertEqual(status['mean'], 2.0)
         manager.stop()
+
+    def test_duration_pauses_without_setting_hardware_average(self):
+        manager, client = self._manager(pulses=[1.0, 2.0])
+        self.addCleanup(manager.stop)
+
+        manager.start(duration_s=0.2)
+        self.assertTrue(_wait_for(manager, 'shot_count', 2, timeout=1))
+        self.assertTrue(_wait_for(manager, 'paused', True, timeout=1))
+        status = manager.status()
+        self.assertFalse(status['monitoring'])
+        self.assertTrue(status['connected'])
+        self.assertEqual([point['value'] for point in status['history']], [1.0, 2.0])
+        self.assertFalse(any(cmd == 'set_params' for cmd, _ in client.calls))
+
+        self.assertTrue(manager.start()['monitoring'])
+
+    def test_timed_out_read_cannot_write_to_resumed_monitor(self):
+        measuring = threading.Event()
+        release = threading.Event()
+
+        class PendingReadClient(em.MockEnergyMeterClient):
+            def request(self, cmd, args=None, timeout=None):
+                if cmd == 'measure' and not measuring.is_set():
+                    measuring.set()
+                    release.wait(2)
+                    return {'value': 10.0}
+                return super().request(cmd, args, timeout)
+
+        client = PendingReadClient(pulses=[2.0])
+        manager = em.EnergyMeterManager(client_factory=lambda dll, arch: client)
+        self.addCleanup(manager.stop)
+        self.addCleanup(release.set)
+
+        manager.start(duration_s=0.2)
+        self.assertTrue(measuring.wait(1))
+        self.assertTrue(_wait_for(manager, 'paused', True, timeout=1))
+        self.assertTrue(manager.start()['monitoring'])
+        release.set()
+        self.assertTrue(_wait_for(manager, 'waiting_pulse', True, timeout=1))
+        self.assertEqual([point['value'] for point in manager.status()['history']], [2.0])
 
     def test_clear_resets_stats(self):
         manager, client = self._manager(pulses=[1.0, 2.0, 3.0])

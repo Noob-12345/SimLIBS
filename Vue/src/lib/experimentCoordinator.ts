@@ -40,7 +40,7 @@ export interface OneClickStartPayload {
     range_value?: string | number | null
     trigger_threshold?: number | null
     mode?: string | null
-    avg_time_ms?: number | null
+    duration_s?: number
     avg_count?: number | null
   }
 }

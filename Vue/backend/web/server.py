@@ -526,7 +526,7 @@ class Handler(BaseHTTPRequestHandler):
         elif parts == ['api', 'experiment', 'spectrometer', 'send-to-browser']:
             try:
                 self._json(SPECTROMETER_MANAGER.send_to_browser(
-                    SPECTRUM_BROWSER, name=body.get('name')))
+                    SPECTRUM_BROWSER, name=body.get('name'), all_frames=body.get('all_frames', False)))
             except SpectrometerError as exc:
                 raise ApiError(400, str(exc), 'validation')
         elif parts == ['api', 'experiment', 'andor', 'config']:
@@ -601,7 +601,7 @@ class Handler(BaseHTTPRequestHandler):
         elif parts == ['api', 'experiment', 'andor', 'send-to-browser']:
             try:
                 self._json(ANDOR_MANAGER.send_to_browser(
-                    SPECTRUM_BROWSER, name=body.get('name')))
+                    SPECTRUM_BROWSER, name=body.get('name'), all_frames=body.get('all_frames', False)))
             except AndorError as exc:
                 raise ApiError(400, str(exc), 'validation')
         elif parts == ['api', 'experiment', 'energymeter', 'config']:
@@ -618,6 +618,7 @@ class Handler(BaseHTTPRequestHandler):
                     mode=body.get('mode'),
                     avg_time_ms=body.get('avg_time_ms'),
                     avg_count=body.get('avg_count'),
+                    duration_s=body.get('duration_s'),
                 )
                 self._json(ENERGYMETER_MANAGER.status())
             except EnergyMeterError as exc:

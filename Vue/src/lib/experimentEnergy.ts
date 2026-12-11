@@ -1,4 +1,4 @@
-import { reactive, watch } from 'vue'
+import { computed, reactive, watch } from 'vue'
 import { request, service } from './backend'
 
 // 后端 EnergyMeterManager.history.timestamp 是 ISO 8601 字符串；兼容模拟 epoch 秒/毫秒。
@@ -76,10 +76,23 @@ export const energyDraft = reactive({
   wavelength: '',
   range: 'auto',
   threshold: '',
-  avgTimeMs: '',
-  avgCount: '1',
+  durationSeconds: '',
+  avgCount: '',
   resolution: 2 as 1 | 2 | 3,
 })
+
+export const energyDurationSeconds = computed(() => {
+  const seconds = Number(energyDraft.durationSeconds.trim())
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined
+})
+
+export function energyAvgCountChange(): number | undefined {
+  const count = Math.floor(Number(energyDraft.avgCount))
+  if (!Number.isFinite(count) || count < 1) return undefined
+  if (count === 1 && (energyState.avgCount ?? 1) <= 1) return undefined
+  if (energyState.connected && count === energyState.avgCount) return undefined
+  return count
+}
 
 // 显示位数持久化（有效数字位数 3 / 4 / 5）
 const DIGITS_KEY = 'simlibs.energymeter.digits.v1'
@@ -157,10 +170,12 @@ export async function refreshEnergyStatus() {
   return status
 }
 
-export async function startEnergyMonitor(options?: {
+export type StartEnergyMonitorOptions = {
   wavelength_nm?: number; range_value?: string | number; trigger_threshold?: number;
-  mode?: 'energy' | 'power'; avg_time_ms?: number; avg_count?: number; resolution?: 1 | 2 | 3;
-}) {
+  mode?: 'energy' | 'power'; duration_s?: number; avg_count?: number; resolution?: 1 | 2 | 3;
+}
+
+export async function startEnergyMonitor(options?: StartEnergyMonitorOptions) {
   if (energyState.busy) return
   energyState.busy = true; energyState.error = ''; energyState.notice = ''
   try {
@@ -169,7 +184,7 @@ export async function startEnergyMonitor(options?: {
     if (options?.range_value != null) body.range_value = options.range_value
     if (options?.trigger_threshold != null) body.trigger_threshold = options.trigger_threshold
     if (options?.mode != null) body.mode = options.mode
-    if (options?.avg_time_ms != null) body.avg_time_ms = options.avg_time_ms
+    if (options?.duration_s != null) body.duration_s = options.duration_s
     if (options?.avg_count != null) body.avg_count = options.avg_count
     const status = await request<EnergyMeterStatus>('/experiment/energymeter/start', body)
     applyStatus(status)
@@ -217,7 +232,7 @@ export async function clearEnergyStats() {
 
 export async function applyEnergyParams(params: {
   wavelength_nm?: number | null; range_value?: string | number | null; trigger_threshold?: number | null;
-  avg_time_ms?: number | null; avg_count?: number | null;
+  avg_count?: number | null;
 }) {
   if (energyState.busy) return
   energyState.busy = true; energyState.error = ''
@@ -226,7 +241,6 @@ export async function applyEnergyParams(params: {
     if (params.wavelength_nm != null) body.wavelength_nm = params.wavelength_nm
     if (params.range_value != null) body.range_value = params.range_value
     if (params.trigger_threshold != null) body.trigger_threshold = params.trigger_threshold
-    if (params.avg_time_ms != null) body.avg_time_ms = params.avg_time_ms
     if (params.avg_count != null) body.avg_count = params.avg_count
     const status = await request<EnergyMeterStatus>('/experiment/energymeter/params', body)
     applyStatus(status)
