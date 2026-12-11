@@ -709,6 +709,99 @@ class ClientPartialSuccessTests(unittest.TestCase):
         self.assertAlmostEqual(manager.wavelength_nm, 532.5)
 
 
+class SessionSetParamsRecoveryTests(unittest.TestCase):
+    BRIDGE = """
+import json, sys, threading
+measured = False
+for line in sys.stdin:
+    req = json.loads(line)
+    args = req['args']
+    response = {'id': req['id'], 'ok': True, 'data': {}}
+    if req['cmd'] == 'open':
+        response['data'] = {'hardware': {'wavelength_nm': 355, 'range_current': 0.01}}
+    elif req['cmd'] == 'measure':
+        response['data'] = {'timeout': True} if measured else {'value': 0.5}
+        measured = True
+    elif req['cmd'] == 'set_params':
+        if args == {'wavelength_nm': 532}:
+            response['data'] = {'wavelength_nm': 532.5}
+        elif args == {'range_value': 0.02, 'mode': 'power'}:
+            if sys.argv[1] == 'timeout':
+                threading.Event().wait()
+            if sys.argv[1] == 'exit':
+                sys.exit(1)
+            response.update(ok=False, error='设置功率量程失败（0xBFFF0015）')
+        elif args == {'avg_count': 5}:
+            response['data'] = {'avg_count': 5}
+        else:
+            response.update(ok=False, error=f'unexpected args: {args}')
+    print(json.dumps(response), flush=True)
+"""
+
+    def _start_manager(self, failure):
+        real_popen = subprocess.Popen
+        processes = []
+
+        def spawn(_command, **kwargs):
+            proc = real_popen([sys.executable, '-u', '-c', self.BRIDGE, failure], **kwargs)
+            processes.append(proc)
+            return proc
+
+        for patcher in (
+            patch.object(em.subprocess, 'Popen', side_effect=spawn),
+            patch.object(em, 'resolve_thorlabs_dll', return_value={
+                'found': True, 'dll_path': __file__, 'arch': 'x64',
+            }),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        manager = em.EnergyMeterManager(client_factory=lambda *_: em.EnergyMeterSessionClient(timeout=0.75))
+        self.addCleanup(manager.stop)
+        manager.start()
+        self.assertTrue(_wait_for(manager, 'shot_count', 1))
+        self.assertTrue(manager.status()['monitoring'])
+        return manager, processes
+
+    def _assert_lost_session(self, failure, error):
+        manager, processes = self._start_manager(failure)
+        before = manager.status()
+        with self.assertRaisesRegex(em.EnergyMeterError, f'range_value.*{error}.*会话已断开'):
+            manager.update_params(wavelength_nm=532, range_value=0.02, avg_count=5)
+        status = manager.status()
+        self.assertFalse(status['connected'])
+        self.assertFalse(status['monitoring'])
+        self.assertFalse(status['paused'])
+        self.assertEqual(status['history'], before['history'])
+        self.assertEqual(status['wavelength_nm'], 532.5)
+        self.assertEqual(status['range_value'], 0.01)
+        self.assertEqual(status['avg_count'], 1)
+        self.assertIsNotNone(processes[0].poll())
+        self.assertEqual(len(processes), 1)
+
+        self.assertTrue(manager.start()['connected'])
+        self.assertIsNone(manager.status()['last_error'])
+        self.assertEqual(len(processes), 2)
+        self.assertIsNone(processes[1].poll())
+
+    def test_set_params_response_timeout_reaps_bridge(self):
+        self._assert_lost_session('timeout', '会话响应超时')
+
+    def test_set_params_bridge_exit_opens_fresh_session(self):
+        self._assert_lost_session('exit', '会话进程已退出')
+
+    def test_set_params_visa_timeout_keeps_session_and_applies_confirmed_fields(self):
+        manager, processes = self._start_manager('visa')
+        with self.assertRaisesRegex(em.EnergyMeterError, 'range_value.*设备读写失败.*0xBFFF0015'):
+            manager.update_params(wavelength_nm=532, range_value=0.02, avg_count=5)
+        status = manager.status()
+        self.assertTrue(status['connected'])
+        self.assertTrue(status['monitoring'])
+        self.assertEqual(status['wavelength_nm'], 532.5)
+        self.assertEqual(status['range_value'], 0.01)
+        self.assertEqual(status['avg_count'], 5)
+        self.assertIsNone(processes[0].poll())
+
+
 class StartDefaultThresholdTests(unittest.TestCase):
     """回归：start 未显式给阈值且设备未报阈值时，必须把默认 10% 真实下发到设备。"""
 
@@ -1088,6 +1181,18 @@ class SetAckVersusReadbackTests(unittest.TestCase):
         self.assertNotIn('range_value', resp['data'])
         self.assertAlmostEqual(resp['data']['wavelength_nm'], 532.5)
         self.assertAlmostEqual(resp['data']['trigger_threshold'], 9.0)
+
+    def test_readback_uses_native_session_and_surfaces_visa_timeout(self):
+        funcs = self._funcs({'Wavelength': 532.5})
+        getter = MagicMock(return_value=em.VI_ERROR_TMO)
+        getter.argtypes = [object] * 4
+        funcs['getEnergyRange'] = getter
+        session = ctypes.c_uint32(7)
+        resp = em._session_set_params(funcs, session, {'wavelength_nm': 532, 'range_value': 0.0068})
+        self.assertFalse(resp['ok'])
+        self.assertRegex(resp['error'], 'range_value.*设备读取失败.*0xBFFF0015')
+        self.assertEqual(resp['data'], {'wavelength_nm': 532.5})
+        self.assertIs(getter.call_args[0][0], session)
 
 
 class SessionSetParamsDispatchTests(unittest.TestCase):
@@ -1473,7 +1578,7 @@ class EnergyMeterManagerTests(unittest.TestCase):
             def start(self):
                 return {}
             def request(self, cmd, args=None, timeout=None):
-                if cmd == 'set_params':
+                if cmd == 'set_params' and 'wavelength_nm' in args:
                     return {'wavelength_nm': args['wavelength_nm']}  # 量程未被驱动确认
                 return {}
         manager = em.EnergyMeterManager(client_factory=lambda dll, arch: PartialClient())

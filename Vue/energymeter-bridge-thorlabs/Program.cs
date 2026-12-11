@@ -360,7 +360,8 @@ namespace SimLIBS.EnergyMeterBridge
             s.getRsrcInfo = (GetRsrcInfoDelegate)Marshal.GetDelegateForFunctionPointer(pInfo, typeof(GetRsrcInfoDelegate));
 
             IntPtr pInit = GetProc(hModule, "TLPMX_init", "_TLPMX_init@16");
-            if (pInit == IntPtr.Zero) pInit = GetProc(hModule, "TLPM_init", "_TLPM_init@16");
+            bool usesTlpmX = pInit != IntPtr.Zero;
+            if (!usesTlpmX) pInit = GetProc(hModule, "TLPM_init", "_TLPM_init@16");
             if (pInit == IntPtr.Zero) throw new InvalidOperationException("init 导出未找到");
             s.init = (InitDelegate)Marshal.GetDelegateForFunctionPointer(pInit, typeof(InitDelegate));
 
@@ -394,7 +395,11 @@ namespace SimLIBS.EnergyMeterBridge
             if (s.measEnergyX == null) s.measEnergy = ResolveOptional(hModule, "TLPM_measEnergy", "_TLPM_measEnergy@8", typeof(MeasEnergyDelegate)) as MeasEnergyDelegate;
             s.measPowerX = ResolveOptional(hModule, "TLPMX_measPower", "_TLPMX_measPower@12", typeof(MeasPowerXDelegate)) as MeasPowerXDelegate;
             if (s.measPowerX == null) s.measPower = ResolveOptional(hModule, "TLPM_measPower", "_TLPM_measPower@8", typeof(MeasPowerDelegate)) as MeasPowerDelegate;
-            s.setTimeoutValue = ResolveOptional(hModule, "TLPMX_setTimeoutValue", "_TLPMX_setTimeoutValue@8", typeof(SetTimeoutValueDelegate)) as SetTimeoutValueDelegate;
+            // Both SDKs use the same stdcall @8 signature. Prefer the SDK that opens the session.
+            string timeoutName = usesTlpmX ? "TLPMX_setTimeoutValue" : "TLPM_setTimeoutValue";
+            string fallbackTimeoutName = usesTlpmX ? "TLPM_setTimeoutValue" : "TLPMX_setTimeoutValue";
+            s.setTimeoutValue = ResolveOptional(hModule, timeoutName, "_" + timeoutName + "@8", typeof(SetTimeoutValueDelegate)) as SetTimeoutValueDelegate
+                ?? ResolveOptional(hModule, fallbackTimeoutName, "_" + fallbackTimeoutName + "@8", typeof(SetTimeoutValueDelegate)) as SetTimeoutValueDelegate;
             s.setAvgTimeX = ResolveOptional(hModule, "TLPMX_setAvgTime", "_TLPMX_setAvgTime@16", typeof(SetAvgTimeXDelegate)) as SetAvgTimeXDelegate;
             if (s.setAvgTimeX == null) s.setAvgTime = ResolveOptional(hModule, "TLPM_setAvgTime", "_TLPM_setAvgTime@12", typeof(SetAvgTimeDelegate)) as SetAvgTimeDelegate;
             s.getAvgTime = BindDoubleGetter(hModule, "getAvgTime");
