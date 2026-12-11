@@ -400,11 +400,12 @@ def _device_lines(devices):
     return [f'检测到设备 {len(devices)} 台，但均不可用']
 
 
-def probe_avantes_spectrometer(config=None, runner=subprocess.run, bridge_exe=None):
+def probe_avantes_spectrometer(config=None, runner=subprocess.run, bridge_exe=None,
+                               reuse_active_session=True):
     """Avantes 光谱仪统一诊断入口（只读，子进程隔离）。"""
     cfg = config if config is not None else SPECTROMETER_CONFIG.get_config()
     # 活跃采集会话已占用设备：直接复用，避免拉起第二个 --probe 误报占用
-    if SPECTROMETER_MANAGER.is_connected():
+    if reuse_active_session and SPECTROMETER_MANAGER.is_connected():
         st = SPECTROMETER_MANAGER.status()
         return {
             'id': 'spectrometer', 'name': '光谱仪（Avantes AvaSpec）', 'state': 'ok',
@@ -961,12 +962,61 @@ class SpectrometerManager:
                 self._client = factory()
             return self._client
 
-    def connect(self):
+    def connect(self, serial_number=None):
+        """连接光谱仪；serial_number 为空时沿用桥接默认设备。
+
+        - 已连接同一台设备：直接复用当前会话，不重复打开桥接。
+        - 空闲且目标设备不同：先安全释放当前会话，再按序列号连接。
+        - 采集中一律禁止切换设备。
+        - 连接失败时保持未连接状态，不把 UI 标成已连接。
+        """
+        requested = str(serial_number).strip() if isinstance(serial_number, str) else ''
+        with self._lock:
+            run = self.run
+            if self.acquiring or (run is not None and not run.cleanup_event.is_set()):
+                raise SpectrometerError('光谱仪采集中，禁止切换设备')
+            previous_client = None
+            if self.connected:
+                if not requested or requested == self.serial_number:
+                    return self.status()
+                previous_client = self._client
+                self._client = None
+                self.connected = False
+                self.serial_number = ''
+                self.user_friendly_name = ''
+                self.wavelengths = []
+                self._dark_intensities = None
+                self.has_dark = False
+                self.dark_captured_at = None
+                self._latest_frame = None
+                self.intensities = []
+                self.last_acquired_at = None
+                self.peak_intensity = None
+                self.peak_wavelength_nm = None
+                self.saturated = False
+                self.frames_acquired = 0
+                self.mode = None
+                self.applied_settings = None
+                self.run = None
+                self.run_id = None
+        if previous_client is not None:
+            try:
+                previous_client.disconnect()
+            except Exception:
+                pass
         client = self._ensure_client()
-        data = client.connect()
+        try:
+            data = client.connect(serial_number=requested or None)
+        except Exception as exc:
+            with self._lock:
+                self.connected = False
+                self.last_error = f'连接失败：{type(exc).__name__}: {exc}'
+            self._broadcast()
+            raise
         with self._lock:
             self.connected = True
-            self.serial_number = str(data.get('serial_number') or '')
+            self.last_error = None
+            self.serial_number = str(data.get('serial_number') or requested)
             self.user_friendly_name = str(data.get('user_friendly_name') or '')
             self.num_pixels = int(data.get('num_pixels') or 0)
             self.wavelengths = list(data.get('wavelengths') or [])
@@ -1450,6 +1500,79 @@ class SpectrometerManager:
 
 
 SPECTROMETER_MANAGER = SpectrometerManager()
+
+
+# ---------------------------------------------------------------------------
+# 设备枚举（只读，供前端设备列表）
+# ---------------------------------------------------------------------------
+_AVANTES_LAST_ENUMERATION = None
+_AVANTES_ENUM_LOCK = threading.Lock()
+
+
+def _avantes_device_entries(devices, active_serial=''):
+    """把 Avantes 探测结果映射成前端设备列表项。"""
+    entries = []
+    for item in devices or []:
+        serial = str(item.get('serial_number') or '').strip() or '未知序列号'
+        entries.append({
+            'id': 'avantes-' + serial,
+            'driver': 'avantes',
+            'model': str(item.get('user_friendly_name') or item.get('model')
+                         or 'Avantes AvaSpec'),
+            'serial_number': serial,
+            'available': bool(item.get('available')),
+            'in_use_by_other': bool(item.get('in_use_by_other')),
+        })
+    for entry in entries:
+        if active_serial and entry['serial_number'] == active_serial:
+            entry['in_use_by_session'] = True
+    return entries
+
+
+def enumerate_avantes_devices():
+    """只读枚举 Avantes 设备。
+
+    实际采集中复用最近一次实际枚举（浅缓存），避免丢掉第二台；
+    空闲时显式绕过活跃会话复用，走只做 AVS_GetList 的探测并替换缓存，
+    再把当前会话同一序列合并为可用；探测失败时保留当前连接证据。
+    """
+    global _AVANTES_LAST_ENUMERATION
+    probe = None
+    try:
+        acquiring = bool(SPECTROMETER_MANAGER.status().get('acquiring'))
+    except Exception:
+        acquiring = False
+    with _AVANTES_ENUM_LOCK:
+        if acquiring and _AVANTES_LAST_ENUMERATION is not None:
+            devices = [dict(item) for item in _AVANTES_LAST_ENUMERATION]
+        else:
+            probe = probe_avantes_spectrometer(reuse_active_session=False)
+            devices = [dict(item) for item in (probe.get('devices') or [])]
+            if probe.get('state') in ('ok', 'warning'):
+                _AVANTES_LAST_ENUMERATION = devices or None
+    try:
+        active_serial = str(SPECTROMETER_MANAGER.status().get('serial_number') or '')
+    except Exception:
+        active_serial = ''
+    if active_serial:
+        matched = False
+        for item in devices:
+            if str(item.get('serial_number') or '') == active_serial:
+                item['available'] = True
+                item['in_use_by_other'] = False
+                matched = True
+                break
+        if not matched:
+            devices.append({
+                'serial_number': active_serial,
+                'user_friendly_name': 'AvaSpec（当前会话）',
+                'available': True,
+                'in_use_by_other': False,
+            })
+    if not devices:
+        summary = (probe or {}).get('summary') or '未枚举到 Avantes 设备'
+        raise SpectrometerError(summary)
+    return _avantes_device_entries(devices, active_serial)
 
 
 if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] == '--probe':
