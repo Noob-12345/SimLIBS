@@ -213,7 +213,7 @@ const canStart = computed(() => !energyState.busy && state.value !== 'error' && 
 const canPause = computed(() => energyState.monitoring && !energyState.paused && !energyState.busy)
 const canStop = computed(() => (energyState.connected || energyState.monitoring) && !energyState.busy)
 const canClear = computed(() => energyState.shotCount > 0 && !energyState.busy)
-const isPaused = computed(() => energyState.paused && energyState.monitoring)
+const isPaused = computed(() => energyState.connected && energyState.paused && !energyState.monitoring)
 const startLabel = computed(() => isPaused.value ? '继续监控' : '开始监控')
 
 // ---- 参数下发：只发送刚确认编辑的字段，避免改阈值时重写波长/量程 ----
@@ -240,6 +240,9 @@ function wavelengthInRange(wl: number | null): boolean {
   const max = presets.value?.wavelength_max_nm
   return min != null && max != null ? wl >= min && wl <= max : true
 }
+function validateEnergyDuration(): string {
+  return energyDraft.durationSeconds.trim() && energyDurationSeconds.value == null ? '采集时间需为正数（秒）' : ''
+}
 function validateEnergyDraft(): string {
   const wl = parseNumber(energyDraft.wavelength)
   if (energyDraft.wavelength.trim() !== '' && (!wl || !wavelengthInRange(wl))) return '波长 ' + energyDraft.wavelength + ' nm 超出探头范围，已忽略'
@@ -255,7 +258,8 @@ function validateEnergyDraft(): string {
     const upper = typeof max === 'number' && max > 0 ? max : 100
     return '触发阈值需为 ' + lower + '–' + upper + '%'
   }
-  if (energyDraft.durationSeconds.trim() && energyDurationSeconds.value == null) return '采集时间需为正数（秒）'
+  const invalidDuration = validateEnergyDuration()
+  if (invalidDuration) return invalidDuration
   if (energyDraft.avgCount.trim() !== '') {
     const ac = parseNumber(energyDraft.avgCount)
     if (!ac || ac <= 0) return '平均次数需为正整数'
@@ -311,9 +315,14 @@ function onAvgCountBlur() {
 }
 
 async function onStart() {
-  const invalid = validateEnergyDraft()
+  const resuming = isPaused.value
+  const invalid = resuming ? validateEnergyDuration() : validateEnergyDraft()
   if (invalid) { wavelengthError.value = invalid; return }
   wavelengthError.value = ''
+  if (resuming) {
+    await startEnergyMonitor({ duration_s: energyDurationSeconds.value })
+    return
+  }
   const options: StartEnergyMonitorOptions = {
     duration_s: energyDurationSeconds.value,
     avg_count: energyAvgCountChange(),

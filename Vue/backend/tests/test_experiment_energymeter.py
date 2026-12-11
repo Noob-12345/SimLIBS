@@ -1483,6 +1483,28 @@ class EnergyMeterManagerTests(unittest.TestCase):
         self.assertEqual(status['mean'], 2.0)
         manager.stop()
 
+    def test_resume_preserves_changed_range_without_setting_hardware(self):
+        initial_range, updated_range = 0.002, 0.0068
+        manager, client = self._manager(
+            pulses=[0.001], is_energy_sensor=True,
+            hardware={'range_current': initial_range, 'trigger_threshold': 8.0},
+        )
+        self.addCleanup(manager.stop)
+
+        self.assertEqual(manager.start()['range_value'], initial_range)
+        self.assertTrue(_wait_for(manager, 'shot_count', 1))
+        self.assertEqual(manager.update_params(range_value=updated_range)['range_value'], updated_range)
+        calls_before_pause = len(client.calls)
+        manager.pause()
+        history = manager.status()['history']
+
+        resumed = manager.start(duration_s=5)
+
+        self.assertTrue(resumed['monitoring'])
+        self.assertEqual(resumed['range_value'], updated_range)
+        self.assertEqual(resumed['history'], history)
+        self.assertEqual([args for cmd, args in client.calls[calls_before_pause:] if cmd == 'set_params'], [])
+
     def test_duration_pauses_without_setting_hardware_average(self):
         manager, client = self._manager(pulses=[1.0, 2.0])
         self.addCleanup(manager.stop)
