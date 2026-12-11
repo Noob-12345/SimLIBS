@@ -916,6 +916,11 @@ class EnergyMeterError(RuntimeError):
 
     """能量计会话/采集错误。"""
 
+
+class _EnergyMeterSessionLost(EnergyMeterError):
+    """桥接进程无法继续使用，已终止并回收。"""
+
+
 ENERGYMETER_CLOSE_SENTINEL = object()
 
 
@@ -978,23 +983,26 @@ class EnergyMeterSessionClient:
         except OSError as error:
             raise EnergyMeterError('会话进程启动失败：%s' % error)
         self._stdin = self._proc.stdin
-        self._reader = threading.Thread(target=self._pump, daemon=True)
+        self._lines = queue.Queue()
+        self._reader = threading.Thread(target=self._pump, args=(self._proc.stdout, self._lines), daemon=True)
         self._reader.start()
         return self
 
-    def _pump(self):
+    def _pump(self, stdout, lines):
         try:
-            for raw in iter(self._proc.stdout.readline, b''):
-                if not raw:
-                    break
-                self._lines.put(raw)
-        except Exception:
+            with stdout:
+                for raw in iter(stdout.readline, b''):
+                    lines.put(raw)
+        except OSError:
             pass
-        self._lines.put(None)
+        finally:
+            lines.put(None)
 
     def request(self, cmd, args=None, timeout=None):
         timeout = timeout if timeout is not None else self.timeout
         with self._request_lock:
+            if self._proc is None:
+                raise _EnergyMeterSessionLost(f'{cmd}：会话进程已退出')
             self._id += 1
             rid = str(self._id)
             payload = {'id': rid, 'cmd': cmd, 'args': args or {}}
@@ -1002,18 +1010,21 @@ class EnergyMeterSessionClient:
                 self._stdin.write((json.dumps(payload, ensure_ascii=False) + '\n').encode('utf-8'))
                 self._stdin.flush()
             except (OSError, ValueError) as error:
-                raise EnergyMeterError(f'{cmd} 会话写入失败：{error}')
+                self._close_process(force=True)
+                raise _EnergyMeterSessionLost(f'{cmd} 会话管道写入失败：{error}') from error
             deadline = time.monotonic() + timeout
             while True:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise EnergyMeterError(f'{cmd} 会话响应超时（{timeout}s）')
                 try:
+                    if remaining <= 0:
+                        raise queue.Empty
                     raw = self._lines.get(timeout=remaining)
                 except queue.Empty:
-                    raise EnergyMeterError(f'{cmd} 会话响应超时（{timeout}s）')
+                    self._close_process(force=True)
+                    raise _EnergyMeterSessionLost(f'{cmd} 会话响应超时（{timeout}s）') from None
                 if raw is None:
-                    raise EnergyMeterError(f'{cmd}：会话进程已退出')
+                    self._close_process(force=True)
+                    raise _EnergyMeterSessionLost(f'{cmd}：会话进程已退出')
                 try:
                     resp = json.loads(raw.decode('utf-8', 'replace'))
                 except ValueError:
@@ -1030,20 +1041,26 @@ class EnergyMeterSessionClient:
                         raise EnergyMeterError(resp.get('error') or '未知会话错误')
 
     def close(self):
-        try:
-            if self._stdin is not None:
-                self._stdin.close()
-        except Exception:
-            pass
-        if self._proc is not None:
+        with self._request_lock:
+            self._close_process()
+
+    def _close_process(self, force=False):
+        proc = self._proc
+        if proc is None:
+            return
+        if force and proc.poll() is None:
+            proc.kill()
+        if self._stdin is not None:
             try:
-                self._proc.wait(timeout=3)
-            except Exception:
-                try:
-                    self._proc.kill()
-                    self._proc.wait(timeout=3)
-                except Exception:
-                    pass
+                self._stdin.close()
+            except (OSError, ValueError):
+                pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+        self._proc = self._stdin = None
 
 
 class MockEnergyMeterClient:
@@ -1256,18 +1273,16 @@ class EnergyMeterManager:
                 hw = info.get('hardware') or {}
                 self._hardware = dict(hw)
                 threshold_supported = hw.get('trigger_threshold') is not None or hw.get('trigger_threshold_min') is not None
-                self.wavelength_nm = hw.get('wavelength_nm') if hw.get('wavelength_nm') is not None else wavelength_nm
+                if hw.get('wavelength_nm') is not None:
+                    self.wavelength_nm = hw['wavelength_nm']
                 self.wavelength_min_nm = hw.get('wavelength_min_nm')
                 self.wavelength_max_nm = hw.get('wavelength_max_nm')
-                self.range_value = hw.get('range_current') if hw.get('range_current') is not None else (range_value if range_value is not None else 'auto')
+                if hw.get('range_current') is not None:
+                    self.range_value = hw['range_current']
                 # 首次开始：未显式给阈值且支持阈值时，默认 10% 真实下发（即使设备报旧值）
                 # 状态只在读回确认后写入；拒绝时不标为 10%
-                reported_threshold = hw.get('trigger_threshold')
-                if trigger_threshold is not None:
-                    self.trigger_threshold = trigger_threshold
-                elif reported_threshold is not None:
-                    self.trigger_threshold = reported_threshold
-                # else: 留 None，等读回确认后再写
+                if hw.get('trigger_threshold') is not None:
+                    self.trigger_threshold = hw['trigger_threshold']
                 if hw.get('avg_time_ms') is not None:
                     self.avg_time_ms = hw.get('avg_time_ms')
                 if hw.get('avg_count') is not None:
@@ -1290,39 +1305,18 @@ class EnergyMeterManager:
                 params['wavelength_nm'] = wavelength_nm
             if range_value is not None:
                 params['range_value'] = range_value
-            elif self.range_value not in (None, 'auto') and self.range_value != hw.get('range_current'):
+            elif was_connected and self.range_value not in (None, 'auto') and self.range_value != hw.get('range_current'):
                 params['range_value'] = self.range_value
             # 显式阈值优先；仅首次开始时设备支持阈值则用默认 10% 下发（状态待读回确认）
             if trigger_threshold is not None:
                 params['trigger_threshold'] = trigger_threshold
             elif not was_connected and threshold_supported:
                 params['trigger_threshold'] = _DEFAULT_TRIGGER_THRESHOLD
-            if mode is not None:
-                params['mode'] = mode
             if avg_time_ms is not None:
                 params['avg_time_ms'] = avg_time_ms
             if avg_count is not None:
                 params['avg_count'] = avg_count
-            applied = {}
-            raw = None
-            partial_error = None
-            if params and self.connected and self._client is not None:
-                try:
-                    raw = self._client.request('set_params', params)
-                    applied = _unwrap_applied(raw)
-                    if isinstance(raw, dict) and raw.get('ok') is False:
-                        partial_error = raw.get('error') or '部分参数写入失败'
-                except Exception as error:
-                    partial_error = str(error)
-            self._apply_readback(applied, params)
-            if partial_error is not None:
-                self.last_error = partial_error
-                # trigger_threshold 被拒绝时不标为 10%
-                if 'trigger_threshold' in params and 'trigger_threshold' not in applied:
-                    self.trigger_threshold = hw.get('trigger_threshold')
-                self._broadcast()
-                # 部分/完全失败：不启动监控，向调用方报错（已确认部分仍在 status/SSE）
-                raise EnergyMeterError(partial_error)
+            self._set_params(params, self.mode if mode is None else mode)
             self.last_error = None  # 成功更新/重试清除旧参数错误
             if not self.monitoring or duration_s is not None or self._deadline is not None:
                 self._stop_event.set()
@@ -1359,6 +1353,13 @@ class EnergyMeterManager:
                     if stop_event.is_set() or (deadline is not None and time.monotonic() >= deadline):
                         return
                     data = client.request('measure', {'mode': mode})
+            except _EnergyMeterSessionLost as error:
+                # 等待生命周期操作结束后，核对拥有的会话。旧监控可以在暂停后报告会话丢失。
+                with self._lifecycle_lock, self._lock:
+                    if client is self._client:
+                        self._disconnect_lost_session(str(error))
+                        self._broadcast()
+                return
             except Exception as error:
                 with self._lock:
                     if not stop_event.is_set() and (deadline is None or time.monotonic() < deadline):
@@ -1416,18 +1417,27 @@ class EnergyMeterManager:
 
         return self.status()
 
+    def _detach_client(self):
+        self._collection_phase = None
+        self._stop_event.set()
+        self._deadline = None
+        self.monitoring = False
+        self.paused = False
+        self.waiting_pulse = False
+        self.connected = False
+        client, self._client = self._client, None
+        self._thread = None
+        return client
+
+    def _disconnect_lost_session(self, error):
+        # request 已回收桥接进程，不能再发送 close 或任何待定写入。
+        self._detach_client()
+        self.last_error = f'{error}；设备会话已断开'
+
     def stop(self):
         with self._lifecycle_lock:
             with self._lock:
-                self._collection_phase = None
-                self._stop_event.set()
-                self._deadline = None
-                self.monitoring = False
-                self.paused = False
-                self.waiting_pulse = False
-                client = self._client
-                self._client = None
-                self.connected = False
+                client = self._detach_client()
             if client is not None:
                 try:
                     client.request('close')
@@ -1501,7 +1511,7 @@ class EnergyMeterManager:
             if not (1 <= c <= 10000):
                 raise EnergyMeterError('平均次数必须 1 <= n <= 10000')
             avg_count = c
-        with self._lock:
+        with self._lifecycle_lock, self._lock:
             params = {}
             if wavelength_nm is not None:
                 params['wavelength_nm'] = wavelength_nm
@@ -1513,33 +1523,37 @@ class EnergyMeterManager:
                 params['avg_time_ms'] = avg_time_ms
             if avg_count is not None:
                 params['avg_count'] = avg_count
-            applied = {}
-            raw = None
-            partial_error = None
-            if params and self.connected and self._client is not None:
-                try:
-                    raw = self._client.request('set_params', params)
-                    applied = _unwrap_applied(raw)
-                    if isinstance(raw, dict) and raw.get('ok') is False and raw.get('data'):
-                        partial_error = raw.get('error') or '部分参数写入失败'
-                except Exception as error:
-                    partial_error = str(error)
-            self._apply_readback(applied, params)
-            if partial_error is not None:
-                self.last_error = partial_error
-                # 部分失败：SSE/GET 仍能看到已确认部分，向调用方报错
-                self._broadcast()
-                raise EnergyMeterError(partial_error)
-            if not (params and self.connected and self._client is not None):
-                if wavelength_nm is not None: self.wavelength_nm = wavelength_nm
-                if range_value is not None: self.range_value = range_value
-                if trigger_threshold is not None: self.trigger_threshold = trigger_threshold
-                if avg_time_ms is not None: self.avg_time_ms = avg_time_ms
-                if avg_count is not None: self.avg_count = avg_count
+            if self.connected and self._client is not None:
+                self._set_params(params, self.mode)
+            else:
+                self._apply_readback(params, params)
             self._broadcast()
 
         return self.status()
 
+    def _set_params(self, params, mode):
+        errors = []
+        for key, value in params.items():
+            args = {key: value}
+            if key == 'range_value':
+                args['mode'] = mode
+            try:
+                raw = self._client.request('set_params', args)
+            except _EnergyMeterSessionLost as error:
+                errors.append(f'{key}：{error}')
+                self._disconnect_lost_session('；'.join(errors))
+                self._broadcast()
+                raise EnergyMeterError(self.last_error) from error
+            except Exception as error:
+                errors.append(f'{key} 设备读写失败：{error}')
+                continue
+            self._apply_readback(raw, {key: value})
+            if isinstance(raw, dict) and raw.get('ok') is False:
+                errors.append(f'{key} 设备读写失败：{raw.get("error") or "驱动返回失败"}')
+        if errors:
+            self.last_error = '；'.join(errors)
+            self._broadcast()
+            raise EnergyMeterError(self.last_error)
 
     def _apply_readback(self, applied, params):
         # applied 里出现过的键是写入后回读的实际值；
@@ -1830,41 +1844,40 @@ def _session_set_params(funcs, session, args, prefix='TLPMX_'):
     applied = {}
     errors = []
 
-    def _readback_double(name):
-        getter = funcs.get(name)
+    def _confirm(key, getter_name, requested):
+        getter = funcs.get(getter_name)
         if getter is None:
-            return None
+            applied[key] = requested
+            return
         try:
             out = ctypes.c_double(0)
             ref = ctypes.cast(ctypes.byref(out), ctypes.c_void_p)
             if len(getter.argtypes) == 4:
-                if getter(ctypes.c_uint32(session), 0,
-                          ref, ctypes.c_uint16(1)) >= 0:
-                    return out.value
+                status = getter(session, 0, ref, ctypes.c_uint16(1))
             else:
-                if getter(ctypes.c_uint32(session), 0,
-                          ref) >= 0:
-                    return out.value
-        except Exception:
-            return None
-        return None
-
-    def _confirm(key, readback, requested):
-        applied[key] = readback if readback is not None else requested
+                status = getter(session, 0, ref)
+        except Exception as error:
+            errors.append(f'{key} 设备读取失败（{getter_name}）：{error}')
+            return
+        if status < 0:
+            errors.append(_visa_error(f'{key} 设备读取失败（{getter_name}）', status))
+        else:
+            applied[key] = out.value
 
     if 'wavelength_nm' in args and funcs.get('setWavelength') is not None:
         st = _invoke_set(funcs['setWavelength'], session, ctypes.c_double(float(args['wavelength_nm'])))
         if st < 0:
-            errors.append('wavelength_nm：设置波长失败（驱动返回 %d）' % st)
+            errors.append(_visa_error('wavelength_nm：设置波长失败', st))
         else:
-            _confirm('wavelength_nm', _readback_double('getWavelength'), args['wavelength_nm'])
+            _confirm('wavelength_nm', 'getWavelength', args['wavelength_nm'])
     if 'range_value' in args:
         rv = args['range_value']
         if rv == 'auto' and funcs.get('setPowerAutoRange') is not None:
             st = _invoke_set(funcs['setPowerAutoRange'], session, ctypes.c_int16(1))
             if st < 0:
-                errors.append('range_value：切换自动量程失败（驱动返回 %d）' % st)
-            applied['range_value'] = 'auto'
+                errors.append(_visa_error('range_value：切换自动量程失败', st))
+            else:
+                applied['range_value'] = 'auto'
         elif isinstance(rv, (int, float)) and rv > 0:
             energy = True
             if args.get('mode') == 'power':
@@ -1873,17 +1886,18 @@ def _session_set_params(funcs, session, args, prefix='TLPMX_'):
             if energy and funcs.get('setEnergyRange') is not None:
                 st = _invoke_set(funcs['setEnergyRange'], session, ctypes.c_double(float(rv)))
                 if st < 0:
-                    errors.append('range_value：设置能量量程失败（驱动返回 %d）' % st)
+                    errors.append(_visa_error('range_value：设置能量量程失败', st))
                 else:
-                    _confirm('range_value', _readback_double(readback_name), rv)
+                    _confirm('range_value', readback_name, rv)
             elif not energy and funcs.get('setPowerRange') is not None:
                 st = _invoke_set(funcs['setPowerRange'], session, ctypes.c_double(float(rv)))
                 if st < 0:
-                    errors.append('range_value：设置功率量程失败（驱动返回 %d）' % st)
+                    errors.append(_visa_error('range_value：设置功率量程失败', st))
                 else:
-                    _confirm('range_value', _readback_double(readback_name), rv)
+                    _confirm('range_value', readback_name, rv)
             else:
-                applied['range_value'] = rv
+                setter = 'setEnergyRange' if energy else 'setPowerRange'
+                errors.append(f'range_value：当前 DLL 未导出 {setter}，无法设置量程')
     if 'avg_time_ms' in args and funcs.get('setAvgTime') is not None:
         try:
             a = float(args['avg_time_ms'])
@@ -1892,8 +1906,9 @@ def _session_set_params(funcs, session, args, prefix='TLPMX_'):
         if a is not None and a > 0:
             st = _invoke_set(funcs['setAvgTime'], session, ctypes.c_double(a / 1000.0))
             if st < 0:
-                errors.append('avg_time_ms：设置平均时间失败（驱动返回 %d）' % st)
-            applied['avg_time_ms'] = a
+                errors.append(_visa_error('avg_time_ms：设置平均时间失败', st))
+            else:
+                applied['avg_time_ms'] = a
     if 'avg_count' in args and funcs.get('setAvgCnt') is not None:
         try:
             c = int(args['avg_count'])
@@ -1902,8 +1917,9 @@ def _session_set_params(funcs, session, args, prefix='TLPMX_'):
         if c is not None and 1 <= c <= 10000:
             st = _invoke_set(funcs['setAvgCnt'], session, ctypes.c_int16(c))
             if st < 0:
-                errors.append('avg_count：设置平均次数失败（驱动返回 %d）' % st)
-            applied['avg_count'] = c
+                errors.append(_visa_error('avg_count：设置平均次数失败', st))
+            else:
+                applied['avg_count'] = c
     if 'trigger_threshold' in args and funcs.get('setPeakThreshold') is not None:
         try:
             t = float(args['trigger_threshold'])
@@ -1912,9 +1928,9 @@ def _session_set_params(funcs, session, args, prefix='TLPMX_'):
         if t is not None and 0 < t <= 100:
             st = _invoke_set(funcs['setPeakThreshold'], session, ctypes.c_double(t))
             if st < 0:
-                errors.append('trigger_threshold：设置触发阈值失败（驱动返回 %d）' % st)
+                errors.append(_visa_error('trigger_threshold：设置触发阈值失败', st))
             else:
-                _confirm('trigger_threshold', _readback_double('getPeakThreshold'), t)
+                _confirm('trigger_threshold', 'getPeakThreshold', t)
         elif t is not None:
             errors.append('trigger_threshold：阈值必须 0 < v <= 100')
     elif 'trigger_threshold' in args:
