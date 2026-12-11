@@ -317,13 +317,12 @@ function formatAppliedReceipt(settings: Record<string, unknown> | null | undefin
 function applyStatus(status: AndorStatus | null | undefined) {
   if (!status || typeof status !== 'object') return
   andorState.streamRecovering = false
-  if (status.phase != null) {
-    if (ANDOR_PHASES.includes(status.phase)) {
-      andorState.phase = status.phase
-    } else {
-      andorState.notice = 'backend returned unknown acquisition phase; treated as idle'
-      andorState.phase = 'idle'
-    }
+  const phase = status.phase ?? (status.acquiring ? 'acquiring' : 'idle')
+  if (ANDOR_PHASES.includes(phase)) {
+    andorState.phase = phase
+  } else {
+    andorState.notice = 'backend returned unknown acquisition phase; treated as idle'
+    andorState.phase = 'idle'
   }
   if (status.run_id != null && status.run_id !== andorState.runId) {
     andorState.runId = status.run_id
@@ -368,7 +367,7 @@ function applyStatus(status: AndorStatus | null | undefined) {
   andorState.lastError = status.last_error
   andorState.hasLatestFrame = status.has_latest_frame ?? (andorState.intensities.length > 0)
   andorState.runId = status.run_id ?? andorState.runId
-  const completed = status.phase === 'idle' && !status.acquiring && !status.last_error
+  const completed = phase === 'idle' && !status.acquiring && !status.last_error
     && status.frames_acquired > 0 && status.mode !== 'continuous'
     && (status.mode === 'single' || status.frames_acquired >= status.frame_count)
   andorState.completionNotice = completed ? '采集完成（' + status.frames_acquired + ' 帧）' : ''
@@ -383,8 +382,11 @@ function applyStatus(status: AndorStatus | null | undefined) {
   }
 }
 
-export interface AndorRunGuard { kind: 'direct'; startedAt: number }
+export interface AndorRunGuard { kind: 'direct'; startedAt: number; runId?: string | null }
 export const andorRun = ref<AndorRunGuard | null>(null)
+
+// SSE can deliver the terminal snapshot before the measure POST response arrives.
+let pendingStartTerminals: Map<string, AndorStatus> | undefined
 
 export function andorHasOwnedDirectRun(): boolean {
   return andorRun.value?.kind === 'direct'
@@ -394,21 +396,35 @@ export function andorRunBlockedForStart(): boolean {
   return andorRun.value != null || coordinatorState.active
 }
 
-function applyStatusTrusted(status: AndorStatus, trustActive: boolean) {
-  const active = status.phase === 'arming' || status.phase === 'waiting-trigger' || status.phase === 'acquiring'
+function isTerminalStatus(status: AndorStatus): boolean {
+  return status.acquiring === false && (status.phase == null || status.phase === 'idle' || status.phase === 'error')
+}
+
+function applyStatusTrusted(status: AndorStatus, trustActive: boolean): boolean {
+  const run = andorRun.value
+  // Legacy runs have no ID in either response. A snapshot without one cannot end an identified run.
+  if (run?.kind === 'direct' && (run.runId ?? null) !== (status.run_id ?? null)) return false
+
+  const active = status.acquiring || status.phase === 'arming' || status.phase === 'waiting-trigger'
+    || status.phase === 'acquiring' || status.phase === 'stopping'
   if (active && !trustActive && andorState.phase !== 'stopping') {
     andorState.notice = 'ignoring stale acquisition state (not started by this page)'
-    return
+    return false
   }
   applyStatus(status)
+  if (run?.kind === 'direct' && isTerminalStatus(status)) andorRun.value = null
+  return true
 }
 
 export async function refreshAndorStatus() {
+  const run = andorRun.value
   const status = await request<AndorStatus>('/experiment/andor/status')
-  applyStatusTrusted(status, andorRun.value != null || coordinatorState.active)
-  if (andorState.phase === 'acquiring' || andorState.phase === 'arming' || andorState.phase === 'waiting-trigger') {
-    andorRun.value = andorRun.value ?? { kind: 'direct', startedAt: Date.now() }
+  if (run !== andorRun.value) return status
+  // An idle GET without a run ID can confirm a service reset while this guard is still current.
+  if (run?.kind === 'direct' && status.run_id == null && isTerminalStatus(status)) {
+    andorRun.value = null
   }
+  applyStatusTrusted(status, run != null || coordinatorState.active)
   return status
 }
 
@@ -556,6 +572,9 @@ async function consumeAndorStream(signal: AbortSignal) {
         try {
           const event = JSON.parse(payload) as { type?: string; status?: AndorStatus }
           if (event.status) {
+            if (pendingStartTerminals && event.status.run_id != null && isTerminalStatus(event.status)) {
+              pendingStartTerminals.set(event.status.run_id, event.status)
+            }
             applyStatusTrusted(event.status, andorRun.value != null || coordinatorState.active)
           }
         } catch {
@@ -599,33 +618,44 @@ export async function andorCaptureDark() {
 
 export async function andorStartMeasure() {
   if (andorState.busy) return
-  if (andorRun.value) {
-    andorState.error = 'acquisition already running (direct or combined); stop current acquisition first'
-    return
-  }
-  if (coordinatorState.active) {
-    andorState.error = 'combined acquisition running; stop combined acquisition first'
-    return
-  }
   andorState.busy = true; andorState.error = ''; andorState.notice = ''
   try {
+    const run = andorRun.value
+    const currentStatus = run?.kind === 'direct' && !coordinatorState.active
+      ? await refreshAndorStatus().catch(() => null)
+      : null
+    if (andorRun.value || (run && (!currentStatus || !isTerminalStatus(currentStatus)))) {
+      andorState.error = 'acquisition already running (direct or combined); stop current acquisition first'
+      return
+    }
+    if (coordinatorState.active) {
+      andorState.error = 'combined acquisition running; stop combined acquisition first'
+      return
+    }
     const mode = (andorDraft.mode || 'single') as AndorMode
     const built = andorMeasurePayload(mode)
     if (!built.ok) { andorState.error = built.message!; return }
-    const status = await request<AndorStatus>('/experiment/andor/measure', built.payload)
+    const terminalStatuses = new Map<string, AndorStatus>()
+    pendingStartTerminals = terminalStatuses
+    const response = await request<AndorStatus>('/experiment/andor/measure', built.payload)
+    const status = response.run_id != null && !isTerminalStatus(response)
+      ? terminalStatuses.get(response.run_id) ?? response
+      : response
+    if (!isTerminalStatus(status)) andorRun.value = { kind: 'direct', startedAt: Date.now(), runId: status.run_id }
     applyStatusTrusted(status, true)
     if (andorState.appliedSettings) {
       andorState.notice = 'parameters applied: ' + formatAppliedReceipt(andorState.appliedSettings)
     } else {
       andorState.notice = 'parameters submitted; SDK apply receipt pending'
     }
-    andorState.completionNotice = ''
     startAndorStream()
-    andorRun.value = { kind: 'direct', startedAt: Date.now() }
   } catch (e) {
     andorState.error = String(e instanceof Error ? e.message : e)
     andorState.phase = 'error'
-  } finally { andorState.busy = false }
+  } finally {
+    pendingStartTerminals = undefined
+    andorState.busy = false
+  }
 }
 
 export async function andorStopMeasure() {
@@ -635,14 +665,12 @@ export async function andorStopMeasure() {
   andorState.busy = true; andorState.error = ''
   try {
     const status = await request<AndorStatus>('/experiment/andor/stop', {})
-    applyStatusTrusted(status, true)
-    andorState.notice = 'acquisition stopped (manual; target frame count not reached)'
+    if (applyStatusTrusted(status, true) && isTerminalStatus(status)) {
+      andorState.notice = 'acquisition stopped (manual; target frame count not reached)'
+    }
   } catch (e) {
     andorState.error = String(e instanceof Error ? e.message : e)
-  } finally {
-    andorState.busy = false
-    if (andorRun.value?.kind === 'direct') andorRun.value = null
-  }
+  } finally { andorState.busy = false }
 }
 
 export async function andorDisconnect() {

@@ -1195,19 +1195,50 @@ class AcquisitionLifecycleTests(unittest.TestCase):
         self.assertEqual(st['applied_settings']['averages'], 7)
 
     def test_completed_run_disarms_scan_and_restart_is_clean(self):
-        client = _LifecycleClient(frames=[[1.0, 2.0, 3.0, 4.0]])
-        mgr = SpectrometerManager(client_factory=lambda: client)
-        mgr.connect()
-        mgr.start_measure(mode='single', frame_count=1)
-        self.assertTrue(self._wait_idle(mgr))
-        self.assertIn(("stop_scan",), [tuple(c[:1]) for c in client.calls])
-        first_run = mgr.status()["run_id"]
-        self.assertEqual(mgr.status()["frames_acquired"], 1)
-        client.frames = [[5.0, 6.0, 7.0, 8.0]]
-        mgr.start_measure(mode='single', frame_count=1)
-        self.assertTrue(self._wait_idle(mgr))
-        self.assertNotEqual(mgr.status()["run_id"], first_run)
-        self.assertEqual(mgr.status()["frames_acquired"], 1)
+        for manual_stop in (False, True):
+            with self.subTest(manual_stop=manual_stop):
+                stop_entered = threading.Event()
+                release_stop = threading.Event()
+
+                class _BlockingStopClient(_LifecycleClient):
+                    def stop_scan(self):
+                        stop_entered.set()
+                        release_stop.wait(timeout=5)
+                        return super().stop_scan()
+
+                client = _BlockingStopClient(frames=[[1.0, 2.0, 3.0, 4.0]])
+                mgr = SpectrometerManager(client_factory=lambda: client)
+                mgr.connect()
+                subscription = mgr.subscribe()
+                first_run = mgr.start_measure(mode='single')['run_id']
+                try:
+                    self.assertTrue(stop_entered.wait(timeout=2))
+                    if manual_stop:
+                        with patch.object(es, 'SPECTROMETER_RUN_CLEANUP_TIMEOUT_S', 0.01):
+                            status = mgr.stop(run_id=first_run)
+                        self.assertEqual(status['phase'], 'stopping')
+                    status = mgr.status()
+                    self.assertTrue(status['acquiring'])
+                    self.assertNotEqual(status['phase'], 'idle')
+                    with self.assertRaises(SpectrometerError):
+                        mgr.start_measure(mode='single')
+                finally:
+                    release_stop.set()
+
+                while True:
+                    finished = subscription.get(timeout=2)
+                    self.assertIsNotNone(finished)
+                    if not finished['acquiring']:
+                        break
+                self.assertEqual(finished['phase'], 'idle')
+                self.assertEqual(finished['run_id'], first_run)
+                self.assertEqual(finished['frames_acquired'], 1)
+                self.assertIn(('stop_scan',), client.calls)
+                client.frames = [[5.0, 6.0, 7.0, 8.0]]
+                second_run = mgr.start_measure(mode='single')['run_id']
+                self.assertNotEqual(second_run, first_run)
+                self.assertTrue(self._wait_idle(mgr))
+                self.assertEqual(mgr.status()['frames_acquired'], 1)
 
     def test_no_frame_timeout_actionable_and_restart(self):
         client = _LifecycleClient(frames=[])

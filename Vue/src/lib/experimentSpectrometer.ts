@@ -268,13 +268,12 @@ function formatAppliedReceipt(settings: AppliedSettings | null | undefined): str
 function applyStatus(status: SpectrometerStatus | null | undefined) {
   if (!status || typeof status !== 'object') return
   specState.streamRecovering = false
-  if (status.phase != null) {
-    if (SPEC_PHASES.includes(status.phase)) {
-      specState.phase = status.phase
-    } else {
-      specState.notice = '后端返回未知采集阶段，已按 idle 处理'
-      specState.phase = 'idle'
-    }
+  const phase = status.phase ?? (status.acquiring ? 'acquiring' : 'idle')
+  if (SPEC_PHASES.includes(phase)) {
+    specState.phase = phase
+  } else {
+    specState.notice = '后端返回未知采集阶段，已按 idle 处理'
+    specState.phase = 'idle'
   }
   // 新批次或显式 null：重置陈旧回执，避免 stopped 阶段残留旧 applied_settings
   if (status.run_id != null && status.run_id !== specState.runId) {
@@ -319,7 +318,7 @@ function applyStatus(status: SpectrometerStatus | null | undefined) {
   specState.lastError = status.last_error
   specState.hasLatestFrame = status.has_latest_frame ?? (specState.intensities.length > 0)
   specState.runId = status.run_id ?? specState.runId
-  const completed = status.phase === 'idle' && !status.acquiring && !status.last_error
+  const completed = phase === 'idle' && !status.acquiring && !status.last_error
     && status.frames_acquired > 0 && status.mode !== 'continuous'
     && (status.mode === 'single' || status.frames_acquired >= status.frame_count)
   specState.completionNotice = completed ? '采集完成（' + status.frames_acquired + ' 帧）' : ''
@@ -327,8 +326,11 @@ function applyStatus(status: SpectrometerStatus | null | undefined) {
 
 // ---- 运行守卫：防止重复启动（直接 vs 直接、直接 vs 联合）----
 
-export interface SpecRunGuard { kind: 'direct' | 'combined'; startedAt: number }
+export interface SpecRunGuard { kind: 'direct' | 'combined'; startedAt: number; runId?: string | null }
 export const specRun = ref<SpecRunGuard | null>(null)
+
+// SSE can deliver the terminal snapshot before the measure POST response arrives.
+let pendingStartTerminals: Map<string, SpectrometerStatus> | undefined
 
 export function specHasOwnedDirectRun(): boolean {
   return specRun.value?.kind === 'direct'
@@ -338,21 +340,35 @@ export function specRunBlockedForStart(): boolean {
   return specRun.value != null || coordinatorState.active
 }
 
-function applyStatusTrusted(status: SpectrometerStatus, trustActive: boolean) {
-  const active = status.phase === 'arming' || status.phase === 'waiting-trigger' || status.phase === 'acquiring'
+function isTerminalStatus(status: SpectrometerStatus): boolean {
+  return status.acquiring === false && (status.phase == null || status.phase === 'idle' || status.phase === 'error')
+}
+
+function applyStatusTrusted(status: SpectrometerStatus, trustActive: boolean): boolean {
+  const run = specRun.value
+  // Legacy runs have no ID in either response. A snapshot without one cannot end an identified run.
+  if (run?.kind === 'direct' && (run.runId ?? null) !== (status.run_id ?? null)) return false
+
+  const active = status.acquiring || status.phase === 'arming' || status.phase === 'waiting-trigger'
+    || status.phase === 'acquiring' || status.phase === 'stopping'
   if (active && !trustActive && specState.phase !== 'stopping') {
     specState.notice = '忽略过期的采集状态（该采集不由本页发起）'
-    return
+    return false
   }
   applyStatus(status)
+  if (run?.kind === 'direct' && isTerminalStatus(status)) specRun.value = null
+  return true
 }
 
 export async function refreshSpecStatus() {
+  const run = specRun.value
   const status = await request<SpectrometerStatus>('/experiment/spectrometer/status')
-  applyStatusTrusted(status, specRun.value != null || coordinatorState.active)
-  if (specState.phase === 'acquiring' || specState.phase === 'arming' || specState.phase === 'waiting-trigger') {
-    specRun.value = specRun.value ?? { kind: 'direct', startedAt: Date.now() }
+  if (run !== specRun.value) return status
+  // An idle GET without a run ID can confirm a service reset while this guard is still current.
+  if (run?.kind === 'direct' && status.run_id == null && isTerminalStatus(status)) {
+    specRun.value = null
   }
+  applyStatusTrusted(status, run != null || coordinatorState.active)
   return status
 }
 
@@ -445,6 +461,9 @@ async function consumeSpecStream(signal: AbortSignal) {
         try {
           const event = JSON.parse(payload) as { type?: string; status?: SpectrometerStatus }
           if (event.status) {
+            if (pendingStartTerminals && event.status.run_id != null && isTerminalStatus(event.status)) {
+              pendingStartTerminals.set(event.status.run_id, event.status)
+            }
             applyStatusTrusted(event.status, specRun.value != null || coordinatorState.active)
           }
         } catch {
@@ -498,33 +517,44 @@ export async function captureSpecDark() {
 
 export async function startSpecMeasure() {
   if (specState.busy) return
-  if (specRun.value) {
-    specState.error = '已有采集进行中（直接或联合），请先停止当前采集'
-    return
-  }
-  if (coordinatorState.active) {
-    specState.error = '联合采集进行中，请先停止联合采集'
-    return
-  }
   specState.busy = true; specState.error = ''; specState.notice = ''
   try {
+    const run = specRun.value
+    const currentStatus = run?.kind === 'direct' && !coordinatorState.active
+      ? await refreshSpecStatus().catch(() => null)
+      : null
+    if (specRun.value || (run && (!currentStatus || !isTerminalStatus(currentStatus)))) {
+      specState.error = '已有采集进行中（直接或联合），请先停止当前采集'
+      return
+    }
+    if (coordinatorState.active) {
+      specState.error = '联合采集进行中，请先停止联合采集'
+      return
+    }
     const mode = (specDraft.mode || 'single') as SpecMode
     const built = specMeasurePayload(mode)
     if (!built.ok) { specState.error = built.message!; return }
-    const status = await request<SpectrometerStatus>('/experiment/spectrometer/measure', built.payload as unknown as SpectrometerMeasureBody)
+    const terminalStatuses = new Map<string, SpectrometerStatus>()
+    pendingStartTerminals = terminalStatuses
+    const response = await request<SpectrometerStatus>('/experiment/spectrometer/measure', built.payload as unknown as SpectrometerMeasureBody)
+    const status = response.run_id != null && !isTerminalStatus(response)
+      ? terminalStatuses.get(response.run_id) ?? response
+      : response
+    if (!isTerminalStatus(status)) specRun.value = { kind: 'direct', startedAt: Date.now(), runId: status.run_id }
     applyStatusTrusted(status, true)
     if (specState.appliedSettings) {
       specState.notice = '参数已应用：' + formatAppliedReceipt(specState.appliedSettings)
     } else {
       specState.notice = '参数已提交，SDK 应用回执待确认'
     }
-    specState.completionNotice = ''
     startSpecStream()
-    specRun.value = { kind: 'direct', startedAt: Date.now() }
   } catch (e) {
     specState.error = String(e instanceof Error ? e.message : e)
     specState.phase = 'error'
-  } finally { specState.busy = false }
+  } finally {
+    pendingStartTerminals = undefined
+    specState.busy = false
+  }
 }
 
 export async function stopSpecMeasure() {
@@ -534,14 +564,12 @@ export async function stopSpecMeasure() {
   specState.busy = true; specState.error = ''
   try {
     const status = await request<SpectrometerStatus>('/experiment/spectrometer/stop', {})
-    applyStatusTrusted(status, true)
-    specState.notice = '已停止采集（人工停止，未达采集次数目标）'
+    if (applyStatusTrusted(status, true) && isTerminalStatus(status)) {
+      specState.notice = '已停止采集（人工停止，未达采集次数目标）'
+    }
   } catch (e) {
     specState.error = String(e instanceof Error ? e.message : e)
-  } finally {
-    specState.busy = false
-    if (specRun.value?.kind === 'direct') specRun.value = null
-  }
+  } finally { specState.busy = false }
 }
 
 export async function disconnectSpec() {

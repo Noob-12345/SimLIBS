@@ -7,6 +7,7 @@ export interface EnergyMeterHistoryPoint {
   value: number
   timestamp: number | string
   phase?: string
+  no_pulse?: boolean
 }
 
 export interface EnergyMeterStatus {
@@ -31,6 +32,7 @@ export interface EnergyMeterStatus {
   min_value: number | null
   max_value: number | null
   history: EnergyMeterHistoryPoint[]
+  trend_history?: EnergyMeterHistoryPoint[]
   waiting_pulse: boolean
   last_error: string | null
   avg_time_ms?: number | null
@@ -132,7 +134,8 @@ function applyStatus(status: EnergyMeterStatus | null | undefined) {
   energyState.rsdPercent = status.rsd_percent
   energyState.minValue = status.min_value
   energyState.maxValue = status.max_value
-  energyState.history = Array.isArray(status.history) ? status.history : []
+  const trendHistory = Array.isArray(status.trend_history) ? status.trend_history : status.history
+  energyState.history = Array.isArray(trendHistory) ? trendHistory : []
   energyState.waitingPulse = status.waiting_pulse
   energyState.lastError = status.last_error
   energyState.avgTimeMs = status.avg_time_ms ?? null

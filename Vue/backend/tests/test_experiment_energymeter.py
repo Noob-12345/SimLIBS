@@ -1463,13 +1463,29 @@ class EnergyMeterManagerTests(unittest.TestCase):
 
     def test_timeout_is_normal_wait_not_error(self):
         manager, client = self._manager(pulses=[])
+        self.addCleanup(manager.stop)
+        manager.set_collection_phase('pre_roll')
         manager.start()
         self.assertTrue(_wait_for(manager, 'waiting_pulse', True))
         status = manager.status()
         self.assertEqual(status['shot_count'], 0)
+        self.assertEqual(status['history'], [])
         self.assertIsNone(status['last_value'])
         self.assertIsNone(status['last_error'])
-        manager.stop()
+        self.assertEqual(len(status.get('trend_history', [])), 1)
+        zero = status['trend_history'][0]
+        self.assertEqual(zero['value'], 0)
+        self.assertTrue(zero['no_pulse'])
+        self.assertEqual(zero['phase'], 'pre_roll')
+
+        client.pulses.append(1.0)
+        self.assertTrue(_wait_for(manager, 'shot_count', 1))
+        status = manager.stop()
+        self.assertEqual(len(status['history']), 1)
+        self.assertEqual(status['history'][0]['value'], 1.0)
+        self.assertIn(status['history'][0], status['trend_history'])
+        self.assertIn(zero, status['trend_history'])
+        self.assertEqual(manager.clear()['trend_history'], [])
 
     def test_pause_preserves_stats(self):
         manager, client = self._manager(pulses=[1.0, 2.0, 3.0])

@@ -1255,24 +1255,27 @@ class SpectrometerManager:
                 run.arming = False
                 run.armed_event.set()
         finally:
+            # 由当前采集线程统一停扫，清理期间仍保留本轮占用。
+            if self.run is run:
+                try:
+                    with _sdk_lock(timeout=1.0):
+                        if self.run is run:
+                            client.stop_scan()
+                except Exception:
+                    pass
             with self._lock:
+                if self.run is run or self.run is None:
+                    self.acquiring = False  # disconnect 也可能已摘除本轮
                 if self.run is run:
-                    self.acquiring = False
                     self.frames_acquired = run.frames_acquired
                     self._latest_frame = run.latest_frame
                     self.last_acquired_at = run.last_acquired_at
                     if run.applied_settings is not None:
                         self.applied_settings = dict(run.applied_settings)
                 run.ended_at = time.time()
-            if self.run is run:
-                # run 结束（完成/失败/超时）后尽力解除 SDK 扫描，避免残留 armed 状态
-                try:
-                    with _sdk_lock(timeout=1.0):
-                        client.stop_scan()
-                except Exception:
-                    pass
-            self._broadcast()
-            run.cleanup_event.set()
+                run.cleanup_event.set()
+                # 在下一轮能占用设备前，先将本轮终态加入订阅队列。
+                self._broadcast()
 
     def _sleep_interruptible(self, run, ms):
         deadline = time.time() + ms / 1000.0
@@ -1310,37 +1313,18 @@ class SpectrometerManager:
         self._broadcast()
 
     def stop(self, run_id=None):
-        """停止当前采集；可选 run_id 用于条件停止："""
-        if run_id is not None:
-            with self._lock:
-                current = self.run_id
-                if current is None or current != run_id:
-                    return self.status()
+        """请求停止当前采集；可选 run_id 用于条件停止。"""
         with self._lock:
             run = self.run
-            if run is not None:
-                run.stopping = True
-                run.stop_event.set()
-                run.arming = False
-                run.armed_event.set()
-        client = self._client
-        if client is not None:
-            try:
-                with _sdk_lock(timeout=1.0):
-                    client.stop_scan()
-            except Exception:
-                pass
-        if run is not None:
-            run.cleanup_event.wait(timeout=SPECTROMETER_RUN_CLEANUP_TIMEOUT_S)
-        with self._lock:
-            if run is not None and self.run is run:
-                self.acquiring = False
-                self.frames_acquired = run.frames_acquired
-                self._latest_frame = run.latest_frame
-                self.last_acquired_at = run.last_acquired_at
-                if run.applied_settings is not None:
-                    self.applied_settings = dict(run.applied_settings)
-        self._broadcast()
+            if (run is None or run.cleanup_event.is_set()
+                    or (run_id is not None and run_id != self.run_id)):
+                return self.status()
+            run.stopping = True
+            run.stop_event.set()
+            run.arming = False
+            run.armed_event.set()
+        if not run.cleanup_event.wait(timeout=SPECTROMETER_RUN_CLEANUP_TIMEOUT_S):
+            self._broadcast()
         return self.status()
 
     def wait_armed(self, timeout=5.0):
