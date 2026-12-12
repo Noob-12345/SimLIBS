@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import ExperimentCoverArt from '../components/ExperimentCoverArt.vue'
 import ExperimentDeviceArt from '../components/ExperimentDeviceArt.vue'
 import ExperimentStagePanel from '../components/ExperimentStagePanel.vue'
 import ExperimentEnergyPanel from '../components/ExperimentEnergyPanel.vue'
 import ExperimentSpectrometerPanel from '../components/ExperimentSpectrometerPanel.vue'
+import WorkbenchDeviceConnections from '../components/WorkbenchDeviceConnections.vue'
 import {
   state,
   ensureExperimentConnected,
@@ -15,7 +16,7 @@ import {
 import { checkRuntime, openRuntimeDiagnostics, recheckRuntime, runtime, service, type ExperimentDeviceDiagnostic } from '../lib/backend'
 import { coordinatorState, ensureCoordinatorConnected, startOneClickAcquisition, stopOneClickAcquisition, type OneClickStartPayload } from '../lib/experimentCoordinator'
 import { specMeasurePayload, specRunBlockedForStart, specState } from '../lib/experimentSpectrometer'
-import { probeSpectrometers, selectedDevice, spectrometerDevices, spectrometerSessionReady } from '../lib/spectrometerDevices'
+import { probeSpectrometers, selectedDevice, selectedDriver, spectrometerDevices, spectrometerSessionReady } from '../lib/spectrometerDevices'
 import { energyState, energyDraft, energyDurationSeconds, energyAvgCountChange } from '../lib/experimentEnergy'
 import { page } from '../lib/workbench'
 import { spectrumBrowserSource } from '../lib/workbench'
@@ -29,9 +30,78 @@ const resize = useWorkbenchResize()
 
 function openModule(view: ExperimentView) { activeView.value = view }
 
+// 单设备页的「连接与诊断」折叠区：进入页面默认收起，从「去修复」直达时展开并聚焦
+const spectrometerDiagOpen = ref(false)
+const energymeterDiagOpen = ref(false)
+
+function openDeviceControl(view: 'spectrometer' | 'energymeter') {
+  activeView.value = view
+  if (view === 'spectrometer') spectrometerDiagOpen.value = false
+  else energymeterDiagOpen.value = false
+}
+
+function openDeviceDiagnostic(view: 'spectrometer' | 'energymeter') {
+  activeView.value = view
+  if (view === 'spectrometer') spectrometerDiagOpen.value = true
+  else energymeterDiagOpen.value = true
+  const targetId = view === 'spectrometer' ? 'spectrometer-diagnostic' : 'energymeter-diagnostic'
+  void nextTick(() => {
+    document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
+}
+
+function toggleDeviceDiagnostic(view: 'spectrometer' | 'energymeter') {
+  if (view === 'spectrometer') spectrometerDiagOpen.value = !spectrometerDiagOpen.value
+  else energymeterDiagOpen.value = !energymeterDiagOpen.value
+  if ((view === 'spectrometer' ? spectrometerDiagOpen.value : energymeterDiagOpen.value)) {
+    const targetId = view === 'spectrometer' ? 'spectrometer-diagnostic' : 'energymeter-diagnostic'
+    void nextTick(() => {
+      document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    })
+  }
+}
+
+// 原生 details 折叠被直接点击时同步状态，保证页头按钮 aria-expanded 与诊断区一致
+function syncDeviceDiagnosticToggle(view: 'spectrometer' | 'energymeter', event: Event) {
+  const details = event.currentTarget as HTMLDetailsElement
+  if (view === 'spectrometer') spectrometerDiagOpen.value = details.open
+  else energymeterDiagOpen.value = details.open
+}
+
 const stageDiagnostic = computed(() => runtime.report?.experiment?.stage ?? null)
 const spectrometerDiagnostic = computed(() => runtime.report?.experiment?.spectrometer ?? null)
 const energymeterDiagnostic = computed(() => runtime.report?.experiment?.energymeter ?? null)
+// 设备胶囊连接面板：点击胶囊就地打开锚定面板（不切路由、不丢读数/参数）。
+const connectionPopupDevice = ref<'stage' | 'spectrometer' | 'energymeter' | null>(null)
+const connectionTriggerEl = ref<HTMLElement | null>(null)
+function openConnectionPopup(device: ExperimentView, trigger: EventTarget | null) {
+  if (device !== 'stage' && device !== 'spectrometer' && device !== 'energymeter') return
+  const el = trigger instanceof HTMLElement ? trigger : null
+  if (connectionPopupDevice.value === device && connectionTriggerEl.value === el) { closeConnectionPopup(); return }
+  connectionTriggerEl.value = el
+  connectionPopupDevice.value = device
+}
+function closeConnectionPopup(restore = true) {
+  const trigger = connectionTriggerEl.value
+  connectionPopupDevice.value = null
+  connectionTriggerEl.value = null
+  if (restore) trigger?.focus({ preventScroll: true })
+}
+function goStandaloneFromPopup(device: 'stage' | 'spectrometer' | 'energymeter', settings = false) {
+  closeConnectionPopup(false)
+  if (device !== 'stage') {
+    if (settings) openDeviceDiagnostic(device)
+    else openDeviceControl(device)
+    return
+  }
+  openModule('stage')
+  if (settings) void nextTick(() => {
+    const fold = document.querySelector<HTMLDetailsElement>('.detail-shell.is-stage details.repair-config-panel')
+    if (fold) fold.open = true
+    document.querySelector<HTMLInputElement>('.detail-shell.is-stage .repair-path-input')?.focus()
+  })
+}
+watch(activeView, () => closeConnectionPopup(false))
 
 const stageNeedsAttention = computed(() => {
   const stage = stageDiagnostic.value
@@ -85,16 +155,6 @@ function parseEvidence(lines: string[] | undefined): EvidenceLine[] {
   return parsed
 }
 
-const spectrometerBadgeText = computed(() => {
-  const spectrometer = spectrometerDiagnostic.value
-  if (!spectrometer) return ''
-  if (spectrometer.state === 'ok') {
-    const serial = spectrometer.devices?.[0]?.serial_number
-    return serial ? '光谱仪就绪 (' + serial + ')' : '光谱仪就绪'
-  }
-  if (spectrometer.state === 'warning') return '光谱仪被占用'
-  return '光谱仪未检出'
-})
 // 共用上方型号显示：探测中 / 未检测到 / 所选设备型号
 const spectrometerModelLabel = computed(() => {
   if (spectrometerDevices.probing) return '检测中…'
@@ -102,17 +162,6 @@ const spectrometerModelLabel = computed(() => {
   return selectedDevice.value?.model ?? '未检测到'
 })
 const spectrometerHasSelectableDevice = computed(() => spectrometerDevices.devices.some((d) => d.available))
-
-const energymeterBadgeText = computed(() => {
-  const em = energymeterDiagnostic.value
-  if (!em) return ''
-  if (em.state === 'ok') {
-    const sensor = (em.devices?.[0] as any)?.sensor_name
-    return sensor ? '能量计就绪 (' + sensor + ')' : '能量计就绪'
-  }
-  if (em.state === 'warning') return '能量计被占用'
-  return '能量计未检出'
-})
 
 // ---- 封面总览页 ----
 const readyCount = computed(() => {
@@ -144,9 +193,9 @@ const stageCardLabel = computed(() => {
 const stageCardSummary = computed(() => {
   const stage = stageDiagnostic.value
   if (stage?.state === 'ok') return 'X ' + state.xPos.toFixed(1) + ' mm · Y ' + state.yPos.toFixed(1) + ' mm'
-  return stage?.summary ?? '尚未取得检测结果，点击进入查看详情'
+  return stage?.summary ?? '尚未取得检测结果'
 })
-const stageCardAction = computed(() => stageCardState.value === 'error' ? '点击查看详情并修复 →' : '点击进入位移控制 →')
+const stageCardAction = computed(() => '进入控制 →')
 
 const spectrometerCardState = computed(() => {
   const spec = spectrometerDiagnostic.value
@@ -162,14 +211,9 @@ const spectrometerCardLabel = computed(() => {
 })
 const spectrometerCardSummary = computed(() => {
   const spec = spectrometerDiagnostic.value
-  if (spec?.state === 'ok') {
-    const dev = spec.devices?.[0] as any
-    const iface = dev?.interface === 'eth' ? '网口' : 'USB'
-    return '序列号 ' + (dev?.serial_number ?? '未知') + ' · ' + iface + ' 可用'
-  }
-  return spec?.summary ?? '尚未取得检测结果，点击进入查看详情'
+  return spec?.summary ?? '尚未取得检测结果'
 })
-const spectrometerCardAction = computed(() => spectrometerCardState.value === 'error' ? '点击查看详情并修复 →' : '点击查看设备详情 →')
+const spectrometerCardAction = computed(() => '进入控制 →')
 
 const energymeterCardState = computed(() => {
   const em = energymeterDiagnostic.value
@@ -187,16 +231,51 @@ const energymeterCardSummary = computed(() => {
   const em = energymeterDiagnostic.value
   if (em?.state === 'ok') {
     const dev = em.devices?.[0] as any
-    return 'PM100USB · 探头 ' + (dev?.sensor_name ?? '未知')
+    return '探头 ' + (dev?.sensor_name ?? '未知')
   }
-  return em?.summary ?? '尚未取得检测结果，点击进入查看详情'
+  return em?.summary ?? '尚未取得检测结果'
 })
-const energymeterCardAction = computed(() => energymeterCardState.value === 'error' ? '点击查看详情并修复 →' : '点击查看设备详情 →')
+const energymeterCardAction = computed(() => '进入控制 →')
 
-const initTag = computed(() => (state.initialized ? '已初始化' : '未初始化'))
+// 独立页只展示本设备相关错误，避免把位移平台等其它设备的错误误带到单设备页
+const devicePageError = ref('')
+const devicePageNotice = ref('')
+async function runDeviceAction(notice: string | undefined, fn: () => Promise<unknown>) {
+  if (state.busy) return
+  state.busy = true
+  devicePageError.value = ''
+  devicePageNotice.value = ''
+  try {
+    await fn()
+    if (notice) devicePageNotice.value = notice
+  } catch (e) {
+    devicePageError.value = e instanceof Error ? e.message : '操作失败'
+  } finally {
+    state.busy = false
+  }
+}
+
+const isAndorSelected = computed(() => selectedDriver.value === 'andor')
+// 配置文案区分 Avantes 与 Andor
+const spectrometerConfigHint = computed(() => (
+  isAndorSelected.value
+    ? 'Andor 光谱仪使用面板内的 Andor SDK 检测与连接；无需填写 Avantes DLL。'
+    : '留空自动检测 avaspecx64.dll（64 位直连）与 avaspec.dll（32 位经桥接程序），也可填写 AvaSoft 8 / SDK 安装目录。'
+))
+const spectrometerConfigPlaceholder = computed(() => (
+  isAndorSelected.value
+    ? 'Andor 无需 Avantes DLL 路径'
+    : '留空自动检测 avaspecx64.dll / avaspec.dll（AvaSoft 8 / SDK）'
+))
+
+// 单独仪器的重检：光谱仪刷新设备枚举/所选设备，Andor 时不重复触发 Avantes 运行诊断；能量计刷新其诊断
+function onSpectrometerRecheck() {
+  void probeSpectrometers()
+  if (!isAndorSelected.value) void recheckRuntime()
+}
 
 // ---- 联合实验工作台 ----
-type DeviceCapsule = { view: ExperimentView; label: string; cls: string; title: string }
+type DeviceCapsule = { view: ExperimentView; label: string; icon: string; cls: string; title: string; stateText: string }
 
 function capsuleClass(diagnostic: ExperimentDeviceDiagnostic | null): string {
   if (!diagnostic) return 'is-muted'
@@ -208,13 +287,13 @@ function capsuleClass(diagnostic: ExperimentDeviceDiagnostic | null): string {
 
 function capsuleTitle(diagnostic: ExperimentDeviceDiagnostic | null, label: string): string {
   if (!diagnostic) return label + '：尚未取得检测结果'
-  return label + '：' + diagnostic.summary + '（点击进入详情与修复）'
+  return label + '：' + diagnostic.summary
 }
 
 const deviceCapsules = computed<DeviceCapsule[]>(() => [
-  { view: 'stage', label: '位移平台', cls: capsuleClass(stageDiagnostic.value), title: capsuleTitle(stageDiagnostic.value, '位移平台') },
-  { view: 'spectrometer', label: '光谱仪', cls: capsuleClass(spectrometerDiagnostic.value), title: capsuleTitle(spectrometerDiagnostic.value, '光谱仪') },
-  { view: 'energymeter', label: '能量计', cls: capsuleClass(energymeterDiagnostic.value), title: capsuleTitle(energymeterDiagnostic.value, '能量计') },
+  { view: 'stage', label: '位移平台', icon: 'experiment', cls: capsuleClass(stageDiagnostic.value), title: capsuleTitle(stageDiagnostic.value, '位移平台'), stateText: stageCardLabel.value },
+  { view: 'spectrometer', label: '光谱仪', icon: 'spectrum-browser', cls: capsuleClass(spectrometerDiagnostic.value), title: capsuleTitle(spectrometerDiagnostic.value, '光谱仪'), stateText: spectrometerCardLabel.value },
+  { view: 'energymeter', label: '能量计', icon: 'scan', cls: capsuleClass(energymeterDiagnostic.value), title: capsuleTitle(energymeterDiagnostic.value, '能量计'), stateText: energymeterCardLabel.value },
 ])
 
 // ---- 工作台按设备置灰：仅真正不可用（断开 / 驱动错误 / 被占用）才淡化并阻断提交 ----
@@ -258,6 +337,15 @@ const workbenchDeviceIssues = computed<WorkbenchDeviceIssue[]>(() => {
   return issues
 })
 const workbenchProbing = computed(() => runtime.checking && !runtime.report)
+// 紧凑诊断摘要：一行汇总受影响设备，展开后逐个列出原因与修复入口；全部健康时不渲染任何行
+const workbenchIssueNames = computed(() => {
+  const issues = workbenchDeviceIssues.value
+  if (!issues.length) return ''
+  return issues.length + ' 台设备待修复：' + issues.map((issue) => issue.label).join('、')
+})
+const workbenchIssueClass = computed(() => (
+  workbenchDeviceIssues.value.some((issue) => issue.cls === 'is-error') ? 'is-error' : 'is-warning'
+))
 const workbenchNoReport = computed(() => !runtime.checking && !runtime.report)
 // 联合采集按所需设备（位移平台）的实际可用性判断：平台真正不可用时禁止开始。
 const oneClickStartBlocked = computed(() => stageUnavailable.value || specRunBlockedForStart() || spectrometerDevices.switching)
@@ -325,15 +413,17 @@ async function runAction(notice: string | undefined, fn: () => Promise<unknown>)
 
 function onReconnect() { void runAction('已重新连接', () => initStage()) }
 function onSaveParams() { void runAction('参数已设置', () => saveStageParams()) }
-function onSaveSpectrometer() { void runAction('光谱仪 DLL 配置已保存', () => saveSpectrometerConfig()) }
-function onSaveEnergymeter() { void runAction('能量计 DLL 配置已保存', () => saveEnergymeterConfig()) }
+function onSaveSpectrometer() { void runDeviceAction('光谱仪 DLL 配置已保存', () => saveSpectrometerConfig()) }
+function onSaveEnergymeter() { void runDeviceAction('能量计 DLL 配置已保存', () => saveEnergymeterConfig()) }
 function gotoLiveSpectrumBrowser() { spectrumBrowserSource.value = 'workbench'; page.value = 'spectrum-browser' }
 function openSavedSpectrumBrowser() { spectrumBrowserSource.value = 'manual'; page.value = 'spectrum-browser' }
 function clearStageDll() { state.dllPath = ''; void runAction('参数已设置', () => saveStageParams()) }
-function clearSpectrometerDll() { state.spectrometerDllPath = ''; void runAction('光谱仪 DLL 配置已保存', () => saveSpectrometerConfig()) }
-function clearEnergymeterDll() { state.energymeterDllPath = ''; void runAction('能量计 DLL 配置已保存', () => saveEnergymeterConfig()) }
+function clearSpectrometerDll() { state.spectrometerDllPath = ''; void runDeviceAction('光谱仪 DLL 配置已保存', () => saveSpectrometerConfig()) }
+function clearEnergymeterDll() { state.energymeterDllPath = ''; void runDeviceAction('能量计 DLL 配置已保存', () => saveEnergymeterConfig()) }
 
 function backToHub() { activeView.value = 'hub' }
+// 可发现的恢复默认布局动作：左右与上下比例一起还原并写回
+function resetWorkbenchLayout() { resize.resetAll() }
 
 // ---- 一键联合采集 ----
 // 仅在真运行/等待中时按钮显示红色「停止一键采集」，其余状态恢复主色「一键采集」。
@@ -454,8 +544,10 @@ onMounted(() => {
 
 <template>
   <div class="experiment-page">
-    <p v-if="state.error" class="error-text" role="alert">{{ state.error }}</p>
-    <p v-if="state.notice" class="hint" role="status">{{ state.notice }}</p>
+    <p v-if="state.error && activeView !== 'spectrometer' && activeView !== 'energymeter'" class="error-text" role="alert">{{ state.error }}</p>
+    <p v-if="state.notice && activeView !== 'spectrometer' && activeView !== 'energymeter'" class="hint" role="status">{{ state.notice }}</p>
+    <p v-if="(activeView === 'spectrometer' || activeView === 'energymeter') && devicePageError" class="error-text" role="alert">{{ devicePageError }}</p>
+    <p v-if="(activeView === 'spectrometer' || activeView === 'energymeter') && devicePageNotice" class="hint" role="status">{{ devicePageNotice }}</p>
 
     <!-- 封面总览页 -->
     <section v-if="activeView === 'hub'" class="panel experiment-cover" aria-label="实验硬件总览">
@@ -489,7 +581,7 @@ onMounted(() => {
           </span>
           <ExperimentDeviceArt class="module-art" kind="stage" />
         </button>
-        <button type="button" class="module-card" :class="spectrometerCardClass" :aria-label="'光谱仪：' + spectrometerCardLabel" @click="openModule('spectrometer')">
+        <button type="button" class="module-card" :class="spectrometerCardClass" :aria-label="'光谱仪：' + spectrometerCardLabel" @click="openDeviceControl('spectrometer')">
           <span class="module-card-main">
             <span class="module-card-head"><span class="module-dot" /><strong>光谱仪</strong></span>
             <span class="module-sub">{{ spectrometerModelLabel }}</span>
@@ -499,7 +591,7 @@ onMounted(() => {
           </span>
           <ExperimentDeviceArt class="module-art" kind="spectrometer" />
         </button>
-        <button type="button" class="module-card" :class="energymeterCardClass" :aria-label="'能量计：' + energymeterCardLabel" @click="openModule('energymeter')">
+        <button type="button" class="module-card" :class="energymeterCardClass" :aria-label="'能量计：' + energymeterCardLabel" @click="openDeviceControl('energymeter')">
           <span class="module-card-main">
             <span class="module-card-head"><span class="module-dot" /><strong>能量计</strong></span>
             <span class="module-sub">Thorlabs PM100USB · ES220C</span>
@@ -512,175 +604,199 @@ onMounted(() => {
       </div>
     </section>
 
-    <!-- 三板块联合实验工作台 -->
+    <!-- 联合实验工作台：独立容器，保留总览入口 -->
     <template v-else-if="activeView === 'workbench'">
-      <div class="detail-topbar">
-        <div class="detail-topbar-left">
-          <button type="button" class="btn sm" @click="openModule('hub')"><AppIcon name="arrow" :size="14" />返回实验总览</button>
-          <h2>联合实验工作台</h2>
-          <div class="capsule-row">
-            <button
-              v-for="capsule in deviceCapsules"
-              :key="capsule.view"
-              type="button"
-              class="device-capsule"
-              :class="capsule.cls"
-              :title="capsule.title"
-              @click="openModule(capsule.view)"
-            >
-              <span class="capsule-dot" aria-hidden="true"></span>{{ capsule.label }}
-            </button>
+      <section class="workbench-shell" :class="{ 'is-stacked': resize.isStacked.value }">
+        <!-- 控制栏：滚动时保持可达，不遮挡 app 顶栏 -->
+        <div class="workbench-controlbar">
+          <div class="workbench-controlbar-row is-primary">
+            <button type="button" class="btn sm ghost" title="返回实验总览" @click="openModule('hub')"><AppIcon name="arrow" :size="14" />返回</button>
+            <h2>联合实验工作台</h2>
+            <button type="button" class="btn sm" :class="oneClickRunning ? 'danger' : 'primary'" :disabled="(!oneClickRunning && oneClickStartBlocked) || (coordinatorState.busy && !oneClickRunning)" :title="!oneClickRunning && oneClickStartBlocked ? '位移平台不可用：' + (stageDiagnostic?.summary || '驱动错误') + '，请先修复' : ''" @click="oneClickRunning ? onStopOneClick() : onStartOneClick()">{{ oneClickRunning ? '停止一键采集' : '一键采集' }}</button>
+          </div>
+          <div class="workbench-controlbar-row is-secondary">
+            <div class="workbench-controlbar-devices" role="group" aria-label="设备连接管理">
+              <button
+                v-for="capsule in deviceCapsules"
+                :key="capsule.view"
+                type="button"
+                class="device-capsule"
+                :class="capsule.cls"
+                :title="capsule.title"
+                :aria-label="capsule.label + '：' + capsule.stateText"
+                :aria-expanded="connectionPopupDevice === capsule.view"
+                aria-haspopup="dialog"
+                :aria-controls="connectionPopupDevice === capsule.view ? 'workbench-device-connections-panel' : undefined"
+                @click="openConnectionPopup(capsule.view, $event.currentTarget)"
+              >
+                <AppIcon :name="capsule.icon" :size="13" class="capsule-icon" aria-hidden="true" />
+                <span class="capsule-label">{{ capsule.label }}</span>
+                <span class="capsule-dot" aria-hidden="true"></span>
+              </button>
+            </div>
+            <div class="workbench-controlbar-tools">
+              <button type="button" class="btn sm ghost icon-only" title="打开光谱浏览" aria-label="打开光谱浏览" @click="gotoLiveSpectrumBrowser"><AppIcon name="external-link" :size="14" /></button>
+              <button type="button" class="btn sm ghost icon-only" :disabled="runtime.checking" title="重新检测全部设备" aria-label="重新检测全部设备" @click="recheckRuntime"><AppIcon name="refresh" :size="14" /></button>
+              <button type="button" class="btn sm ghost icon-only" title="打开运行诊断" aria-label="打开运行诊断" @click="openRuntimeDiagnostics"><AppIcon name="settings" :size="14" /></button>
+              <button type="button" class="btn sm ghost icon-only" title="恢复默认左右与上下比例" aria-label="恢复默认布局" @click="resetWorkbenchLayout"><AppIcon name="reset" :size="14" /></button>
+            </div>
           </div>
         </div>
-        <div class="detail-topbar-actions">
-          <button type="button" class="btn sm" :class="oneClickRunning ? 'danger' : 'primary'" :disabled="(!oneClickRunning && oneClickStartBlocked) || (coordinatorState.busy && !oneClickRunning)" :title="!oneClickRunning && oneClickStartBlocked ? '位移平台不可用：' + (stageDiagnostic?.summary || '驱动错误') + '，请先修复' : ''" @click="oneClickRunning ? onStopOneClick() : onStartOneClick()">{{ oneClickRunning ? '停止一键采集' : '一键采集' }}</button>
-          <span class="detail-topbar-divider" aria-hidden="true"></span>
-          <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime"><AppIcon name="refresh" :size="14" />重新检测</button>
-          <button type="button" class="btn sm ghost" @click="openRuntimeDiagnostics"><AppIcon name="settings" :size="14" />查看运行诊断</button>
-          <button type="button" class="btn sm ghost" @click="gotoLiveSpectrumBrowser"><AppIcon name="external-link" :size="14" />前往光谱浏览</button>
-        </div>
-      </div>
-      <div v-if="oneClickBannerVisible" class="oneclick-statusbar" :class="oneClickPhaseBadge.cls" role="status">
-        <span class="oneclick-badge">{{ oneClickPhaseBadge.text }}</span>
-        <span v-if="oneClickDeltaText" class="oneclick-delta">{{ oneClickDeltaText }}</span>
-        <span v-if="coordinatorState.message" class="oneclick-message">{{ coordinatorState.message }}</span>
-        <span v-else-if="oneClickError" class="oneclick-message">{{ oneClickError }}</span>
-        <button v-if="!oneClickRunning" type="button" class="oneclick-close" title="关闭提示" aria-label="关闭提示" @click="oneClickDismissed = true">×</button>
-      </div>
 
-      <!-- 顶部集中诊断：受影响设备与现有诊断中的具体原因；检测 / 连接 / 修复入口保持可达 -->
-      <div class="workbench-diagnostics" role="status" aria-live="polite">
-        <div v-if="workbenchProbing" class="workbench-diagnostics-item is-probing">
-          <span class="workbench-diagnostics-probe">正在检测实验硬件连接状态…</span>
-          <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
+        <!-- 设备胶囊连接面板：锚定就地展开（Esc/外部点击关闭，焦点返回胶囊） -->
+        <WorkbenchDeviceConnections
+          v-if="connectionPopupDevice"
+          :device="connectionPopupDevice"
+          :trigger="connectionTriggerEl"
+          :diagnostic="connectionPopupDevice === 'stage' ? stageDiagnostic : connectionPopupDevice === 'spectrometer' ? spectrometerDiagnostic : energymeterDiagnostic"
+          @close="closeConnectionPopup"
+          @go-standalone="goStandaloneFromPopup"
+          @open-settings="goStandaloneFromPopup($event, true)"
+        />
+
+        <!-- 第二行：真实联合采集阶段与增量光谱帧数 / 脉冲数，按需显示 -->
+        <div v-if="oneClickBannerVisible" class="oneclick-statusbar" :class="oneClickPhaseBadge.cls" role="status">
+          <span class="oneclick-badge">{{ oneClickPhaseBadge.text }}</span>
+          <span v-if="oneClickDeltaText" class="oneclick-delta">{{ oneClickDeltaText }}</span>
+          <span v-if="coordinatorState.message" class="oneclick-message">{{ coordinatorState.message }}</span>
+          <span v-else-if="oneClickError" class="oneclick-message">{{ oneClickError }}</span>
+          <button v-if="!oneClickRunning" type="button" class="oneclick-close" title="关闭提示" aria-label="关闭提示" @click="oneClickDismissed = true">×</button>
         </div>
-        <template v-else>
-          <div v-for="issue in workbenchDeviceIssues" :key="issue.view" class="workbench-diagnostics-item" :class="issue.cls">
-            <span class="workbench-diagnostics-name">{{ issue.label }}</span>
-            <span class="workbench-diagnostics-reason">{{ issue.reason }}</span>
-            <button type="button" class="btn sm" @click="openModule(issue.view)">去修复</button>
+
+        <!-- 顶部集中诊断：多个问题合成一个紧凑摘要，展开后列出各自原因与修复入口；全部健康时不占行 -->
+        <div class="workbench-diagnostics" role="status" aria-live="polite">
+          <div v-if="workbenchProbing" class="workbench-diagnostics-item is-probing">
+            <span class="workbench-diagnostics-probe">正在检测实验硬件连接状态…</span>
             <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
           </div>
-          <div v-if="!workbenchDeviceIssues.length && workbenchNoReport" class="workbench-diagnostics-item is-muted">
+          <details v-else-if="workbenchDeviceIssues.length" class="workbench-diagnostics-item" :class="workbenchIssueClass">
+            <summary class="workbench-diagnostics-summary">
+              <span class="workbench-diagnostics-name">{{ workbenchIssueNames }}</span>
+              <span class="workbench-diagnostics-toggle">展开原因与修复入口</span>
+            </summary>
+            <div class="workbench-diagnostics-list">
+              <div v-for="issue in workbenchDeviceIssues" :key="issue.view" class="workbench-diagnostics-item" :class="issue.cls">
+                <span class="workbench-diagnostics-name">{{ issue.label }}</span>
+                <span class="workbench-diagnostics-reason">{{ issue.reason }}</span>
+                <button type="button" class="btn sm" @click="openConnectionPopup(issue.view, $event.currentTarget)">去修复</button>
+              </div>
+            </div>
+          </details>
+          <div v-else-if="workbenchNoReport" class="workbench-diagnostics-item is-muted">
             <span>尚未取得实验硬件检测结果</span>
             <button type="button" class="btn sm ghost" @click="recheckRuntime">重新检测</button>
           </div>
-          <div v-else-if="!workbenchDeviceIssues.length" class="workbench-diagnostics-item is-ok">
-            <span>{{ readyCount }} / 3 台设备已就绪</span>
-          </div>
-        </template>
-      </div>
+        </div>
 
         <div
           :ref="(el) => resize.bindColContainer(el as HTMLElement | null)"
           class="workbench-grid"
-          :style="{ '--wb-left-pct': resize.leftRatio.value * 100 + '%', '--wb-stage-pct': resize.stageRatio.value * 100 + '%' }"
+          :style="{ '--wb-left-pct': 'calc((100% - 12px) * ' + resize.leftRatio.value + ')', '--wb-stage-pct': 'calc((100% - 12px) * ' + resize.stageRatio.value + ')' }"
         >
-        <div
-          :ref="(el) => resize.bindRowContainer(el as HTMLElement | null)"
-          class="workbench-left"
-        >
-          <div class="workbench-module-card workbench-spec-card">
-            <div class="workbench-device-content" :class="{ 'is-unavailable': spectrometerUnavailable && !dismissedMasks.has('spectrometer') }" :inert="spectrometerUnavailable && !dismissedMasks.has('spectrometer') ? true : undefined">
-            <ExperimentSpectrometerPanel
-            :diagnostic="spectrometerDiagnostic"
-            :checking="runtime.checking"
-            @repair="openModule('spectrometer')"
-            @recheck="recheckRuntime"
-            @open-browser="openSavedSpectrumBrowser"
-          />
+          <div
+            :ref="(el) => resize.bindRowContainer(el as HTMLElement | null)"
+            class="workbench-left"
+          >
+            <div class="workbench-module-card workbench-spec-card">
+              <div class="workbench-device-content" :class="{ 'is-unavailable': spectrometerUnavailable && !dismissedMasks.has('spectrometer') }" :inert="spectrometerUnavailable && !dismissedMasks.has('spectrometer') ? true : undefined">
+                <ExperimentSpectrometerPanel
+                  :diagnostic="spectrometerDiagnostic"
+                  :checking="runtime.checking"
+                  :compact-workbench="true"
+                  @repair="openDeviceDiagnostic('spectrometer')"
+                  @recheck="recheckRuntime"
+                  @open-browser="openSavedSpectrumBrowser"
+                />
+              </div>
+              <div v-if="spectrometerUnavailable && !dismissedMasks.has('spectrometer')" class="workbench-unavailable-overlay" :class="spectrometerDiagnostic?.state === 'warning' ? 'is-warning' : 'is-error'" role="status">
+                <div class="workbench-unavailable-card">
+                  <button type="button" class="workbench-unavailable-close" aria-label="关闭光谱仪不可用遮罩，离线查看界面" @click="dismissOverlay('spectrometer')">×</button>
+                  <strong>光谱仪不可用</strong>
+                  <span>{{ spectrometerDiagnostic?.summary || '连接异常' }}</span>
+                  <div class="workbench-unavailable-actions">
+                    <button type="button" class="btn sm" @click="openConnectionPopup('spectrometer', $event.currentTarget)">去修复</button>
+                  </div>
+                </div>
+              </div>
             </div>
-            <div v-if="spectrometerUnavailable && !dismissedMasks.has('spectrometer')" class="workbench-unavailable-overlay" :class="spectrometerDiagnostic?.state === 'warning' ? 'is-warning' : 'is-error'" role="status">
-              <div class="workbench-unavailable-card">
-                <button type="button" class="workbench-unavailable-close" aria-label="关闭光谱仪不可用遮罩，离线查看界面" @click="dismissOverlay('spectrometer')">×</button>
-                <strong>光谱仪不可用</strong>
-                <span>{{ spectrometerDiagnostic?.summary || '连接异常' }}</span>
-                <div class="workbench-unavailable-actions">
-                  <button type="button" class="btn sm" @click="openModule('spectrometer')">去修复</button>
-                  <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
+            <div
+              class="wb-splitter is-row"
+              role="separator"
+              aria-orientation="horizontal"
+              tabindex="0"
+              title="上下拖动调整光谱仪与能量计高度，双击恢复默认"
+              :class="{ 'is-active': resize.rowDragging.value }"
+              @pointerdown="resize.startRowResize($event, resize.rowContainerEl.value)"
+              @dblclick="resize.resetRow"
+              @keydown="resize.onRowKeydown"
+            ></div>
+            <div class="workbench-module-card workbench-energy-card">
+              <div class="workbench-device-content" :class="{ 'is-unavailable': energymeterUnavailable && !dismissedMasks.has('energymeter') }" :inert="energymeterUnavailable && !dismissedMasks.has('energymeter') ? true : undefined">
+                <ExperimentEnergyPanel
+                  horizontal
+                  :diagnostic="energymeterDiagnostic"
+                  :checking="runtime.checking"
+                  :compact-workbench="true"
+                  @repair="openDeviceDiagnostic('energymeter')"
+                  @recheck="recheckRuntime"
+                />
+              </div>
+              <div v-if="energymeterUnavailable && !dismissedMasks.has('energymeter')" class="workbench-unavailable-overlay" :class="energymeterDiagnostic?.state === 'warning' ? 'is-warning' : 'is-error'" role="status">
+                <div class="workbench-unavailable-card">
+                  <button type="button" class="workbench-unavailable-close" aria-label="关闭能量计不可用遮罩，离线查看界面" @click="dismissOverlay('energymeter')">×</button>
+                  <strong>能量计不可用</strong>
+                  <span>{{ energymeterDiagnostic?.summary || '连接异常' }}</span>
+                  <div class="workbench-unavailable-actions">
+                    <button type="button" class="btn sm" @click="openConnectionPopup('energymeter', $event.currentTarget)">去修复</button>
+                  </div>
                 </div>
               </div>
             </div>
           </div>
           <div
-            class="wb-splitter is-row"
+            class="wb-splitter is-col"
             role="separator"
-            aria-orientation="horizontal"
+            aria-orientation="vertical"
             tabindex="0"
-            title="上下拖动调整光谱仪与能量计高度，双击恢复默认"
-            :class="{ 'is-active': resize.rowDragging.value }"
-            @pointerdown="resize.startRowResize($event, resize.rowContainerEl.value)"
-            @dblclick="resize.resetRow"
-            @keydown="resize.onRowKeydown"
+            title="左右拖动调整主画布与位移台宽度，双击恢复默认"
+            :class="{ 'is-active': resize.colDragging.value }"
+            @pointerdown="resize.startColResize($event, resize.colContainerEl.value)"
+            @dblclick="resize.resetCol"
+            @keydown="resize.onColKeydown"
           ></div>
-          <div class="workbench-module-card workbench-energy-card">
-            <div class="workbench-device-content" :class="{ 'is-unavailable': energymeterUnavailable && !dismissedMasks.has('energymeter') }" :inert="energymeterUnavailable && !dismissedMasks.has('energymeter') ? true : undefined">
-            <ExperimentEnergyPanel
-            horizontal
-            :diagnostic="energymeterDiagnostic"
-            :checking="runtime.checking"
-            @repair="openModule('energymeter')"
-            @recheck="recheckRuntime"
-          />
-            </div>
-            <div v-if="energymeterUnavailable && !dismissedMasks.has('energymeter')" class="workbench-unavailable-overlay" :class="energymeterDiagnostic?.state === 'warning' ? 'is-warning' : 'is-error'" role="status">
-              <div class="workbench-unavailable-card">
-                <button type="button" class="workbench-unavailable-close" aria-label="关闭能量计不可用遮罩，离线查看界面" @click="dismissOverlay('energymeter')">×</button>
-                <strong>能量计不可用</strong>
-                <span>{{ energymeterDiagnostic?.summary || '连接异常' }}</span>
-                <div class="workbench-unavailable-actions">
-                  <button type="button" class="btn sm" @click="openModule('energymeter')">去修复</button>
-                  <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
+          <div class="workbench-right">
+            <div class="workbench-module-card workbench-stage-card">
+              <div v-if="stageNeedsAttention && !stageUnavailable" class="workbench-alert" :class="stageBannerClass" role="alert">
+                <span>{{ stageDiagnostic?.summary ?? '尚未取得位移平台检测结果' }}</span>
+                <button type="button" class="btn sm" @click="openConnectionPopup('stage', $event.currentTarget)">去修复</button>
+              </div>
+              <div class="workbench-device-content" :class="{ 'is-unavailable': stageUnavailable && !dismissedMasks.has('stage') }" :inert="stageUnavailable && !dismissedMasks.has('stage') ? true : undefined">
+                <ExperimentStagePanel hide-messages compact-workbench />
+              </div>
+              <div v-if="stageUnavailable && !dismissedMasks.has('stage')" class="workbench-unavailable-overlay is-error" role="status">
+                <div class="workbench-unavailable-card">
+                  <button type="button" class="workbench-unavailable-close" aria-label="关闭位移平台不可用遮罩，离线查看界面" @click="dismissOverlay('stage')">×</button>
+                  <strong>位移平台不可用</strong>
+                  <span>{{ stageDiagnostic?.summary || '连接异常' }}</span>
+                  <div class="workbench-unavailable-actions">
+                    <button type="button" class="btn sm" @click="openConnectionPopup('stage', $event.currentTarget)">去修复</button>
+                  </div>
                 </div>
               </div>
             </div>
           </div>
         </div>
-        <div
-          class="wb-splitter is-col"
-          role="separator"
-          aria-orientation="vertical"
-          tabindex="0"
-          title="左右拖动调整主画布与位移台宽度，双击恢复默认"
-          :class="{ 'is-active': resize.colDragging.value }"
-          @pointerdown="resize.startColResize($event, resize.colContainerEl.value)"
-          @dblclick="resize.resetCol"
-          @keydown="resize.onColKeydown"
-        ></div>
-        <div class="workbench-right">
-          <div class="workbench-module-card workbench-stage-card">
-            <div v-if="stageNeedsAttention && !stageUnavailable" class="workbench-alert" :class="stageBannerClass" role="alert">
-              <span>{{ stageDiagnostic?.summary ?? '尚未取得位移平台检测结果' }}</span>
-              <button type="button" class="btn sm" @click="openModule('stage')">去修复</button>
-            </div>
-            <div class="workbench-device-content" :class="{ 'is-unavailable': stageUnavailable && !dismissedMasks.has('stage') }" :inert="stageUnavailable && !dismissedMasks.has('stage') ? true : undefined">
-            <ExperimentStagePanel hide-messages compact-workbench />
-            </div>
-            <div v-if="stageUnavailable && !dismissedMasks.has('stage')" class="workbench-unavailable-overlay is-error" role="status">
-              <div class="workbench-unavailable-card">
-                <button type="button" class="workbench-unavailable-close" aria-label="关闭位移平台不可用遮罩，离线查看界面" @click="dismissOverlay('stage')">×</button>
-                <strong>位移平台不可用</strong>
-                <span>{{ stageDiagnostic?.summary || '连接异常' }}</span>
-                <div class="workbench-unavailable-actions">
-                  <button type="button" class="btn sm" @click="openModule('stage')">去修复</button>
-                  <button type="button" class="btn sm ghost" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
+      </section>
     </template>
 
     <!-- 位移平台详情与控制 -->
     <template v-else-if="activeView === 'stage'">
       <div class="detail-shell is-stage">
         <div class="detail-topbar">
-          <button type="button" class="btn sm" @click="backToHub"><AppIcon name="arrow" :size="14" />返回实验总览</button>
-          <h2>位移平台（DFJZH9030）</h2>
-          <span class="experiment-tag" :class="state.initialized ? 'is-good' : 'is-bad'">{{ initTag }}</span>
+          <button type="button" class="btn sm" @click="backToHub"><AppIcon name="arrow" :size="14" />返回总览</button>
+          <h2>位移平台控制</h2>
           <div class="detail-topbar-actions">
-            <button type="button" class="btn sm primary" @click="openModule('workbench')"><AppIcon name="experiment" :size="14" />进入联合工作台</button>
+            <button type="button" class="btn sm primary" @click="openModule('workbench')"><AppIcon name="experiment" :size="14" />联合工作台</button>
             <button type="button" class="btn sm" :disabled="runtime.checking" @click="recheckRuntime"><AppIcon name="refresh" :size="14" />重新检测</button>
             <button type="button" class="btn sm" @click="openRuntimeDiagnostics"><AppIcon name="settings" :size="14" />查看运行诊断</button>
           </div>
@@ -761,109 +877,129 @@ onMounted(() => {
       </div>
     </template>
 
-    <!-- 光谱仪详情与修复 -->
+    <!-- 光谱仪详情与控制：面板负责型号/实时状态/操作，诊断与配置折叠在主操作区之后 -->
     <template v-else-if="activeView === 'spectrometer'">
-      <div class="detail-shell">
+      <div class="detail-shell is-device">
         <div class="detail-topbar">
-          <button type="button" class="btn sm" @click="backToHub"><AppIcon name="arrow" :size="14" />返回实验总览</button>
-          <h2>光谱仪（{{ spectrometerModelLabel }}）</h2>
-          <span v-if="spectrometerDiagnostic" class="experiment-tag spectrometer-tag" :class="spectrometerDiagnostic.state">{{ spectrometerBadgeText }}</span>
+          <button type="button" class="btn sm" @click="backToHub"><AppIcon name="arrow" :size="14" />返回总览</button>
+          <h2>光谱仪控制</h2>
           <div class="detail-topbar-actions">
-            <button type="button" class="btn sm primary" @click="openModule('workbench')"><AppIcon name="experiment" :size="14" />进入联合工作台</button>
-            <button type="button" class="btn sm" :disabled="runtime.checking" @click="recheckRuntime"><AppIcon name="refresh" :size="14" />重新检测</button>
-            <button type="button" class="btn sm" @click="openRuntimeDiagnostics"><AppIcon name="settings" :size="14" />查看运行诊断</button>
+            <button type="button" class="btn sm" :aria-expanded="spectrometerDiagOpen" :aria-controls="'spectrometer-diagnostic'" @click="toggleDeviceDiagnostic('spectrometer')"><AppIcon name="settings" :size="14" />连接与诊断</button>
+            <button type="button" class="btn sm primary" @click="openModule('workbench')"><AppIcon name="experiment" :size="14" />联合工作台</button>
           </div>
         </div>
 
-        <section class="panel repair-panel" :class="spectrometerDetailClass" role="alert">
-          <header class="repair-head">
-            <div class="repair-head-main">
-              <span class="repair-dot" aria-hidden="true"></span>
-              <h3>连接状态与诊断详情</h3>
-              <span v-if="spectrometerArch" class="repair-arch">{{ spectrometerArch }}</span>
+        <ExperimentSpectrometerPanel
+          standalone
+          :diagnostic="isAndorSelected ? null : spectrometerDiagnostic"
+          :checking="runtime.checking"
+          @repair="openDeviceDiagnostic('spectrometer')"
+          @recheck="onSpectrometerRecheck"
+          @open-browser="openSavedSpectrumBrowser"
+        />
+
+        <details id="spectrometer-diagnostic" class="device-diagnostic-fold" :open="spectrometerDiagOpen" @toggle="syncDeviceDiagnosticToggle('spectrometer', $event)">
+          <div class="repair-fold-title"><AppIcon name="settings" :size="14" />连接与诊断</div>
+          <section v-if="!isAndorSelected" class="panel repair-panel" :class="spectrometerDetailClass" role="alert">
+            <header class="repair-head">
+              <div class="repair-head-main">
+                <span class="repair-dot" aria-hidden="true"></span>
+                <h3>连接状态与诊断详情</h3>
+                <span v-if="spectrometerArch" class="repair-arch">{{ spectrometerArch }}</span>
+              </div>
+              <span v-if="runtime.checking" class="hint">检测中…</span>
+            </header>
+
+            <p class="repair-summary">{{ spectrometerDetailSummary }}</p>
+
+            <div v-if="spectrometerDetailGuidance" class="repair-guidance">
+              <span class="repair-guidance-label">排查建议</span>
+              <p>{{ spectrometerDetailGuidance }}</p>
             </div>
-            <span v-if="runtime.checking" class="hint">检测中…</span>
-          </header>
 
-          <p class="repair-summary">{{ spectrometerDetailSummary }}</p>
+            <div v-if="spectrometerDiagnostic?.dll_path || spectrometerDiagnostic?.last_error" class="repair-meta">
+              <template v-if="spectrometerDiagnostic?.dll_path">
+                <span class="meta-key">驱动 DLL</span>
+                <span class="meta-value"><code>{{ spectrometerDiagnostic.dll_path }}</code></span>
+              </template>
+              <template v-if="spectrometerDiagnostic?.last_error">
+                <span class="meta-key">最近错误</span>
+                <span class="meta-value is-error">{{ spectrometerDiagnostic.last_error }}</span>
+              </template>
+            </div>
 
-          <div v-if="spectrometerDetailGuidance" class="repair-guidance">
-            <span class="repair-guidance-label">排查建议</span>
-            <p>{{ spectrometerDetailGuidance }}</p>
-          </div>
+            <div v-if="spectrometerDiagnostic?.devices?.length" class="device-list">
+              <article v-for="(device, i) in spectrometerDiagnostic.devices" :key="i" class="device-item">
+                <strong>{{ (device as any).serial_number || '未知序列号' }}</strong>
+                <span>{{ (device as any).user_friendly_name || '未命名设备' }}</span>
+                <span class="device-status">{{ (device as any).interface === 'eth' ? '网口' : 'USB' }} · {{ device.status_label }}</span>
+              </article>
+            </div>
 
-          <div v-if="spectrometerDiagnostic?.dll_path || spectrometerDiagnostic?.last_error" class="repair-meta">
-            <template v-if="spectrometerDiagnostic?.dll_path">
-              <span class="meta-key">驱动 DLL</span>
-              <span class="meta-value"><code>{{ spectrometerDiagnostic.dll_path }}</code></span>
-            </template>
-            <template v-if="spectrometerDiagnostic?.last_error">
-              <span class="meta-key">最近错误</span>
-              <span class="meta-value is-error">{{ spectrometerDiagnostic.last_error }}</span>
-            </template>
-          </div>
+            <div v-if="spectrometerEvidence.length" class="evidence-box">
+              <h4>诊断依据</h4>
+              <ul>
+                <li v-for="(line, i) in spectrometerEvidence" :key="i">
+                  <span v-if="line.label" class="evidence-key">{{ line.label }}</span>
+                  <span class="evidence-values">
+                    <span v-for="(value, j) in line.values" :key="j" :class="{ mono: line.isPath }">{{ value }}</span>
+                  </span>
+                </li>
+              </ul>
+            </div>
+          </section>
 
-          <div v-if="spectrometerDiagnostic?.devices?.length" class="device-list">
-            <article v-for="(device, i) in spectrometerDiagnostic.devices" :key="i" class="device-item">
-              <strong>{{ (device as any).serial_number || '未知序列号' }}</strong>
-              <span>{{ (device as any).user_friendly_name || '未命名设备' }}</span>
-              <span class="device-status">{{ (device as any).interface === 'eth' ? '网口' : 'USB' }} · {{ device.status_label }}</span>
-            </article>
-          </div>
+          <section v-else class="panel repair-panel is-ok">
+            <header class="repair-head">
+              <div class="repair-head-main">
+                <span class="repair-dot" aria-hidden="true"></span>
+                <h3>Andor 连接与诊断</h3>
+              </div>
+            </header>
+            <p class="hint">已选 Andor 光谱仪：SDK 检测与连接请使用上方面板的「Andor SDK 检测」区，此处不重复 Avantes 运行诊断。</p>
+            <div class="repair-config-actions">
+              <button type="button" class="btn sm ghost" @click="openRuntimeDiagnostics"><AppIcon name="settings" :size="14" />查看运行诊断</button>
+            </div>
+          </section>
 
-          <div v-if="spectrometerEvidence.length" class="evidence-box">
-            <h4>诊断依据</h4>
-            <ul>
-              <li v-for="(line, i) in spectrometerEvidence" :key="i">
-                <span v-if="line.label" class="evidence-key">{{ line.label }}</span>
-                <span class="evidence-values">
-                  <span v-for="(value, j) in line.values" :key="j" :class="{ mono: line.isPath }">{{ value }}</span>
-                </span>
-              </li>
-            </ul>
-          </div>
-        </section>
-
-        <section class="panel repair-config-panel">
-          <h3>驱动配置与修复</h3>
-          <p class="hint">留空自动检测 avaspecx64.dll（64 位直连）与 avaspec.dll（32 位经桥接程序），也可填写 AvaSoft 8 / SDK 安装目录。</p>
-          <input v-model="state.spectrometerDllPath" class="repair-path-input" type="text" placeholder="留空自动检测 avaspecx64.dll / avaspec.dll（AvaSoft 8 / SDK）" aria-label="光谱仪 DLL 路径" />
-          <div class="repair-config-actions">
-            <button type="button" class="btn primary" :disabled="state.busy" @click="onSaveSpectrometer">保存并重新检测</button>
-            <button type="button" class="btn" :disabled="state.busy" @click="clearSpectrometerDll">清空恢复自动检测</button>
-            <button type="button" class="btn" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
-          </div>
-        </section>
+          <section class="panel repair-config-panel">
+            <h3>驱动配置与修复</h3>
+            <p class="hint">{{ spectrometerConfigHint }}</p>
+            <input v-model="state.spectrometerDllPath" class="repair-path-input" type="text" :placeholder="spectrometerConfigPlaceholder" :disabled="isAndorSelected" aria-label="光谱仪 DLL 路径" />
+            <div class="repair-config-actions">
+              <button type="button" class="btn primary" :disabled="state.busy || isAndorSelected" @click="onSaveSpectrometer">保存并重新检测</button>
+              <button type="button" class="btn" :disabled="state.busy || isAndorSelected" @click="clearSpectrometerDll">清空恢复自动检测</button>
+              <button type="button" class="btn" :disabled="runtime.checking" @click="onSpectrometerRecheck"><AppIcon name="refresh" :size="14" />重新检测</button>
+            </div>
+          </section>
+        </details>
       </div>
     </template>
 
-    <!-- 能量计详情与修复 -->
+    <!-- 能量计详情与控制：面板负责型号/实时状态/操作，诊断与配置折叠在主操作区之后；未连接也始终挂载面板 -->
     <template v-else-if="activeView === 'energymeter'">
-      <div class="detail-shell">
+      <div class="detail-shell is-device">
         <div class="detail-topbar">
-          <button type="button" class="btn sm" @click="backToHub"><AppIcon name="arrow" :size="14" />返回实验总览</button>
-          <h2>能量计（Thorlabs PM100USB）</h2>
-          <span v-if="energymeterDiagnostic" class="experiment-tag energymeter-tag" :class="energymeterDiagnostic.state">{{ energymeterBadgeText }}</span>
+          <button type="button" class="btn sm" @click="backToHub"><AppIcon name="arrow" :size="14" />返回总览</button>
+          <h2>能量计控制</h2>
           <div class="detail-topbar-actions">
-            <button type="button" class="btn sm primary" @click="openModule('workbench')"><AppIcon name="experiment" :size="14" />进入联合工作台</button>
-            <button type="button" class="btn sm" :disabled="runtime.checking" @click="recheckRuntime"><AppIcon name="refresh" :size="14" />重新检测</button>
-            <button type="button" class="btn sm" @click="openRuntimeDiagnostics"><AppIcon name="settings" :size="14" />查看运行诊断</button>
+            <button type="button" class="btn sm" :aria-expanded="energymeterDiagOpen" :aria-controls="'energymeter-diagnostic'" @click="toggleDeviceDiagnostic('energymeter')"><AppIcon name="settings" :size="14" />连接与诊断</button>
+            <button type="button" class="btn sm primary" @click="openModule('workbench')"><AppIcon name="experiment" :size="14" />联合工作台</button>
           </div>
         </div>
 
-        <!-- 能量计独立页：设备就绪时以图表为主视图，桌面图右/控左且大；诊断与修复入口保持可达。 -->
-        <div v-if="energymeterDiagnostic?.state === 'ok'" class="energy-detail-shell">
-          <ExperimentEnergyPanel
-            standalone
-            horizontal
-            :diagnostic="energymeterDiagnostic"
-            :checking="runtime.checking"
-            @repair="openModule('energymeter')"
-            @recheck="recheckRuntime"
-          />
-        </div>
+        <ExperimentEnergyPanel
+          standalone
+          horizontal
+          :diagnostic="energymeterDiagnostic"
+          :checking="runtime.checking"
+          @repair="openDeviceDiagnostic('energymeter')"
+          @recheck="recheckRuntime"
+        />
 
-        <section class="panel repair-panel" :class="energymeterDetailClass" role="alert">
+        <details id="energymeter-diagnostic" class="device-diagnostic-fold" :open="energymeterDiagOpen" @toggle="syncDeviceDiagnosticToggle('energymeter', $event)">
+          <div class="repair-fold-title"><AppIcon name="settings" :size="14" />连接与诊断</div>
+          <section class="panel repair-panel" :class="energymeterDetailClass" role="alert">
           <header class="repair-head">
             <div class="repair-head-main">
               <span class="repair-dot" aria-hidden="true"></span>
@@ -922,6 +1058,7 @@ onMounted(() => {
             <button type="button" class="btn" :disabled="runtime.checking" @click="recheckRuntime">重新检测</button>
           </div>
         </section>
+        </details>
       </div>
     </template>
   </div>
@@ -971,10 +1108,14 @@ onMounted(() => {
 .module-action.is-error { color: var(--bad) }
 
 /* 详情子视图 */
-.detail-shell { display: flex; flex-direction: column; gap: 20px; width: min(1040px, 100%); margin: 0 auto }
-/* 独立能量计图表主视图：桌面保证大图高度，窄屏由面板内部媒体查询降为单列。 */
-.energy-detail-shell { min-height: 560px; width: min(1280px, 100%); margin: 0 auto }
+.detail-shell { display: flex; flex-direction: column; gap: 20px; width: min(1440px, 100%); margin: 0 auto; max-width: 1440px }
+/* 单设备页：父级只提供宽度/留白，面板自身根元素负责内部布局，无固定高度与厚重卡片 */
+.detail-shell.is-device { width: min(1440px, 100%); max-width: 1440px }
 .detail-shell.is-stage { width: min(1180px, 100%) }
+/* 单设备页「连接与诊断」折叠区：轻描边、无额外卡片，窄屏自然展开 */
+.device-diagnostic-fold { display: flex; flex-direction: column; gap: 16px }
+.device-diagnostic-fold > .repair-fold-title { display: flex; align-items: center; gap: 8px; font-size: var(--text-body); font-weight: 600; color: var(--text); padding: 10px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); width: fit-content; max-width: 100% }
+.device-diagnostic-fold .repair-panel, .device-diagnostic-fold .repair-config-panel { margin-top: 0 }
 /* 联合实验工作台顶栏：清爽左右两区 */
 .detail-topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap; padding: 10px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel) }
 .detail-topbar-left { display: flex; align-items: center; gap: 10px 14px; flex-wrap: wrap; min-width: 0 }
@@ -1066,8 +1207,9 @@ onMounted(() => {
 }
 
 /* 联合实验工作台 */
-.capsule-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
 .device-capsule { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--panel); color: var(--muted); font: inherit; font-size: var(--text-aux); cursor: pointer; line-height: 1.5 }
+.capsule-icon { color: var(--accent-text); flex: none }
+.capsule-label { white-space: nowrap }
 .device-capsule:hover { border-color: var(--faint); background: var(--panel-soft) }
 .capsule-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--muted) }
 .device-capsule.is-ok { color: var(--good); border-color: color-mix(in srgb, var(--good) 45%, var(--border)); background: color-mix(in srgb, var(--good) 8%, var(--panel)) }
@@ -1077,14 +1219,39 @@ onMounted(() => {
 .device-capsule.is-error { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 55%, var(--border)); background: color-mix(in srgb, var(--bad) 8%, var(--panel)) }
 .device-capsule.is-error .capsule-dot { background: var(--bad) }
 
-/* 联合实验工作台：左宽右控，单屏铺满 */
-.workbench-grid { display: grid; grid-template-columns: minmax(480px, var(--wb-left-pct)) 12px minmax(380px, 1fr); align-items: stretch; min-height: 760px; height: max(760px, calc(100dvh - 156px)) }
+/* 联合实验工作台：独立容器，控制栏 + 按需状态行 + 紧凑诊断 + 三区内容 */
+.workbench-shell { display: flex; flex-direction: column; gap: 8px; min-width: 0 }
+.workbench-shell.is-stacked { min-height: 0 }
+/* 控制栏：滚动时保持可达；app 顶栏随页面滚动让位，不被遮挡 */
+.workbench-controlbar { position: sticky; top: 0; z-index: 6; display: flex; flex-direction: column; gap: 4px; padding: 6px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel) }
+.workbench-controlbar-row { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap }
+.workbench-controlbar-row.is-primary { flex: 1 1 auto }
+.workbench-controlbar-row.is-primary h2 { margin: 0; min-width: 0; flex: 0 1 auto; font-size: var(--text-subsection); line-height: 1.4; overflow-wrap: anywhere }
+.workbench-controlbar-row.is-secondary { justify-content: space-between; gap: 8px }
+.workbench-controlbar-devices { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; flex-wrap: wrap }
+.workbench-controlbar-tools { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; flex-wrap: wrap }
+.workbench-controlbar-tools .icon-only { padding: 6px 8px }
+@media (min-width: 1180px) {
+  .workbench-controlbar { flex-direction: row; align-items: center; gap: 12px }
+  .workbench-controlbar-row { flex: 0 0 auto }
+  .workbench-controlbar-row.is-primary { flex: 1 1 auto }
+}
+.workbench-grid { flex: 1 1 auto; min-width: 0; height: max(452px, calc(100dvh / var(--ui-zoom, 1) - 180px)); display: grid; gap: 0; grid-template-columns: minmax(400px, var(--wb-left-pct)) 12px minmax(320px, 1fr); grid-template-rows: minmax(0, 1fr); align-items: stretch }
+.workbench-shell.is-stacked .workbench-grid { display: flex; flex-direction: column; gap: 12px; grid-template-columns: none; grid-template-rows: none; height: auto; min-height: 0 }
+.workbench-shell.is-stacked .wb-splitter { display: none }
+.workbench-shell.is-stacked .workbench-left { display: flex; flex-direction: column; gap: 12px; min-height: 0 }
+.workbench-shell.is-stacked .workbench-module-card { overflow: visible }
+.workbench-shell.is-stacked .workbench-spec-card { min-height: 340px }
+.workbench-shell.is-stacked .workbench-energy-card { min-height: 240px }
+.workbench-shell.is-stacked .workbench-stage-card { min-height: 320px }
 .workbench-module-card { position: relative; display: flex; flex-direction: column; min-height: 0; overflow: hidden; background: var(--panel); border: 1px solid color-mix(in srgb, var(--border) 88%, transparent); border-radius: 14px; padding: 16px 18px; box-shadow: 0 1px 4px color-mix(in srgb, var(--text) 4%, transparent) }
+/* 父卡 10–12px 内边距与细边框；.workbench-device-content 是唯一内容滚动容器 */
+.workbench-module-card { border-radius: 12px; padding: 12px }
 :global(:root[data-theme=dark] .workbench-module-card) { box-shadow: 0 2px 12px #00000033 }
 .workbench-spec-card { border-top: 2px solid color-mix(in srgb, var(--accent) 40%, transparent) }
 .workbench-stage-card { border-top: 2px solid color-mix(in srgb, var(--good) 40%, transparent) }
 .workbench-energy-card { border-top: 2px solid color-mix(in srgb, var(--runtime-warning) 40%, transparent) }
-.workbench-left { display: grid; grid-template-rows: minmax(320px, var(--wb-stage-pct)) 12px minmax(210px, 1fr); min-width: 0; min-height: 0 }
+.workbench-left { display: grid; grid-template-rows: minmax(260px, var(--wb-stage-pct)) 12px minmax(180px, 1fr); min-width: 0; min-height: 0 }
 .workbench-right { display: flex; flex-direction: column; min-width: 0; min-height: 0 }
 .workbench-spec-card, .workbench-stage-card { flex: 1 1 auto; min-height: 0 }
 .wb-splitter { position: relative; display: grid; place-items: center; touch-action: none; outline: none }
@@ -1111,12 +1278,17 @@ onMounted(() => {
 .workbench-diagnostics-probe { color: var(--accent-text) }
 .workbench-diagnostics-name { flex: none; font-weight: 600 }
 .workbench-diagnostics-reason { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; opacity: .92 }
+.workbench-diagnostics-summary { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; cursor: pointer; list-style: none }
+.workbench-diagnostics-summary::-webkit-details-marker { display: none }
+.workbench-diagnostics-toggle { flex: none; color: var(--accent-text); font-size: var(--text-aux); white-space: nowrap }
+.workbench-diagnostics-list { display: flex; flex-direction: column; gap: 6px; width: 100%; margin-top: 6px }
 
 /* 不可用设备：仅控制区加适度模糊、灰化与淡化；居中遮罩提示压在控制区上方，不随内容滚动偏离可见中心 */
 .workbench-device-content { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; overflow: auto }
 .workbench-device-content.is-unavailable { opacity: .55; filter: blur(3px) grayscale(.8); transition: opacity .18s ease, filter .18s ease }
-.workbench-unavailable-overlay { position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; padding: 18px; border-radius: inherit }
+.workbench-unavailable-overlay { position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; padding: 18px; border-radius: inherit; overflow: auto }
 .workbench-unavailable-card { display: flex; flex-direction: column; gap: 8px; width: min(420px, 100%); padding: 16px 18px; border-radius: 12px; background: color-mix(in srgb, var(--panel) 92%, transparent); backdrop-filter: blur(2px); border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--border)); box-shadow: 0 10px 30px color-mix(in srgb, var(--text) 18%, transparent) }
+.workbench-unavailable-card { max-height: 100%; overflow: auto }
 .workbench-unavailable-card strong { font-size: var(--text-subsection); line-height: 1.5 }
 .workbench-unavailable-close { position: absolute; top: 8px; right: 8px; width: 28px; height: 28px; display: grid; place-items: center; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text); font-size: 16px; line-height: 1; cursor: pointer }
 .workbench-unavailable-close:hover { border-color: var(--faint); background: var(--panel-soft) }
@@ -1128,11 +1300,4 @@ onMounted(() => {
 
 @media (max-width: 720px) { .module-grid { grid-template-columns: 1fr } }
 @media (max-width: 520px) { .module-card { gap: 10px; padding: 15px } }
-@media (max-width: 1120px) {
-  .workbench-grid { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 0; gap: 16px }
-  .wb-splitter { display: none }
-  .workbench-left { display: flex; flex-direction: column; gap: 16px }
-  .workbench-module-card { overflow: visible }
-  .workbench-spec-card { height: auto }
-}
 </style>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { formatEnergyTick } from '../lib/experimentEnergy'
 
 export type EnergyTrendTimestamp = number | string
 
@@ -35,7 +36,9 @@ function getChartGeometry(): ChartGeometry | null {
   const canvas = canvasRef.value
   if (!canvas) return null
   const rect = canvas.getBoundingClientRect()
-  const padLeft = 54, padRight = 14, padTop = 14, padBottom = 30
+  // 矮区域压缩留白，保证低矮面板里仍能画出完整坐标与零基线。
+  const shortPlot = rect.height < 140
+  const padLeft = 54, padRight = 14, padTop = shortPlot ? 10 : 14, padBottom = shortPlot ? 22 : 30
   const plotW = Math.max(10, rect.width - padLeft - padRight)
   const plotH = Math.max(10, rect.height - padTop - padBottom)
   const points = props.points
@@ -155,8 +158,15 @@ function draw() {
     // 能量轴固定全量程，刻度格式在全图与缩放中保持一致；零基线始终可见。
     ctx.strokeStyle = tick === 0 ? 'rgba(140,145,155,.45)' : 'rgba(140,145,155,.28)'
     ctx.stroke()
-    const yDecimals = Math.abs(v1) >= 100 ? 0 : 1
-    ctx.fillText(tick === 0 ? '0' : tick.toFixed(yDecimals), padLeft - 6, y)
+    // 刻度按量级取紧凑有效数字：极小值不再被硬编码 1 位小数压成 0.0。
+    ctx.fillText(formatEnergyTick(tick), padLeft - 6, y)
+  }
+  // 清晰零基线：能量轴下界固定为 0，单独画一条比网格更醒目的零线，读数始终有参照。
+  if (v0 <= 0 && v1 >= 0) {
+    const zeroY = yAt(0)
+    ctx.strokeStyle = 'rgba(120,126,138,.65)'
+    ctx.lineWidth = 1
+    ctx.beginPath(); ctx.moveTo(padLeft, zeroY); ctx.lineTo(padLeft + plotW, zeroY); ctx.stroke()
   }
   ctx.textAlign = 'center'
   ctx.textBaseline = 'top'
@@ -191,7 +201,14 @@ function draw() {
     ctx.fillStyle = '#6d7280'
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
-    ctx.fillText('等待开始监控', padLeft + plotW / 2, padTop + plotH / 2)
+    // 无数据文案必须留在绘图区内：窄面板下按可用宽度缩字号并裁剪，避免压到坐标/读数。
+    const label = '等待开始监控'
+    const labelFont = plotW < 120 ? 10 : plotW < 180 ? 11 : 12
+    ctx.font = labelFont + 'px sans-serif'
+    ctx.save()
+    ctx.beginPath(); ctx.rect(padLeft, padTop, plotW, plotH); ctx.clip()
+    ctx.fillText(label, padLeft + plotW / 2, padTop + plotH / 2)
+    ctx.restore()
     return
   }
 
@@ -253,5 +270,6 @@ watch(() => [props.points, props.fullScale, props.unitLabel], render, { deep: tr
 </template>
 
 <style scoped>
-.energy-trend-canvas { display: block; width: 100%; height: 100%; min-height: 220px }
+/* 图表高度跟随容器自适应：矮面板不再被固定 220px 撑出半张图，ResizeObserver 负责缩小/放大后重绘。 */
+.energy-trend-canvas { display: block; width: 100%; height: 100%; min-height: 120px }
 </style>

@@ -523,6 +523,11 @@ function startAndorStream() {
   void consumeAndorStream(andorStreamController.signal)
 }
 
+// 进入/重新进入 Andor 控制台时确保订阅流已启动；已连接但流缺失（例如全局流被处置后）也能补启。
+export function ensureAndorStream(): void {
+  if (andorState.connected && !andorStreamActive && !andorDisposed) startAndorStream()
+}
+
 function stopAndorStream() {
   if (andorReconnectTimer) { clearTimeout(andorReconnectTimer); andorReconnectTimer = undefined }
   andorStreamController?.abort()

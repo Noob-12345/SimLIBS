@@ -1,4 +1,4 @@
-import { onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, onScopeDispose, ref } from 'vue'
 
 export const WORKBENCH_LAYOUT_KEY = 'simlibs-exp-workbench-layout-v2'
 
@@ -12,11 +12,16 @@ const COL_RATIO_MIN = 0.45
 const COL_RATIO_MAX = 0.74
 const ROW_RATIO_MIN = 0.42
 const ROW_RATIO_MAX = 0.78
-const LEFT_MIN_PX = 480
-const RIGHT_MIN_PX = 380
-const STAGE_MIN_PX = 320
-const ENERGY_MIN_PX = 210
+// 双列所需最小内容宽度：左 400 + 分隔条 12 + 右 320 = 732px，低于 STACK_MIN_WIDTH 一律堆叠，
+// 避免窄容器下 minmax 最小值把工作台撑出横向滚动。
+const LEFT_MIN_PX = 400
+const RIGHT_MIN_PX = 320
+const STAGE_MIN_PX = 260
+const ENERGY_MIN_PX = 180
 const KEYBOARD_STEP = 0.02
+// 以工作台容器实际可用宽度（而非视口）决定双列/堆叠：默认壳层侧栏约 196px，
+// 960px 窗口的内容区约 728px 会堆叠，1360px 窗口约 1128px 保持双列。
+const STACK_MIN_WIDTH = 768
 const DEFAULT_LAYOUT: WorkbenchLayout = { leftRatio: 0.61, stageRatio: 0.64 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -40,42 +45,39 @@ function loadLayout(): WorkbenchLayout {
 }
 
 /**
- * 联合实验工作台「左宽右控」布局拖拽：
- * - leftRatio：左右分栏中左侧宽栏占比（夹紧 0.45~0.74，且左 >= 480px、右 >= 380px）
- * - stageRatio：左侧上下分栏中光谱主舞台占比（夹紧 0.42~0.78，且光谱仪 >= 320px、能量计 >= 210px）
- * 布局参数持久化到 localStorage，拖拽 / 双击恢复默认 / 键盘微调均会写回。
+ * 联合实验工作台「左宽右控」布局拖拽。
+ * - leftRatio：左右分栏中左侧宽栏占比（夹紧 0.45~0.74，且左 >= 400px、右 >= 320px）
+ * - stageRatio：左侧上下分栏中光谱主画布占比（夹紧 0.42~0.78，且光谱 >= 260px、能量计 >= 180px）
+ * 布局参数持久化到 localStorage；拖拽 / 双击恢复默认 / 键盘微调都会写回。
+ * 布局/断点/夹紧统一走 clientWidth/clientHeight（zoom 前的逻辑 CSS 像素）：
+ * CSS zoom 150% 时 getBoundingClientRect.width 会按物理放大，必须用逻辑尺寸判断双列与最小宽。
+ * 指针拖拽 delta 与 clientX/clientY 同为物理 CSS 像素，除以拖拽起点的物理可用跨度，不混用 contentRect。
+ * 用户设定比例与实际应用比例分开保存：容器变窄时的临时夹紧不会覆盖用户拖拽设置，容器恢复后比例自动还原。
  */
 export function useWorkbenchResize() {
   const initial = loadLayout()
-  const leftRatio = ref(initial.leftRatio)
-  const stageRatio = ref(initial.stageRatio)
+  const leftRatioUser = ref(initial.leftRatio)
+  const stageRatioUser = ref(initial.stageRatio)
   const colDragging = ref(false)
   const rowDragging = ref(false)
+  // 可用跨度由 ResizeObserver 实测驱动，computed 才能随容器尺寸失效重算
+  const colWidth = ref(0)
+  const rowHeight = ref(0)
+  const isStacked = computed(() => colWidth.value > 0 && colWidth.value < STACK_MIN_WIDTH)
 
   const colContainerEl = ref<HTMLElement | null>(null)
   const rowContainerEl = ref<HTMLElement | null>(null)
+  let colObserver: ResizeObserver | null = null
+  let rowObserver: ResizeObserver | null = null
   let savedCursor = ''
   let savedUserSelect = ''
 
-  function persist() {
-    try {
-      localStorage.setItem(
-        WORKBENCH_LAYOUT_KEY,
-        JSON.stringify({ leftRatio: leftRatio.value, stageRatio: stageRatio.value }),
-      )
-    } catch { /* 本地存储不可用时静默降级 */ }
-  }
-
-  function usableWidth(): number {
-    return Math.max(0, (colContainerEl.value?.getBoundingClientRect().width ?? 0) - SPLIT_PX)
-  }
-
-  function usableHeight(): number {
-    return Math.max(0, (rowContainerEl.value?.getBoundingClientRect().height ?? 0) - SPLIT_PX)
-  }
+  // CSS 分栏数学基于可用跨度：容器宽度减去 12px 分隔条
+  const usableWidth = computed(() => Math.max(0, colWidth.value - SPLIT_PX))
+  const usableHeight = computed(() => Math.max(0, rowHeight.value - SPLIT_PX))
 
   function clampColRatio(ratio: number): number {
-    const usable = usableWidth()
+    const usable = usableWidth.value
     const min = Math.max(COL_RATIO_MIN, usable > 0 ? LEFT_MIN_PX / usable : COL_RATIO_MIN)
     const max = Math.min(COL_RATIO_MAX, usable > 0 ? 1 - RIGHT_MIN_PX / usable : COL_RATIO_MAX)
     if (min > max) return (COL_RATIO_MIN + COL_RATIO_MAX) / 2
@@ -83,20 +85,68 @@ export function useWorkbenchResize() {
   }
 
   function clampRowRatio(ratio: number): number {
-    const usable = usableHeight()
+    const usable = usableHeight.value
     const min = Math.max(ROW_RATIO_MIN, usable > 0 ? STAGE_MIN_PX / usable : ROW_RATIO_MIN)
     const max = Math.min(ROW_RATIO_MAX, usable > 0 ? 1 - ENERGY_MIN_PX / usable : ROW_RATIO_MAX)
     if (min > max) return (ROW_RATIO_MIN + ROW_RATIO_MAX) / 2
     return clamp(ratio, min, max)
   }
 
+  // 实际应用比例：按当前容器尺寸夹紧后供样式绑定；用户意图比例保持不变
+  const leftRatio = computed(() => clampColRatio(leftRatioUser.value))
+  const stageRatio = computed(() => clampRowRatio(stageRatioUser.value))
+
+  function persist() {
+    try {
+      localStorage.setItem(
+        WORKBENCH_LAYOUT_KEY,
+        JSON.stringify({ leftRatio: leftRatioUser.value, stageRatio: stageRatioUser.value }),
+      )
+    } catch { /* 本地存储不可用时静默降级 */ }
+  }
+
+  function observeCol(el: HTMLElement | null) {
+    if (colObserver) { colObserver.disconnect(); colObserver = null }
+    if (!el) { colWidth.value = 0; return }
+    colWidth.value = el.clientWidth
+    if (typeof ResizeObserver === 'undefined') return
+    colObserver = new ResizeObserver(() => {
+      colWidth.value = el.clientWidth
+    })
+    colObserver.observe(el)
+  }
+
+  function observeRow(el: HTMLElement | null) {
+    if (rowObserver) { rowObserver.disconnect(); rowObserver = null }
+    if (!el) { rowHeight.value = 0; return }
+    rowHeight.value = el.clientHeight
+    if (typeof ResizeObserver === 'undefined') return
+    rowObserver = new ResizeObserver(() => {
+      rowHeight.value = el.clientHeight
+    })
+    rowObserver.observe(el)
+  }
+
+  // function ref 回调：元素未变化时直接返回，避免 zoom 重渲染造成测量/渲染振荡
+  function bindColContainer(el: HTMLElement | null) {
+    if (colContainerEl.value === el) return
+    colContainerEl.value = el
+    observeCol(el)
+  }
+
+  function bindRowContainer(el: HTMLElement | null) {
+    if (rowContainerEl.value === el) return
+    rowContainerEl.value = el
+    observeRow(el)
+  }
+
   function setLeftRatio(ratio: number, persistChange = true) {
-    leftRatio.value = Number(clampColRatio(ratio).toFixed(4))
+    leftRatioUser.value = Number(clamp(ratio, COL_RATIO_MIN, COL_RATIO_MAX).toFixed(4))
     if (persistChange) persist()
   }
 
   function setStageRatio(ratio: number, persistChange = true) {
-    stageRatio.value = Number(clampRowRatio(ratio).toFixed(4))
+    stageRatioUser.value = Number(clamp(ratio, ROW_RATIO_MIN, ROW_RATIO_MAX).toFixed(4))
     if (persistChange) persist()
   }
 
@@ -110,8 +160,9 @@ export function useWorkbenchResize() {
     if (!handle || !containerEl || event.button !== 0) return
     colContainerEl.value = containerEl
     const startX = event.clientX
-    const startRatio = leftRatio.value
-    const usable = usableWidth()
+    const startRatio = leftRatioUser.value
+    // 拖拽用物理 rect：clientX delta 与 rect 同为缩放后的物理 CSS 像素
+    const usable = Math.max(0, containerEl.getBoundingClientRect().width - SPLIT_PX)
     colDragging.value = true
     savedCursor = document.body.style.cursor
     savedUserSelect = document.body.style.userSelect
@@ -141,8 +192,9 @@ export function useWorkbenchResize() {
     if (!handle || !leftColumnEl || event.button !== 0) return
     rowContainerEl.value = leftColumnEl
     const startY = event.clientY
-    const startRatio = stageRatio.value
-    const usable = usableHeight()
+    const startRatio = stageRatioUser.value
+    // 拖拽用物理 rect：clientY delta 与 rect 同为缩放后的物理 CSS 像素
+    const usable = Math.max(0, leftColumnEl.getBoundingClientRect().height - SPLIT_PX)
     rowDragging.value = true
     savedCursor = document.body.style.cursor
     savedUserSelect = document.body.style.userSelect
@@ -168,11 +220,11 @@ export function useWorkbenchResize() {
   }
 
   function nudgeCol(deltaRatio: number) {
-    setLeftRatio(leftRatio.value + deltaRatio)
+    setLeftRatio(leftRatioUser.value + deltaRatio)
   }
 
   function nudgeRow(deltaRatio: number) {
-    setStageRatio(stageRatio.value + deltaRatio)
+    setStageRatio(stageRatioUser.value + deltaRatio)
   }
 
   function resetCol() {
@@ -183,6 +235,7 @@ export function useWorkbenchResize() {
     setStageRatio(DEFAULT_LAYOUT.stageRatio)
   }
 
+  // 可发现的恢复默认布局动作：左右与上下比例一起还原并写回
   function resetAll() {
     resetCol()
     resetRow()
@@ -200,20 +253,10 @@ export function useWorkbenchResize() {
     else if (event.key === 'Home') { resetRow(); event.preventDefault() }
   }
 
-  function bindColContainer(el: HTMLElement | null) {
-    colContainerEl.value = el
-    if (el) setLeftRatio(leftRatio.value, false)
-  }
-
-  function bindRowContainer(el: HTMLElement | null) {
-    rowContainerEl.value = el
-    if (el) setStageRatio(stageRatio.value, false)
-  }
-
   function onWindowResize() {
-    // 窗口尺寸变化只重新夹紧比例，不写 localStorage，避免缩放频繁持久化。
-    if (colContainerEl.value) setLeftRatio(leftRatio.value, false)
-    if (rowContainerEl.value) setStageRatio(stageRatio.value, false)
+    // 容器尺寸变化由 ResizeObserver 负责；这里仅兜底重测，防止 observer 漏触发
+    if (colContainerEl.value) colWidth.value = colContainerEl.value.clientWidth
+    if (rowContainerEl.value) rowHeight.value = rowContainerEl.value.clientHeight
   }
 
   onMounted(() => {
@@ -224,10 +267,17 @@ export function useWorkbenchResize() {
     if (typeof window === 'undefined') return
     window.removeEventListener('resize', onWindowResize)
   })
+  onScopeDispose(() => {
+    if (colObserver) { colObserver.disconnect(); colObserver = null }
+    if (rowObserver) { rowObserver.disconnect(); rowObserver = null }
+  })
 
   return {
     leftRatio,
     stageRatio,
+    colWidth,
+    rowHeight,
+    isStacked,
     colContainerEl,
     rowContainerEl,
     colDragging,

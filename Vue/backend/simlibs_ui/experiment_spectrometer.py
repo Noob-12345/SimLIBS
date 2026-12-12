@@ -616,6 +616,7 @@ class _SpecRun:
         self.frames_acquired = 0
         self.latest_frame = None
         self.last_error = None
+        self.stop_error = None
         self.created_at = time.time()
         self.last_acquired_at = None
         self.ended_at = None
@@ -666,7 +667,7 @@ class SpectrometerSessionClient:
         self._dll_resolved = None
         self._timeout = timeout
         self._proc = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._counter = itertools.count(1)
         self._line_queue = None
         self._reader = None
@@ -755,21 +756,17 @@ class SpectrometerSessionClient:
             'integration_time_ms': integration_time_ms, 'averages': averages,
             'trigger_mode': trigger_mode, 'trigger_edge': trigger_edge, 'delay_us': delay_us,
         })
-        # 桥接回显 applied_settings / sdk 原始触发字段；平铺成既有键名供上层消费
-        applied = data.get('applied_settings') or {}
+        # keep the bridge native ACK (armed) and the real nested
+        # applied_settings (including SDK echo delay_ticks); never
+        # synthesize missing keys from inputs, or the manager cannot
+        # tell real applied values from requested defaults. only add
+        # the sdk trigger facts callers need.
         sdk = data.get('sdk') or {}
-        flat = dict(applied)
-        flat.update({
-            'integration_time_ms': applied.get('integration_time_ms', integration_time_ms),
-            'averages': applied.get('averages', averages),
-            'trigger_mode': applied.get('trigger_mode', trigger_mode),
-            'trigger_edge': applied.get('trigger_edge', trigger_edge),
-            'delay_us': applied.get('delay_us', delay_us),
-            'sdk_trigger_mode': sdk.get('trigger_mode'),
-            'sdk_trigger_source': sdk.get('trigger_source'),
-            'sdk_trigger_source_type': sdk.get('trigger_source_type'),
-        })
-        return flat
+        native = dict(data)
+        native.setdefault('sdk_trigger_mode', sdk.get('trigger_mode'))
+        native.setdefault('sdk_trigger_source', sdk.get('trigger_source'))
+        native.setdefault('sdk_trigger_source_type', sdk.get('trigger_source_type'))
+        return native
 
     def poll_scan(self):
         return self._request('poll_scan')
@@ -919,6 +916,10 @@ class SpectrometerManager:
     def __init__(self, client_factory=None):
         self._client_factory = client_factory
         self._client = None
+        # RLock: _acquire_loop runs synchronously inside start_measure while
+        # this lock is held, and it now broadcasts status (armed /
+        # first-frame readiness and timely terminal errors) from
+        # within that window.
         self._lock = threading.RLock()
         self._subscribers = set()
         self._counter = itertools.count(1)
@@ -1177,6 +1178,10 @@ class SpectrometerManager:
                 run.arming = False
                 run.armed_ok = True
                 run.armed_event.set()
+            # first-frame readiness: broadcast immediately once armed so
+            # subscribers see arming -> acquiring/waiting-trigger without
+            # waiting for the first frame or stop.
+            self._broadcast()
             start = time.monotonic()
             last_progress = start
             armed_at = start
@@ -1216,6 +1221,13 @@ class SpectrometerManager:
                     continue
                 self._on_frame(run, data['intensities'])
                 last_progress = time.monotonic()
+                if run.trigger_mode == 'hardware':
+                    # hardware trigger deadline is per-frame: reset armed_at
+                    # after each successful frame so legitimate long
+                    # acquisitions (N frames x trigger interval) are not
+                    # killed by a cumulative deadline, while a missing
+                    # trigger still fails explicitly and bounded.
+                    armed_at = time.monotonic()
                 if run.mode == 'single':
                     break
                 # libs/time-series 达到目标帧数后不再 rearm（到达 N 即停）
@@ -1227,17 +1239,23 @@ class SpectrometerManager:
                 if run.stop_event.is_set() or self.run is not run:
                     break
                 if run.mode in ('continuous', 'libs', 'time-series'):
+                    # rearm must complete inside _sdk_lock with an
+                    # ownership re-check under the lock: calling start_scan
+                    # outside the lock let a stale run fire a ghost rearm
+                    # between lock release and a newer run's start, poisoning
+                    # the device session and leaving the new run at 0 frames.
                     with _sdk_lock():
                         if run.stop_event.is_set() or self.run is not run:
                             break
-                    rearm_kwargs = dict(
-                        integration_time_ms=run.submitted_settings['integration_time_ms'],
-                        averages=run.submitted_settings['averages'],
-                        trigger_mode=run.submitted_settings['trigger_mode'],
-                        trigger_edge=run.submitted_settings['trigger_edge'],
-                        delay_us=run.submitted_settings['delay_us'])
-                    rearm_kwargs.update(run.extra_start_settings)
-                    client.start_scan(**rearm_kwargs)
+                        rearm_kwargs = dict(
+                            integration_time_ms=run.submitted_settings['integration_time_ms'],
+                            averages=run.submitted_settings['averages'],
+                            trigger_mode=run.submitted_settings['trigger_mode'],
+                            trigger_edge=run.submitted_settings['trigger_edge'],
+                            delay_us=run.submitted_settings['delay_us'])
+                        rearm_kwargs.update(run.extra_start_settings)
+                        client.start_scan(**rearm_kwargs)
+                        armed_at = time.monotonic()
                 if run.interval_ms > 0 and run.mode in ('time-series', 'continuous', 'libs'):
                     self._sleep_interruptible(run, run.interval_ms)
         except SpectrometerError as exc:
@@ -1247,6 +1265,9 @@ class SpectrometerManager:
                 run.last_error = str(exc)
                 run.arming = False
                 run.armed_event.set()
+            # timely terminal broadcast: no-data / trigger-timeout /
+            # poll failures surface to subscribers without waiting for finally.
+            self._broadcast()
         except Exception as exc:
             with self._lock:
                 if self.run is run:
@@ -1256,13 +1277,26 @@ class SpectrometerManager:
                 run.armed_event.set()
         finally:
             # 由当前采集线程统一停扫，清理期间仍保留本轮占用。
+            stop_error = None
             if self.run is run:
                 try:
-                    with _sdk_lock(timeout=1.0):
+                    # cleanup stop uses the full SDK lock budget: rearm now
+                    # runs under the lock, so queueing here cannot hurt a
+                    # newer run; the old 1s cap gave up while the bridge was
+                    # merely slow and left the device measuring, which
+                    # produced 0 frames on the next start.
+                    with _sdk_lock(timeout=SPECTROMETER_SDK_LOCK_TIMEOUT_S):
                         if self.run is run:
-                            client.stop_scan()
-                except Exception:
-                    pass
+                            stop_data = client.stop_scan()
+                            # native bridge StopScan returns stopped:true
+                            # plus a stop_error integer on failure (not
+                            # always an exception): surface the real code.
+                            err = stop_data.get('stop_error') if isinstance(stop_data, dict) else None
+                            if isinstance(err, int) and not isinstance(err, bool) and err != 0:
+                                stop_error = f'AVS_StopMeasure error {err}'
+                except Exception as exc:
+                    # a failed stop must not be swallowed silently
+                    stop_error = f'{type(exc).__name__}: {exc}'
             with self._lock:
                 if self.run is run or self.run is None:
                     self.acquiring = False  # disconnect 也可能已摘除本轮
@@ -1273,6 +1307,14 @@ class SpectrometerManager:
                     if run.applied_settings is not None:
                         self.applied_settings = dict(run.applied_settings)
                 run.ended_at = time.time()
+                if run is not None:
+                    run.stop_error = stop_error
+                if stop_error is not None:
+                    # stop failure is the most actionable terminal fact:
+                    # surface it through last_error/status instead of hiding it
+                    run.last_error = stop_error
+                    if self.run is run:
+                        self.last_error = stop_error
                 run.cleanup_event.set()
                 # 在下一轮能占用设备前，先将本轮终态加入订阅队列。
                 self._broadcast()
@@ -1493,7 +1535,7 @@ class SpectrometerManager:
                 phase = 'waiting-trigger'
             elif self.acquiring:
                 phase = 'acquiring'
-            elif run is not None and run.last_error:
+            elif run is not None and (run.last_error or run.stop_error):
                 phase = 'error'
             else:
                 phase = 'idle'
@@ -1532,6 +1574,7 @@ class SpectrometerManager:
                 'intensities': list(self.intensities),
                 'last_acquired_at': self.last_acquired_at,
                 'last_error': self.last_error,
+                'stop_error': run.stop_error if run is not None else None,
             }
 
     def subscribe(self):

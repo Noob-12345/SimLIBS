@@ -784,6 +784,60 @@ class SpectrometerAcquireHttpTests(unittest.TestCase):
         self.assertIsInstance(body, dict)
 
 
+    def test_stop_with_older_run_id_keeps_current_run(self):
+        status, body = self.request('POST', '/api/experiment/spectrometer/connect', {})
+        self.assertEqual(status, 200)
+        status, body = self.request('POST', '/api/experiment/spectrometer/measure',
+                                    {'mode': 'continuous', 'interval_ms': 20})
+        self.assertEqual(status, 200)
+        run_id = body['run_id']
+        self.assertTrue(body['acquiring'])
+        # an older stop must not hit the newer owner
+        status, body = self.request('POST', '/api/experiment/spectrometer/stop',
+                                    {'run_id': 'run-older'})
+        self.assertEqual(status, 200)
+        self.assertTrue(body['acquiring'])
+        self.assertEqual(body['run_id'], run_id)
+        status, body = self.request('GET', '/api/experiment/spectrometer/status')
+        self.assertTrue(body['acquiring'])
+        # no-ID legacy stop still stops the current run
+        status, body = self.request('POST', '/api/experiment/spectrometer/stop', {})
+        self.assertEqual(status, 200)
+        self.assertFalse(body['acquiring'])
+
+    def test_stop_forwards_run_id_and_no_id_legacy(self):
+        status, body = self.request('POST', '/api/experiment/spectrometer/connect', {})
+        status, body = self.request('POST', '/api/experiment/spectrometer/measure',
+                                    {'mode': 'single'})
+        run_id = body['run_id']
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and self.mgr.acquiring:
+            time.sleep(0.02)
+        status, body = self.request('POST', '/api/experiment/spectrometer/measure',
+                                    {'mode': 'single'})
+        second_run = body['run_id']
+        self.assertNotEqual(second_run, run_id)
+        # forward the current run_id: stops exactly this run
+        status, body = self.request('POST', '/api/experiment/spectrometer/stop',
+                                    {'run_id': second_run})
+        self.assertEqual(status, 200)
+        self.assertFalse(body['acquiring'])
+        self.assertIsNone(body['stop_error'])
+        # legacy stop without run_id on an idle manager is a no-op full status
+        status, body = self.request('POST', '/api/experiment/spectrometer/stop', {})
+        self.assertEqual(status, 200)
+        self.assertIsInstance(body, dict)
+
+    def test_stop_rejects_non_string_run_id(self):
+        status, body = self.request('POST', '/api/experiment/spectrometer/connect', {})
+        request = Request(self.url + '/api/experiment/spectrometer/stop',
+                          data=json.dumps({'run_id': 5}).encode('utf-8'), method='POST',
+                          headers={'X-SimLIBS-Token': 'spectrometer-acquire-test-token'})
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(request, timeout=10)
+        self.assertEqual(ctx.exception.code, 400)
+
+
 class _ScriptedClient(MockSpectrometerClient):
     """可控帧序列的 Mock 客户端（饱和/自定义计数）。"""
 
@@ -1577,3 +1631,365 @@ class SpectrometerSessionClientRegressionTests(unittest.TestCase):
         with self.assertRaises(SpectrometerError) as ctx:
             client._readline('ping', 1.0)
         self.assertIn('意外退出', str(ctx.exception))
+
+
+class SessionClientAckTests(unittest.TestCase):
+    """Real SpectrometerSessionClient with stubbed _request emulating the
+    current bridge wire format: native armed ACK, real nested applied_settings
+    with quantized delay_ticks, and stop_error integers on failed stops."""
+
+    def _mgr_with_session(self, responses):
+        from simlibs_ui.experiment_spectrometer import SpectrometerSessionClient
+
+        class _StubSessionClient(SpectrometerSessionClient):
+            def __init__(self, responses):
+                super().__init__(exe_path=str(Path('nonexistent-bridge.exe')),
+                                 dll_path=None, timeout=2.0)
+                # bridge semantics: every start_scan gets its own ACK;
+                # map commands to their canned wire data
+                self._responses = dict(responses)
+                self.calls = []
+
+            def _request(self, cmd, args=None):
+                self.calls.append(cmd)
+                if cmd not in self._responses:
+                    raise AssertionError('unexpected bridge call: ' + cmd)
+                return self._responses[cmd]
+
+        client = _StubSessionClient(responses)
+        return SpectrometerManager(client_factory=lambda: client)
+
+    def test_native_ack_and_quantized_delay_are_preserved(self):
+        connect = {'connected': True, 'num_pixels': 4,
+                   'wavelength_min_nm': 200.0, 'wavelength_max_nm': 1100.0,
+                   'wavelengths': [200.0, 260.0, 320.0, 380.0]}
+        bridge_start = {
+            'armed': True, 'started': True,
+            'applied_settings': {
+                'integration_time_ms': 7.0, 'averages': 2,
+                'trigger_mode': 'software', 'trigger_edge': 'rising',
+                'delay_us': 3.0, 'delay_ticks': 3,
+            },
+            'sdk': {'trigger_mode': 0, 'trigger_source': 1,
+                    'trigger_source_type': 2},
+        }
+        frame = {'ready': True,
+                 'intensities': [1.0, 2.0, 3.0, 4.0]}
+        stop = {'stopped': True, 'stop_error': None}
+        mgr = self._mgr_with_session([
+            ('connect', connect), ('start_scan', bridge_start),
+            ('poll_scan', frame), ('stop_scan', stop),
+        ])
+        mgr.connect()
+        mgr.start_measure(mode='single', delay_us=3.0)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and mgr.acquiring:
+            time.sleep(0.02)
+        st = mgr.status()
+        # the manager must see the real applied settings, not None
+        self.assertIsNotNone(st['applied_settings'])
+        applied = st['applied_settings']
+        self.assertEqual(applied['integration_time_ms'], 7.0)
+        self.assertEqual(applied['delay_us'], 3.0)
+        self.assertEqual(applied['delay_ticks'], 3)
+        self.assertEqual(applied['trigger_mode'], 'software')
+
+    def test_exactly_one_start_scan_wire_call_per_arm(self):
+        """a real SpectrometerSessionClient must issue exactly ONE
+        start_scan wire call per requested arm - a duplicate would
+        arm a real spectrometer twice."""
+        connect = {"connected": True, "num_pixels": 4,
+                   "wavelength_min_nm": 200.0, "wavelength_max_nm": 1100.0,
+                   "wavelengths": [200.0, 260.0, 320.0, 380.0]}
+        bridge_start = {"armed": True, "started": True,
+                       "applied_settings": {"integration_time_ms": 1.05,
+                                            "averages": 1,
+                                            "trigger_mode": "software",
+                                            "trigger_edge": "rising",
+                                            "delay_us": 0.0}}
+        frame = {"ready": True, "intensities": [1.0, 2.0, 3.0, 4.0]}
+        stop = {"stopped": True, "stop_error": None}
+
+        class _CountingSessionClient(SpectrometerSessionClient):
+            def __init__(self):
+                super().__init__(exe_path=str(Path("nonexistent-bridge.exe")),
+                                 dll_path=None, timeout=2.0)
+                self.wire_calls = []
+
+            def _request(self, cmd, args=None):
+                self.wire_calls.append(cmd)
+                if cmd == "connect":
+                    return connect
+                if cmd == "start_scan":
+                    return bridge_start
+                if cmd == "poll_scan":
+                    return frame
+                if cmd == "stop_scan":
+                    return stop
+                raise AssertionError("unexpected bridge call: " + cmd)
+
+        client = _CountingSessionClient()
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode="single")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and mgr.acquiring:
+            time.sleep(0.02)
+        starts = [c for c in client.wire_calls if c == "start_scan"]
+        self.assertEqual(len(starts), 1,
+                         "exactly one start_scan wire call per arm, got "
+                         + str(len(starts)) + " calls: " + str(client.wire_calls))
+
+        # a second arm (restart) must also be exactly one wire call
+        client.wire_calls.clear()
+        mgr.start_measure(mode="single", integration_time_ms=2.0,
+                          averages=2, delay_us=1.0)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and mgr.acquiring:
+            time.sleep(0.02)
+        starts = [c for c in client.wire_calls if c == "start_scan"]
+        self.assertEqual(len(starts), 1,
+                         "second arm must also be exactly one wire call")
+
+    def test_missing_applied_settings_receipt_is_not_synthesized(self):
+        connect = {'connected': True, 'num_pixels': 4,
+                   'wavelength_min_nm': 200.0, 'wavelength_max_nm': 1100.0,
+                   'wavelengths': [200.0, 260.0, 320.0, 380.0]}
+        bridge_start = {'armed': True, 'started': True}
+        frame = {'ready': True,
+                 'intensities': [1.0, 2.0, 3.0, 4.0]}
+        stop = {'stopped': True, 'stop_error': None}
+        mgr = self._mgr_with_session([
+            ('connect', connect), ('start_scan', bridge_start),
+            ('poll_scan', frame), ('stop_scan', stop),
+        ])
+        mgr.connect()
+        mgr.start_measure(mode='single', integration_time_ms=9.0,
+                          averages=4, delay_us=5.0)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and mgr.acquiring:
+            time.sleep(0.02)
+        st = mgr.status()
+        # no receipt: applied_settings stays None, never synthesized
+        # from the requested inputs
+        self.assertIsNone(st['applied_settings'])
+
+    def test_nonzero_stop_error_is_surfaced(self):
+        connect = {'connected': True, 'num_pixels': 4,
+                   'wavelength_min_nm': 200.0, 'wavelength_max_nm': 1100.0,
+                   'wavelengths': [200.0, 260.0, 320.0, 380.0]}
+        bridge_start = {
+            'armed': True, 'started': True,
+            'applied_settings': {
+                'integration_time_ms': 1.05, 'averages': 1,
+                'trigger_mode': 'software', 'trigger_edge': 'rising',
+                'delay_us': 0.0,
+            },
+        }
+        frame = {'ready': True,
+                 'intensities': [1.0, 2.0, 3.0, 4.0]}
+        stop = {'stopped': True, 'stop_error': -1}
+        mgr = self._mgr_with_session([
+            ('connect', connect), ('start_scan', bridge_start),
+            ('poll_scan', frame), ('stop_scan', stop),
+        ])
+        mgr.connect()
+        mgr.start_measure(mode='single')
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and mgr.acquiring:
+            time.sleep(0.02)
+        st = mgr.status()
+        self.assertIn('-1', st['stop_error'])
+        self.assertEqual(st['phase'], 'error')
+
+
+class RestartRaceRegressionTests(unittest.TestCase):
+    """Deterministic restart races: delayed stop, rapid fresh starts, ownership,
+    ghost-rearm prevention, per-frame hardware deadline, surfaced stop errors."""
+
+    def _wait_idle(self, mgr, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline and mgr.acquiring:
+            time.sleep(0.02)
+        return not mgr.acquiring
+
+    def test_delayed_stop_during_blocked_rearm_then_clean_restart(self):
+        release = threading.Event()
+
+        class _SlowRearmClient(_LifecycleClient):
+            def __init__(self, frames=None):
+                super().__init__(frames=frames)
+
+            def start_scan(self, **kwargs):
+                # block rearm calls 3+: arming + first rearm complete two frames
+                if len([c for c in self.calls if c[0] == 'start_scan']) >= 3:
+                    release.wait(timeout=5)
+                return super().start_scan(**kwargs)
+
+        client = _SlowRearmClient(frames=[[float(i)] * 4 for i in range(1, 12)])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='continuous', interval_ms=5)
+        deadline = time.time() + 3
+        while time.time() < deadline and mgr.status()['frames_acquired'] < 2:
+            time.sleep(0.02)
+        self.assertGreaterEqual(mgr.status()['frames_acquired'], 2)
+        # the manager's next rearm start_scan now blocks
+        with patch.object(es, 'SPECTROMETER_RUN_CLEANUP_TIMEOUT_S', 0.2):
+            status = mgr.stop()
+        # delayed stop: cleanup cannot finish while rearm is blocked
+        self.assertEqual(status['phase'], 'stopping')
+        start_calls = [c for c in client.calls if c[0] == 'start_scan']
+        self.assertEqual(len(start_calls), 3)  # arming + rearm(2) + blocked rearm(3)
+        release.set()
+        self.assertTrue(self._wait_idle(mgr))
+        # the in-flight rearm completes and is recorded (4 total); the
+        # real invariant: no FIFTH rearm fires after stop claimed the run
+        time.sleep(0.2)
+        self.assertEqual(len([c for c in client.calls if c[0] == 'start_scan']), 4)
+        self.assertEqual([c[0] for c in client.calls].count('stop_scan'), 1)
+        # rapid fresh start with new params gets a clean first frame
+        client.frames = [[9.0] * 4]
+        mgr.start_measure(mode='single', integration_time_ms=7, averages=2, delay_us=3.0)
+        self.assertTrue(self._wait_idle(mgr))
+        st = mgr.status()
+        self.assertEqual(st['frames_acquired'], 1)
+        self.assertEqual(st['applied_settings']['integration_time_ms'], 7)
+        last_start = [c for c in client.calls if c[0] == 'start_scan'][-1]
+        self.assertEqual(last_start[1]['delay_us'], 3.0)
+        # no stale frames from the previous run leak into the new one
+        self.assertEqual(st['preview_frame_count'], 1)
+
+    def test_rearm_ownership_checked_under_sdk_lock(self):
+        release = threading.Event()
+
+        class _RearmBlockClient(_LifecycleClient):
+            def __init__(self, frames=None):
+                super().__init__(frames=frames)
+
+            def start_scan(self, **kwargs):
+                # block rearm calls 3+: two frames complete first, then the
+                # next rearm is deterministically in-flight and blocked
+                if len([c for c in self.calls if c[0] == 'start_scan']) >= 3:
+                    release.wait(timeout=5)
+                return super().start_scan(**kwargs)
+
+        client = _RearmBlockClient(frames=[[float(i)] * 4 for i in range(1, 12)])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='continuous', interval_ms=5)
+        deadline = time.time() + 3
+        while time.time() < deadline and mgr.status()['frames_acquired'] < 2:
+            time.sleep(0.02)
+        self.assertGreaterEqual(mgr.status()['frames_acquired'], 2)
+
+        stop_result = {}
+
+        def do_stop():
+            with patch.object(es, 'SPECTROMETER_RUN_CLEANUP_TIMEOUT_S', 0.2):
+                stop_result['status'] = mgr.stop()
+
+        stop_thread = threading.Thread(target=do_stop)
+        stop_thread.start()
+        # wait until the manager's rearm is blocked inside start_scan while
+        # stop's cleanup is queued behind it
+        deadline = time.time() + 3
+        while time.time() < deadline and len([c for c in client.calls if c[0] == 'start_scan']) < 3:
+            time.sleep(0.005)
+        self.assertEqual(len([c for c in client.calls if c[0] == 'start_scan']), 3,
+                         'arming + 2 rearms recorded; third rearm is in flight')
+        # stop must have claimed the run (stop_event set) before we
+        # release the blocked rearm; otherwise the loop could legally
+        # fire one more rearm before seeing the stop
+        deadline = time.time() + 3
+        while time.time() < deadline and mgr.status()['phase'] != 'stopping':
+            time.sleep(0.005)
+        self.assertEqual(mgr.status()['phase'], 'stopping')
+        release.set()
+        stop_thread.join(timeout=5)
+        self.assertIn(stop_result['status']['phase'], ('stopping', 'idle'),
+                      'stop completes after the blocked rearm is released')
+        # the blocked third rearm completes (4 total); no fifth may fire
+        # after stop claimed the run - that would be a ghost rearm
+        time.sleep(0.2)
+        self.assertEqual(len([c for c in client.calls if c[0] == 'start_scan']), 4,
+                         'stop requested before rearm must never fire a ghost rearm')
+        self.assertEqual([c[0] for c in client.calls].count('stop_scan'), 1)
+
+    def test_hardware_trigger_deadline_resets_after_each_frame(self):
+        class _SlowTriggerClient(_LifecycleClient):
+            def poll_scan(self):
+                self.calls.append(('poll_scan',))
+                time.sleep(0.3)
+                if self.frames:
+                    return {'ready': True, 'intensities': self.frames.pop(0)}
+                return {'ready': False}
+
+        client = _SlowTriggerClient(frames=[[float(i)] * 4 for i in range(1, 4)])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        with patch.object(es, 'SPECTROMETER_TRIGGER_TIMEOUT_S', 0.5):
+            mgr.start_measure(mode='libs', frame_count=3, interval_ms=0)
+            self.assertTrue(self._wait_idle(mgr, timeout=5))
+        st = mgr.status()
+        # cumulative deadline would fail at ~0.5s with 1 frame; per-frame
+        # reset lets the legitimate 3-frame acquisition finish cleanly
+        self.assertEqual(st['frames_acquired'], 3)
+        self.assertIsNone(st['last_error'])
+
+    def test_stale_run_id_stop_does_not_hit_newer_owner(self):
+        client = _LifecycleClient(frames=[[float(i)] * 4 for i in range(1, 12)])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        first = mgr.start_measure(mode='single')['run_id']
+        self.assertTrue(self._wait_idle(mgr))
+        second = mgr.start_measure(mode='continuous')['run_id']
+        self.assertNotEqual(second, first)
+        status = mgr.stop(run_id=first)
+        self.assertTrue(status['acquiring'], 'older stop must not hit the newer owner')
+        self.assertEqual(mgr.preview_frames(run_id=first)['total'], 0)
+        mgr.stop(run_id=second)
+        self.assertTrue(self._wait_idle(mgr))
+        st = mgr.status()
+        self.assertFalse(st['acquiring'])
+        self.assertEqual(st['run_id'], second)
+
+    def test_stop_failure_is_surfaced_and_restart_allowed(self):
+        class _FailingStopClient(_LifecycleClient):
+            def stop_scan(self):
+                self.calls.append(('stop_scan',))
+                raise SpectrometerError('AVS_StopMeasure failed')
+
+        client = _FailingStopClient(frames=[[1.0, 2.0, 3.0, 4.0]])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='single')
+        self.assertTrue(self._wait_idle(mgr))
+        mgr.stop()
+        st = mgr.status()
+        self.assertIn('AVS_StopMeasure', st['stop_error'])
+        self.assertEqual(st['phase'], 'error')
+        # cleanup completed, so a fresh start is still possible
+        client.frames = [[5.0, 6.0, 7.0, 8.0]]
+        mgr.start_measure(mode='single')
+        self.assertTrue(self._wait_idle(mgr))
+        self.assertEqual(mgr.status()['frames_acquired'], 1)
+
+    def test_error_phase_broadcast_is_timely(self):
+        client = _LifecycleClient(frames=[])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        q = mgr.subscribe()
+        # the acquire loop runs in a background thread, so the patch
+        # must outlive start_measure to reach the loop's deadline read
+        with patch.object(es, 'SPECTROMETER_TRIGGER_TIMEOUT_S', 0.3):
+            mgr.start_measure(mode='libs', frame_count=5)
+            seen_error = False
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not seen_error:
+                item = q.get(timeout=0.2)
+                if item is not None and item.get('phase') == 'error':
+                    seen_error = True
+        self.assertTrue(seen_error, 'no-data failure must broadcast an error phase promptly')
+        mgr.stop()
+        self.assertTrue(self._wait_idle(mgr))

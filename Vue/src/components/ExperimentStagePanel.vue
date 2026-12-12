@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, useId, watch } from 'vue'
+import { computed, onMounted, reactive, ref, useId, watch } from 'vue'
 import {
   state,
   initStage,
@@ -13,12 +13,16 @@ import {
   resumeStageScript,
   resetStageTravelLimits,
   refreshExperimentStatus,
-  resetTraveledTrail,
+  beginTrailRun,
+  clearTrailHistory,
 } from '../lib/experiment'
+import { trailHistory } from '../lib/stageTrailHistory'
+import { TRAIL_SHOW_LEGACY_LABEL } from '../lib/stageTrailText'
 
-import { STAGE_PATTERNS, type PatternId, type LineMode } from '../lib/stageTrajectory'
+import { STAGE_PATTERNS, type PatternId, type LineMode, fitFrame, frameFromCorners, unionFrame, type ScreenFrame } from '../lib/stageTrajectory'
 import StageTrajectoryScreen from './StageTrajectoryScreen.vue'
 import StageTrajectoryControls from './StageTrajectoryControls.vue'
+import AppIcon from './AppIcon.vue'
 import StageLimitCalibrationModal from './StageLimitCalibrationModal.vue'
 
 // 嵌入到 ExperimentPage 详情视图时由页面统一展示错误与提示，避免双份文本。
@@ -36,6 +40,116 @@ const controlHelpIds = {
 }
 const ioTitle = computed(() => state.ioBits.map((bit, index) => 'IO' + (index + 1) + ':' + bit).join(' '))
 const isMoving = computed(() => state.xState === 1 || state.yState === 1)
+// 未初始化时不显示虚假的就绪；运动中显示运动中。
+function axisStateText(axis: 'x' | 'y'): string {
+  if (!state.initialized) return '未连接'
+  const moving = axis === 'x' ? state.xState === 1 : state.yState === 1
+  return moving ? '运动中' : '就绪'
+}
+// ---- Fixed screen projection while axes move / home (no slide, no scale) ----
+// homePending：请求已发出但首个 homing 状态尚未到达（桥接旧固件可能不报 homing）。
+const homePending = ref(false)
+const homingActive = ref(Boolean(state.homing)) // detect state.homing on mount
+watch(() => state.homing, (homing) => {
+  homingActive.value = homing === true
+  if (homing) homePending.value = false
+})
+const homingBusy = computed(() => homePending.value || homingActive.value)
+const movingOrHoming = computed(() => isMoving.value || homingBusy.value)
+const motionOrigin = ref<{ x: number; y: number } | null>(null)
+const frozenFrame = ref<ScreenFrame | null>(null)
+// After dual-axis home completes: keep the pre-home origin and frozen frame (no auto re-anchor/snap);
+// only an explicit new plan/run re-anchors. Moves still release on motion end.
+const homeHeld = ref(false)
+watch(movingOrHoming, (busy, wasBusy) => {
+  if (busy && !wasBusy) {
+    if (isMoving.value) homePending.value = false
+    homeHeld.value = homePending.value || homingActive.value // home requested or homing at busy start: hold through completion
+    motionOrigin.value = { x: state.xPos, y: state.yPos }
+    frozenFrame.value = computeFixedFrame()
+  } else if (!busy && wasBusy) {
+    if (!homeHeld.value) {
+      motionOrigin.value = null
+      frozenFrame.value = null
+    }
+    // homeHeld persists until an explicit new plan/run/home/manual (resetHold): keep the frozen frame through home completion.
+  }
+})
+// Mounted while axes are already moving/homing (homing detected on mount): the
+// movingOrHoming watcher never sees a rising edge, so initialize the frozen
+// projection once mounted; the first live samples keep that fixed geometry.
+onMounted(() => {
+  if (movingOrHoming.value && frozenFrame.value === null) {
+    homeHeld.value = homePending.value || homingActive.value
+    motionOrigin.value = { x: state.xPos, y: state.yPos }
+    frozenFrame.value = computeFixedFrame()
+  }
+})
+
+// Plan control changes (pattern/travel/cycles/line mode) release the home hold
+// explicitly when idle; a mere status update never does. resetHold re-anchors.
+function releaseHoldForNewPlan() {
+  if (!movingOrHoming.value) resetHold()
+}
+function onSelectPattern(id: PatternId) {
+  selectPattern(id)
+  releaseHoldForNewPlan()
+}
+function onXTravel(value: string) {
+  xTravel.value = value
+  releaseHoldForNewPlan()
+}
+function onYTravel(value: string) {
+  yTravel.value = value
+  releaseHoldForNewPlan()
+}
+function onCycles(value: string) {
+  pattern.cycles = value
+  releaseHoldForNewPlan()
+}
+function onSetMode(mode: LineMode) {
+  setMode(mode)
+  releaseHoldForNewPlan()
+}
+function computeFixedFrame(): ScreenFrame | null {
+  const origin = motionOrigin.value ?? { x: state.xPos, y: state.yPos }
+  const world: Array<[number, number]> = []
+  for (const point of trajectory.value.points) world.push([origin.x + point[0], origin.y + point[1]])
+  for (const segment of trailRenderSegments.value) {
+    for (const point of segment.points) world.push(point)
+  }
+  world.push([origin.x, origin.y])
+  if (homingBusy.value) world.push([0, 0])
+  return unionFrame(fitFrame(world), frameFromCorners(boundaryCorners.value))
+}
+const displayFrame = computed<ScreenFrame | null>(() =>
+  (movingOrHoming.value || homeHeld.value) ? frozenFrame.value : null // hold frame through home completion; explicit new plan/run re-anchors,
+)
+
+// ---- Traveled trail: segmented persistence, device and mock rendered apart ----
+const trailRenderSegments = computed(() => {
+  const view = trailHistory.view.value
+  return [...view.segments, ...view.mockSegments].map((segment) => ({
+    id: segment.id,
+    points: segment.points,
+    driver: segment.driver,
+    epoch: segment.epoch,
+    legacy: segment.epoch < view.coordinateEpoch,
+  }))
+})
+const trailNotice = computed(() => {
+  const view = trailHistory.view.value
+  return view.capacityNotice || view.storageNotice
+})
+const canClearTrail = computed(() => !isMoving.value && !homingBusy.value && !state.calibrating)
+const activeTrailId = computed(() => trailHistory.view.value.activeId)
+const showLegacyTrail = ref(false)
+const hasLegacyTrail = computed(() => trailRenderSegments.value.some((segment) => segment.legacy))
+function resetHold() {
+  homeHeld.value = false
+  motionOrigin.value = null
+  frozenFrame.value = null
+}
 
 // ---- 标定行程软限位（后端 travel_limits 同步） ----
 const limitRanges = computed<{ x: [number, number] | null; y: [number, number] | null }>(() => {
@@ -68,9 +182,12 @@ const manualViolation = computed<string | null>(() => {
 
 // 展示原点：脚本运行/暂停时用锁定的 runOrigin（保留已中断轨迹与红色已走路径对齐）；
 // 空闲态用实时硬件位置。新程序校验起点始终取实时硬件位置，与展示原点分开。
-const displayOrigin = computed(() =>
-  (state.scriptRunning || state.scriptPaused) ? state.runOrigin : { x: state.xPos, y: state.yPos }
-)
+// 运动/回零期间锁定运动开始时的原点与屏幕投影，空闲时才重新对焦。
+const displayOrigin = computed(() => {
+  if (state.scriptRunning || state.scriptPaused) return state.runOrigin
+  if (isMoving.value || homingBusy.value || homeHeld.value) return motionOrigin.value ?? { x: state.xPos, y: state.yPos }
+  return { x: state.xPos, y: state.yPos }
+})
 
 // 目标坐标越界文案（不含轴名前缀），用于组合「当前位置 + 将到达」提示。
 function axisRangeText(axis: 'x' | 'y', value: number): string {
@@ -499,14 +616,36 @@ function onMoveXY() {
     state.notice = ''
     return
   }
+  beginTrailRun('manual')
+  resetHold()
   void runAction(undefined, () => moveStageXY(state.xTarget, state.yTarget))
 }
 function onHomeBoth() {
-  state.runOrigin.x = 0
-  state.runOrigin.y = 0
-  resetTraveledTrail()
-  void runAction('双轴已回零', () => homeStage('both'))
+  // 回零期间保留回零前的计划原点：不在此把 runOrigin 置零，
+  // 否则空闲回退到实时坐标会让整条黄色路线随十字准星滑动。
+  beginTrailRun('home', [state.xPos, state.yPos])
+  resetHold()
+  homePending.value = true
+  void runAction('双轴已回零', async () => {
+    await homeStage('both')
+  }).finally(() => {
+    // 请求已 settle 但首个 homing/运动状态可能尚未到达：宽限后释放，
+    // 既覆盖桥接旧固件不报 homing 的情况，又不会在失败时卡死冻结。
+    setTimeout(() => {
+      if (!homingActive.value && !isMoving.value) homePending.value = false
+    }, 1500)
+  })
 }
+
+function onClearTrail() {
+  if (!canClearTrail.value) return
+  const confirmed = window.confirm('确定清除全部已走轨迹？此操作仅清除本地记录，不会移动硬件，也不会改变当前黄色计划路径。')
+  if (!confirmed) return
+  clearTrailHistory()
+  state.notice = '已走轨迹已清除'
+}
+
+
 function onSetLimits() { void runAction('限位已设置', () => setStageLimits(true)) }
 function onCancelLimits() { void runAction('限位已取消', () => setStageLimits(false)) }
 function onSaveParams() { void runAction('参数已应用', () => saveStageParams()) }
@@ -532,7 +671,8 @@ async function onExec() {
   }
   // 执行时把当下硬件位置记为轨迹起点，屏幕亮点随之对齐。
   state.runOrigin = { x: state.xPos, y: state.yPos }
-  resetTraveledTrail([state.xPos, state.yPos])
+  beginTrailRun('script', [state.xPos, state.yPos])
+  resetHold()
   void runAction(undefined, () => execStageScript())
 }
 function onResume() {
@@ -548,29 +688,42 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
     <p v-if="!hideMessages && state.error" class="stage-error" role="alert">{{ state.error }}</p>
     <p v-if="!hideMessages && state.notice" class="stage-notice" role="status">{{ state.notice }}</p>
 
-    <!-- 机顶条 -->
+    <!-- 统一标题栏：设备名 + 连接状态，右侧连接工具 -->
     <div class="console-topbar">
       <div class="console-brand">
+        <AppIcon name="experiment" :size="16" class="console-brand-icon" aria-hidden="true" />
         <span class="console-title">位移平台</span>
+        <span class="console-sub">DFJZH9030</span>
         <i class="console-link" :data-on="state.initialized" aria-hidden="true"></i>
+        <span class="console-status" :data-on="state.initialized">{{ state.initialized ? '已连接' : '未连接' }}</span>
         <span class="console-io" :title="ioTitle">
           <b>IO</b>
           <span class="stage-mono">{{ state.ioBits.join('') }}</span>
         </span>
       </div>
       <div class="console-topbar-actions">
-        <button type="button" class="console-mini" :disabled="needsConnection || state.busy || state.calibrating" @click="onHomeBoth">双轴回零</button>
-        <button v-if="state.initialized" type="button" class="console-mini" :disabled="state.busy" @click="onDisconnect">断开连接</button>
-        <button v-else type="button" class="console-mini is-primary" :disabled="state.busy" @click="onReconnect">重新连接</button>
+        <button type="button" class="console-mini" :disabled="needsConnection || state.busy || state.calibrating" :title="state.busy ? '正在执行其他操作' : '双轴同时回零到机械原点'" @click="onHomeBoth">双轴回零</button>
+        <button v-if="!compactWorkbench && state.initialized" type="button" class="console-mini" :disabled="state.busy" @click="onDisconnect">断开连接</button>
+        <button v-else-if="!compactWorkbench" type="button" class="console-mini is-primary" :disabled="state.busy" @click="onReconnect">重新连接</button>
+        <span v-if="compactWorkbench" class="console-topbar-pair">
+          <button type="button" class="console-mini" :disabled="!canClearTrail"
+            :title="canClearTrail ? '清除全部已走轨迹（仅本地记录，不移动硬件）' : '运动或回零中暂不能清除轨迹'"
+            :aria-label="canClearTrail ? '清除已走轨迹' : '运动中暂不能清除已走轨迹'"
+            @click="onClearTrail">清除已走轨迹</button>
+          <button type="button" class="console-mini is-danger compact-estop" title="立即急停并中断当前运动与脚本执行" @click="onStop">急停</button>
+        </span>
       </div>
     </div>
 
-    <!-- 第 1 层：实时轨迹屏 -->
-    <!-- 第 1 层：实时轨迹屏（集成 Wave 1 StageTrajectoryScreen） -->
+    <!-- 实时轨迹屏：缩放、拖动、红色已走 / 黄色计划 -->
     <StageTrajectoryScreen
       :points="trajectory.points"
-    :run-origin="displayOrigin"
-    :traveled-trail="state.traveledTrail"
+      :run-origin="displayOrigin"
+      :trail-segments="trailRenderSegments"
+      :active-trail-id="activeTrailId"
+      :fixed-frame="displayFrame"
+      :show-legacy-trail="showLegacyTrail"
+      :legacy-label="TRAIL_SHOW_LEGACY_LABEL"
       :live-pos="{ x: state.xPos, y: state.yPos }"
       :boundary-corners="boundaryCorners"
       :bounds-label-max="boundsLabelMax"
@@ -590,43 +743,79 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
       :compact="compactWorkbench"
     />
 
-    <!-- 初次连接未标定引导（标定保存后自动消失） -->
-    <div v-if="showCalibrationGuide" class="calibration-guide" role="status">
-      <span>初次连接尚未设置导轨行程</span>
-      <button type="button" class="console-mini is-primary" :disabled="needsConnection || state.busy" @click="openCalibrateConfirm">行程限位设置</button>
+    <!-- 次要历史操作：旧轨迹开关（清除已走轨迹已移至顶栏/急停旁） -->
+    <div v-if="hasLegacyTrail || trailNotice" class="console-trail-tools">
+      <button v-if="hasLegacyTrail" type="button" class="console-mini" :class="{ 'is-active': showLegacyTrail }" :aria-pressed="showLegacyTrail" :title="showLegacyTrail ? '隐藏旧坐标块轨迹' : '显示旧坐标块轨迹'" @click="showLegacyTrail = !showLegacyTrail">{{ TRAIL_SHOW_LEGACY_LABEL }}</button>
+      <span v-if="trailNotice" class="trail-notice" role="status">{{ trailNotice }}</span>
     </div>
 
-    <!-- 第 2 层：读数与手动定位 -->
-    <div class="console-readouts">
-      <div class="console-readout" :data-moving="state.xState === 1">
-        <div class="readout-head">
-          <span class="readout-label">X 位置</span>
-          <span class="readout-state"><i class="readout-dot" :data-on="state.xState === 1"></i>{{ state.xState === 1 ? '运动中' : '就绪' }}</span>
+    <!-- 紧凑定位区：X/Y 实时坐标对齐 + 目标输入 + 移动（联合工作台） -->
+    <div v-if="compactWorkbench" class="console-position">
+      <div class="position-grid">
+        <div class="position-cell" :data-moving="state.xState === 1">
+          <div class="position-head">
+            <span class="position-label">X 位置</span>
+            <span class="position-state"><i class="position-dot" :data-on="state.xState === 1"></i>{{ axisStateText('x') }}</span>
+          </div>
+          <div class="position-value"><b class="stage-mono">{{ state.xPos.toFixed(1) }}</b><span>mm</span></div>
+          <label class="position-target">
+            <span class="position-target-label">目标</span>
+            <input v-model="state.xTarget" type="text" inputmode="decimal" aria-label="X 轴目标位置" @keyup.enter="onMoveXY" />
+            <span class="position-target-unit">mm</span>
+          </label>
         </div>
-        <span class="readout-value"><b class="stage-mono">{{ state.xPos.toFixed(1) }}</b><span>mm</span></span>
-      </div>
-      <div class="console-readout" :data-moving="state.yState === 1">
-        <div class="readout-head">
-          <span class="readout-label">Y 位置</span>
-          <span class="readout-state"><i class="readout-dot" :data-on="state.yState === 1"></i>{{ state.yState === 1 ? '运动中' : '就绪' }}</span>
+        <div class="position-cell" :data-moving="state.yState === 1">
+          <div class="position-head">
+            <span class="position-label">Y 位置</span>
+            <span class="position-state"><i class="position-dot" :data-on="state.yState === 1"></i>{{ axisStateText('y') }}</span>
+          </div>
+          <div class="position-value"><b class="stage-mono">{{ state.yPos.toFixed(1) }}</b><span>mm</span></div>
+          <label class="position-target">
+            <span class="position-target-label">目标</span>
+            <input v-model="state.yTarget" type="text" inputmode="decimal" aria-label="Y 轴目标位置" @keyup.enter="onMoveXY" />
+            <span class="position-target-unit">mm</span>
+          </label>
         </div>
-        <span class="readout-value"><b class="stage-mono">{{ state.yPos.toFixed(1) }}</b><span>mm</span></span>
       </div>
-    </div>
-    <div class="console-control-zone">
-      <div class="console-control-zone-inner" :class="{ 'is-calibrating-blur': state.calibrating }">
-        <p v-if="manualViolation" class="limit-violation">{{ manualViolation }}</p>
-        <div class="console-jog">
-      <span class="jog-label">X</span>
-      <input v-model="state.xTarget" type="text" inputmode="decimal" aria-label="X 轴目标位置" @keyup.enter="onMoveXY" />
-      <span class="jog-unit">mm</span>
-      <span class="jog-label">Y</span>
-      <input v-model="state.yTarget" type="text" inputmode="decimal" aria-label="Y 轴目标位置" @keyup.enter="onMoveXY" />
-      <span class="jog-unit">mm</span>
-      <button type="button" class="console-mini is-primary" :disabled="needsConnection || state.busy || state.calibrating || !!manualViolation" @click="onMoveXY">移动</button>
+      <p v-if="manualViolation" class="limit-violation">{{ manualViolation }}</p>
+      <button type="button" class="console-mini is-primary position-move" :disabled="needsConnection || state.busy || state.calibrating || !!manualViolation" :title="manualViolation ? '目标超出安全限位，无法移动' : '移动到目标坐标'" @click="onMoveXY">移动</button>
     </div>
 
-    <!-- 第 3 层：左参数 + 右实体按键 -->
+    <!-- 独立页：读数卡 + 手动定位 -->
+    <template v-else>
+      <div class="console-readouts">
+        <div class="console-readout" :data-moving="state.xState === 1">
+          <div class="readout-head">
+            <span class="readout-label">X 位置</span>
+            <span class="readout-state"><i class="readout-dot" :data-on="state.xState === 1"></i>{{ axisStateText('x') }}</span>
+          </div>
+          <span class="readout-value"><b class="stage-mono">{{ state.xPos.toFixed(1) }}</b><span>mm</span></span>
+        </div>
+        <div class="console-readout" :data-moving="state.yState === 1">
+          <div class="readout-head">
+            <span class="readout-label">Y 位置</span>
+            <span class="readout-state"><i class="readout-dot" :data-on="state.yState === 1"></i>{{ axisStateText('y') }}</span>
+          </div>
+          <span class="readout-value"><b class="stage-mono">{{ state.yPos.toFixed(1) }}</b><span>mm</span></span>
+        </div>
+      </div>
+      <div class="console-control-zone">
+        <div class="console-control-zone-inner" :class="{ 'is-calibrating-blur': state.calibrating }">
+          <p v-if="manualViolation" class="limit-violation">{{ manualViolation }}</p>
+          <div class="console-jog">
+            <span class="jog-label">X</span>
+            <input v-model="state.xTarget" type="text" inputmode="decimal" aria-label="X 轴目标位置" @keyup.enter="onMoveXY" />
+            <span class="jog-unit">mm</span>
+            <span class="jog-label">Y</span>
+            <input v-model="state.yTarget" type="text" inputmode="decimal" aria-label="Y 轴目标位置" @keyup.enter="onMoveXY" />
+            <span class="jog-unit">mm</span>
+            <button type="button" class="console-mini is-primary" :disabled="needsConnection || state.busy || state.calibrating || !!manualViolation" @click="onMoveXY">移动</button>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <!-- 2×2 轨迹设置 + 执行 / 停止 / 继续 -->
     <div class="console-controls">
       <StageTrajectoryControls
         :patterns="STAGE_PATTERNS"
@@ -641,23 +830,22 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
         :cycles="pattern.cycles"
         :line-mode="lineMode"
         :compact="compactWorkbench"
-        @select-pattern="selectPattern"
-        @update:x-travel="xTravel = $event"
-        @update:y-travel="yTravel = $event"
-        @update:cycles="pattern.cycles = $event"
-        @set-line-mode="setMode"
+        @select-pattern="onSelectPattern"
+        @update:x-travel="onXTravel"
+        @update:y-travel="onYTravel"
+        @update:cycles="onCycles"
+        @set-line-mode="onSetMode"
       />
 
       <div class="console-keys">
-        <!-- 执行程序：置灰（待回零）时由可悬停/可聚焦包裹元素说明，不依赖 disabled 按钮自身 title -->
         <span class="exec-gate" :class="{ 'is-blocked': state.requireHome }" tabindex="0" role="button"
           :title="state.requireHome ? '程序已停止：需先双轴回零，才能执行程序' : '启动后按脚本逐点运动'"
           :aria-describedby="controlHelpIds.exec">
           <button type="button" class="console-key is-run"
             :disabled="state.scriptRunning || state.busy || needsConnection || state.calibrating || state.requireHome"
             @click="onExec">
-          执行程序
-        </button>
+            执行程序
+          </button>
         </span>
         <span :id="controlHelpIds.exec" class="sr-only">启动后按脚本逐点运动；程序停止后需先双轴回零才能再次执行</span>
         <button type="button" class="console-key is-stop" :title="'立即中断当前运动与脚本执行；之后需双轴回零才能执行新程序'"
@@ -671,27 +859,37 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
           继续运行
         </button>
         <span :id="controlHelpIds.resume" class="sr-only">从上次停止的断点继续执行原程序（无需回零）</span>
-        <button type="button" class="console-key is-estop" :title="'立即急停并中断当前运动与脚本执行'"
-          :aria-describedby="controlHelpIds.home" @click="onStop">
-          急停
-        </button>
+        <span v-if="!compactWorkbench" class="console-emergency">
+          <button type="button" class="console-key is-secondary" :disabled="!canClearTrail"
+            :title="canClearTrail ? '清除全部已走轨迹（仅本地记录，不移动硬件）' : '运动或回零中暂不能清除轨迹'"
+            :aria-label="canClearTrail ? '清除已走轨迹' : '运动中暂不能清除已走轨迹'"
+            @click="onClearTrail">清除已走轨迹</button>
+          <button type="button" class="console-key is-estop" :title="'立即急停并中断当前运动与脚本执行'"
+            :aria-describedby="controlHelpIds.home" @click="onStop">
+            急停
+          </button>
+        </span>
         <span :id="controlHelpIds.home" class="sr-only">立即急停并中断当前运动与脚本执行</span>
       </div>
     </div>
 
+    <!-- 初次连接未标定引导（标定保存后自动消失） -->
+    <div v-if="showCalibrationGuide" class="calibration-guide" role="status">
+      <span>初次连接尚未设置行程限位</span>
+      <button type="button" class="console-mini is-primary" :disabled="needsConnection || state.busy" @click="openCalibrateConfirm">行程限位设置</button>
     </div>
+
     <div v-if="state.calibrating" class="calibrating-overlay">
-      <b>正在进行位移平台限位调整，请耐心等待</b>
-      <span>{{ state.calibrationStage || '正在标定...' }}</span>
+      <b>限位标定中…</b>
+      <span v-if="state.calibrationStage">{{ state.calibrationStage }}</span>
       <button type="button" class="console-key is-estop calibrating-estop" @click="onStop">
         急停
       </button>
     </div>
-    </div>
 
     <details class="stage-advanced">
       <summary>
-        <span class="stage-advanced-title">高级参数设置</span>
+        <span class="stage-advanced-title">高级参数</span>
         <span class="stage-advanced-snapshot">速度 X {{ state.xSpeed }} / Y {{ state.ySpeed }} · 加速度 {{ state.xAcc }}/{{ state.yAcc }}</span>
         <i class="stage-advanced-caret" aria-hidden="true"></i>
       </summary>
@@ -724,7 +922,7 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 
         <details class="stage-raw-script">
           <summary>
-            <span>查看 / 自定义原始脚本</span>
+            <span>原始脚本</span>
             <i class="stage-advanced-caret" aria-hidden="true"></i>
           </summary>
           <textarea
@@ -745,23 +943,31 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 <style scoped>
 /* 面板容器：显式 flex 列与间距，给上下留出呼吸空间 */
 .stage-panel { display: flex; flex-direction: column; gap: 12px; min-height: 0 }
-/* 机顶条 */
-.console-topbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 0 2px 10px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent }
+/* 统一标题栏 */
+.console-topbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; row-gap: 6px; padding: 0 2px 10px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent }
 .console-brand { display: flex; align-items: center; gap: 7px; min-width: 0 }
+.console-brand-icon { color: var(--accent-text); flex: none }
 .console-title { font-size: var(--text-subsection); font-weight: 600; letter-spacing: 0; color: var(--text); white-space: nowrap }
+.console-sub { font-size: var(--text-meta); color: var(--muted); white-space: nowrap }
 .console-link { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--muted); box-shadow: 0 0 0 3px color-mix(in srgb, var(--muted) 20%, transparent) }
 .console-link[data-on='true'] { background: var(--good); box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 24%, transparent) }
+.console-status { display: inline-flex; align-items: center; gap: 5px; font-size: var(--text-meta); font-family: var(--font-ui); color: var(--muted); white-space: nowrap }
+.console-status[data-on='true'] { color: var(--good); font-weight: 600 }
 .console-io { display: inline-flex; align-items: center; gap: 4px; padding: 0 5px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); font-size: var(--text-aux); font-family: var(--font-ui); white-space: nowrap }
 .console-io b { font-weight: 600; color: var(--accent-text); letter-spacing: .06em }
 .console-io .stage-mono { letter-spacing: 1.5px; color: var(--text) }
 .console-topbar-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap }
+.console-topbar-pair { display: inline-flex; align-items: center; gap: 5px; flex-wrap: nowrap }
 .console-mini { display: inline-flex; align-items: center; justify-content: center; min-height: 28px; padding: 2px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer }
 .console-mini:hover:not(:disabled) { background: var(--panel-soft); border-color: var(--faint) }
 .console-mini:active:not(:disabled) { transform: translateY(1px) }
 .console-mini.is-primary { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); color: var(--accent-text); font-weight: 600 }
+.console-mini.is-danger { border-color: color-mix(in srgb, var(--bad) 65%, var(--border)); background: color-mix(in srgb, var(--bad) 16%, var(--panel)); color: var(--bad); font-weight: 700 }
 
+/* 图下次要历史操作 */
+.console-trail-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
 
-/* 第 2 层：读数与手动定位 */
+/* 读数与手动定位（独立页） */
 .console-readouts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px }
 .console-readout { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 10px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft) }
 .readout-head { display: flex; align-items: center; justify-content: space-between; gap: 8px }
@@ -780,11 +986,29 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 .console-jog .console-mini { flex: none }
 .jog-unit { flex: none; font-size: var(--text-aux); font-family: var(--font-ui); color: var(--muted) }
 
-/* 第 3 层：左参数 + 右实体键 */
+/* 紧凑定位区（联合工作台）：X/Y 实时坐标对齐 + 目标输入 + 移动 */
+.console-position { display: flex; flex-direction: column; gap: 6px }
+.position-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px }
+.position-cell { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-soft) }
+.position-cell[data-moving='true'] { border-color: color-mix(in srgb, var(--accent) 58%, var(--border)); background: color-mix(in srgb, var(--accent) 9%, var(--panel)) }
+.position-head { display: flex; align-items: center; justify-content: space-between; gap: 4px; min-width: 0 }
+.position-label { font-size: var(--text-aux); font-family: var(--font-ui); color: var(--muted) }
+.position-state { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-meta); font-family: var(--font-ui); color: var(--muted); white-space: nowrap }
+.position-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--muted) }
+.position-dot[data-on='true'] { background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent) }
+.position-cell[data-moving='true'] .position-state { color: var(--accent-text); font-weight: 600 }
+.position-value { display: flex; align-items: baseline; gap: 3px; min-width: 0 }
+.position-value b { font-size: 18px; font-weight: 700; line-height: 1.1; color: var(--text); font-family: var(--font-ui); font-variant-numeric: tabular-nums }
+.position-value span { font-size: var(--text-meta); color: var(--muted) }
+.position-target { display: flex; align-items: center; gap: 4px; min-width: 0 }
+.position-target-label { flex: none; font-size: var(--text-meta); color: var(--muted) }
+.position-target input { flex: 1 1 0; width: 100%; min-width: 0; height: 28px; padding: 0 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); font-family: var(--font-ui); font-size: var(--text-body); font-variant-numeric: tabular-nums; color: var(--text) }
+.position-target-unit { flex: none; font-size: var(--text-meta); color: var(--muted) }
+.position-move { width: 100%; min-height: 30px }
+
+/* 2×2 轨迹设置 + 实体键 */
 .console-controls { display: grid; grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr); gap: 10px; align-items: stretch }
 .console-keys { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0 }
-/* 程序停止待双轴回零提示 */
-/* 执行程序置灰包裹：待回零时可悬停/可聚焦说明 */
 .exec-gate { display: grid; min-width: 0 }
 .exec-gate.is-blocked { cursor: help }
 .exec-gate.is-blocked > .console-key { pointer-events: none }
@@ -795,9 +1019,10 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 .console-key.is-stop { border-color: color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 13%, var(--panel)); color: color-mix(in srgb, var(--runtime-warning) 88%, var(--text)) }
 .console-key.is-resume { border-color: color-mix(in srgb, var(--console-blue) 55%, var(--border)); background: color-mix(in srgb, var(--console-blue) 12%, var(--panel)); color: color-mix(in srgb, var(--console-blue) 88%, var(--text)) }
 .console-key.is-estop { border-color: color-mix(in srgb, var(--bad) 70%, var(--border)); background: color-mix(in srgb, var(--bad) 18%, var(--panel)); color: var(--bad); font-weight: 700 }
-.stage-panel.is-compact-workbench .console-key { font-size: var(--text-aux); padding: 6px 8px }
+.console-key.is-secondary { border-color: var(--border); background: var(--panel); color: var(--text); font-weight: 600 }
+.console-emergency { display: flex; align-items: stretch; gap: 6px; min-width: 0 }
 
-/* 第 4 层：高级参数设置 */
+/* 高级参数设置 */
 .stage-advanced { border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft) }
 .stage-advanced > summary { display: flex; align-items: center; gap: 10px; min-height: 34px; padding: 6px 12px; border-radius: 9px; cursor: pointer; list-style: none }
 .stage-advanced > summary::-webkit-details-marker { display: none }
@@ -823,13 +1048,42 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 .stage-raw-script[open] .stage-advanced-caret { transform: rotate(45deg) }
 .stage-raw-script textarea { display: block; width: 100%; min-height: 60px; padding: 8px 10px; border: 0; border-radius: 0 0 7px 7px; background: var(--panel); font-family: var(--font-code); font-size: var(--text-meta); line-height: 1.5; color: var(--text); resize: vertical }
 
-/* 紧凑工作台：保持左右两栏，屏幕略矮 */
-.stage-panel.is-compact-workbench .readout-value b { font-size: 22px }
-.stage-panel.is-compact-workbench .console-controls { gap: 6px }
-.stage-panel.is-compact-workbench .console-keys { gap: 5px }
 @media (max-width: 330px) {
   .console-controls { grid-template-columns: minmax(0, 1fr) }
   .console-keys { grid-template-rows: repeat(2, auto) }
+}
+
+/* 联合工作台紧凑布局：右列约 350–520px，窄时改为分行，避免挤压与截字 */
+.stage-panel.is-compact-workbench { gap: 8px; container-type: inline-size; flex-shrink: 0 }
+/* 实际容器净宽过窄时定位区改为单列，避免 X/Y 输入被挤压 */
+@container (max-width: 359px) {
+  .position-grid { grid-template-columns: minmax(0, 1fr) }
+  .stage-panel.is-compact-workbench .console-topbar-actions { width: 100% }
+}
+.stage-panel.is-compact-workbench .console-topbar { padding-bottom: 8px }
+.stage-panel.is-compact-workbench .console-topbar { position: sticky; top: 0; z-index: 5; background: var(--panel); padding-top: 2px }
+.stage-panel.is-compact-workbench .console-title { font-size: var(--text-body) }
+.stage-panel.is-compact-workbench .console-io { display: none }
+.stage-panel.is-compact-workbench .console-controls { grid-template-columns: minmax(0, 1fr); gap: 6px }
+.stage-panel.is-compact-workbench .console-keys { gap: 5px }
+.stage-panel.is-compact-workbench .console-keys { grid-template-columns: repeat(3, minmax(0, 1fr)) }
+.stage-panel.is-compact-workbench .console-keys { grid-template-rows: auto }
+.stage-panel.is-compact-workbench .console-key,
+.stage-panel.is-compact-workbench .console-mini,
+.stage-panel.is-compact-workbench .position-target input,
+.stage-panel.is-compact-workbench .stage-param input { scroll-margin-top: 44px }
+.compact-estop { font-weight: 700 }
+.stage-panel.is-compact-workbench .console-key { font-size: var(--text-body); padding: 6px 8px }
+.stage-panel.is-compact-workbench .console-trail-tools { margin-top: -2px }
+.stage-panel.is-compact-workbench .position-value b { font-size: 17px }
+@container (max-width: 330px) {
+  .console-brand { flex-wrap: wrap; row-gap: 2px }
+  .console-status { font-size: var(--text-meta) }
+}
+@media (max-width: 420px) {
+  .stage-panel.is-compact-workbench .console-topbar-actions { width: 100% }
+  .stage-panel.is-compact-workbench .console-topbar-actions .console-mini { flex: 1 1 auto }
+.stage-panel.is-compact-workbench .console-topbar-pair .console-mini { flex: 0 1 auto }
 }
 
 /* 行程限位标定：初次引导条 / 标定中虚化与浮层 / 安全边界框 / 超界红字 / 确认弹窗 */
@@ -843,5 +1097,5 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 .calibrating-overlay span { font-size: var(--text-aux); font-family: var(--font-ui); color: var(--muted); max-width: 100% }
 .calibrating-estop { min-width: 120px; min-height: 38px; font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums }
 .limit-violation { margin: 0; padding: 4px 8px; border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--border)); border-radius: 6px; background: color-mix(in srgb, var(--bad) 12%, var(--panel)); color: var(--bad); font-size: var(--text-aux); line-height: 1.35; font-weight: 600; font-family: var(--font-ui) }
-.btn.is-danger { border-color: color-mix(in srgb, var(--bad) 65%, var(--border)); background: color-mix(in srgb, var(--bad) 16%, var(--panel)); color: var(--bad); font-weight: 700 }
+.trail-notice { margin: 0; font-size: .72rem; color: var(--warn) }
 </style>

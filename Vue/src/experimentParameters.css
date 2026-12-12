@@ -1,0 +1,189 @@
+/* The stage limit dialog is teleported to body while the stage panel is mounted. */
+:is(.experiment-page .spec-panel .spec-params-fields > .param,
+    .experiment-page .energy-panel .energy-fields > .ctl,
+    .experiment-page .stage-panel .stage-param,
+    .experiment-page .stage-panel .stage-tile:has(input, .tile-pattern-trigger, .tile-seg),
+    .experiment-page .stage-panel .position-target,
+    .experiment-page .stage-panel .console-jog > input,
+    :where(body:has(.experiment-page .stage-panel)) > .slm-backdrop .slm-dialog .slm-limit) {
+  --field-edge: color-mix(in srgb, var(--accent) 22%, var(--border));
+  --field-fill: color-mix(in srgb, var(--accent) 5%, var(--input));
+  --field-glint: light-dark(#ffffffed, #ffffff0e);
+  --field-caption: color-mix(in srgb, var(--text) 22%, var(--muted));
+  --field-ring: transparent;
+  min-width: 0;
+  padding: 6px 8px 4px;
+  gap: 2px;
+  border: 1px solid var(--field-edge);
+  border-radius: 8px;
+  background: var(--field-fill);
+  box-shadow: inset 0 1px var(--field-glint), 0 0 0 2px var(--field-ring);
+  color: var(--field-caption);
+  font-size: var(--text-aux);
+  font-weight: 500;
+  line-height: 1.35;
+  text-align: center;
+  transition: background-color .15s, border-color .15s, box-shadow .15s;
+
+  &:hover {
+    --field-edge: color-mix(in srgb, var(--accent) 52%, var(--border));
+    --field-fill: color-mix(in srgb, var(--accent) 8%, var(--input));
+  }
+
+  &:focus-within, &:has(.tile-pattern-trigger.is-open) {
+    --field-edge: var(--accent-text);
+    --field-fill: color-mix(in srgb, var(--accent) 8%, var(--panel));
+    --field-ring: color-mix(in srgb, var(--accent) 30%, transparent);
+    --field-caption: var(--accent-text);
+  }
+
+  &:has(:is(input, select):disabled):not(:has(:is(input, select):enabled)) {
+    --field-edge: var(--border);
+    --field-fill: var(--panel-soft);
+    --field-caption: var(--muted);
+    opacity: 1;
+    border-style: dashed;
+    box-shadow: none;
+  }
+
+  &:has(.is-error, [aria-invalid=true], [data-issue], input:invalid),
+  &:is([aria-invalid=true], [data-issue], input:invalid) {
+    --field-edge: var(--bad);
+    --field-fill: color-mix(in srgb, var(--bad) 6%, var(--input));
+    --field-ring: color-mix(in srgb, var(--bad) 20%, transparent);
+    --field-caption: var(--bad);
+  }
+
+  & > :is(input, select), & .tile-pattern-trigger {
+    width: 100%;
+    min-width: 0;
+    min-height: 26px;
+    height: 26px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text);
+    font-size: var(--text-body);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.3;
+    box-shadow: none;
+    outline: none;
+  }
+
+  & > input, &:is(input) {
+    color: var(--text);
+    font: 700 15px/1.3 var(--font-code);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -.025em;
+    text-align: center;
+  }
+
+  & > input::placeholder {
+    font: 400 var(--text-aux)/1.3 var(--font-ui);
+    letter-spacing: normal;
+    color: var(--muted);
+  }
+
+  & > select { cursor: pointer; text-align-last: center; text-overflow: ellipsis }
+  & > select option { color: var(--text); background: var(--panel); text-align: left }
+  & > :is(input, select):disabled { color: var(--muted); cursor: not-allowed }
+  & :is(.tile-title, .position-target-label, .position-target-unit),
+  &:is(.stage-param, .slm-limit) > span { color: var(--field-caption); font-size: var(--text-aux) }
+
+  &.position-target {
+    padding: 1px 5px;
+    & > input { font-size: 14px }
+  }
+
+  &:is(input) {
+    min-height: 32px;
+    padding: 0 4px;
+    outline: none;
+  }
+}
+
+/* Align the first value across a row even when one field has a device hint. */
+.experiment-page .spec-panel .spec-params-fields,
+.experiment-page .energy-panel .energy-fields {
+  align-items: stretch;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 148px), 1fr));
+}
+
+.experiment-page .spec-panel.is-standalone .spec-params-fields,
+.experiment-page .energy-panel .energy-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+/* Keep the six compact energy parameters in complete rows. */
+@container energy-panel (width >= 480px) {
+  .experiment-page .energy-panel.is-compact .energy-fields { grid-template-columns: repeat(3, minmax(0, 1fr)) }
+}
+
+@container energy-panel (width >= 960px) {
+  .experiment-page .energy-panel.is-compact .energy-fields { grid-template-columns: repeat(6, minmax(0, 1fr)) }
+}
+
+.experiment-page .spec-panel .spec-params-bar,
+.experiment-page .energy-panel .energy-params-inline[open] {
+  padding: 3px;
+  border: 0;
+  background: transparent;
+}
+
+.experiment-page .spec-panel .spec-params-bar { container: spec-fields / inline-size }
+
+@container spec-fields (width > 392px) {
+  .experiment-page .spec-panel.is-compact .spec-params-fields:has(option[value=time-series]:checked) {
+    grid-template-columns: repeat(auto-fit, minmax(192px, 1fr));
+  }
+}
+
+@container spec-fields (max-width: 392px) {
+  .experiment-page .spec-panel.is-compact .spec-params-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .experiment-page .spec-panel .param:has(option[value=time-series]:checked) { grid-column: 1 / -1 }
+}
+
+@container spec-fields (max-width: 344px) {
+  .experiment-page .spec-panel .param:has(option[value=continuous]:checked) { grid-column: 1 / -1 }
+}
+
+/* Leave room for the native arrow and the device-following wavelength text. */
+.experiment-page .energy-panel .energy-fields > .ctl:has(> select) { padding-inline: 4px }
+.experiment-page .energy-panel .energy-fields > .ctl > select:has(option[value=""]:checked) {
+  font-size: var(--text-aux);
+  font-weight: 500;
+}
+
+.experiment-page .spec-panel .spec-params-fields .param-hint,
+.experiment-page .energy-panel .energy-fields .range-readout {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: var(--text-aux);
+  font-weight: 400;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The wavelength selector and custom value share a card, with separate focus. */
+.experiment-page .energy-panel .energy-fields .ctl:has(select + input) {
+  & > input { border-top: 1px solid var(--field-edge); border-radius: 0 }
+  & > :is(input, select):focus { background: color-mix(in srgb, var(--accent) 14%, transparent) }
+}
+
+.experiment-page .energy-panel .energy-hint-line.hint-error { color: var(--bad); opacity: 1 }
+
+/* Keep the two trajectory columns together when the standalone panel narrows. */
+.experiment-page .stage-panel:not(.is-compact-workbench) { container: stage-settings / inline-size }
+
+@container stage-settings (max-width: 760px) {
+  .experiment-page .stage-panel .console-controls { grid-template-columns: minmax(0, 1fr) }
+}
+
+.experiment-page .stage-panel .trajectory-tiles.is-compact .stage-tile:has(input, .tile-pattern-trigger, .tile-seg) {
+  padding: 4px 6px;
+}

@@ -4,6 +4,7 @@ import {
   state,
   moveStage,
   zeroStage,
+  applyCoordinateReset,
   stopStage,
   resetStageTravelLimits,
   restoreDefaultStageTravelLimits,
@@ -96,6 +97,7 @@ function setZero(axis: 'x' | 'y') {
   error.value = ''
   zeroStage(axis)
     .then(() => { busy.value = false })
+    .then(() => applyCoordinateReset())
     .catch((e: unknown) => {
       busy.value = false
       error.value = e instanceof Error ? e.message : '设零失败'

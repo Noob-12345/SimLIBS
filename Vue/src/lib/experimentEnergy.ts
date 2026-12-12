@@ -152,6 +152,28 @@ export function toDisplayUnit(value: number | null): number | null {
   return value
 }
 
+// 能量轴刻度：零线固定为 0，其余按量级用紧凑有效数字；极小值用科学计数法，避免 0.0 掩盖真实读数。
+export function formatEnergyTick(value: number): string {
+  if (!Number.isFinite(value)) return '0'
+  if (value === 0) return '0'
+  const abs = Math.abs(value)
+  if (abs >= 100) return value.toFixed(0)
+  if (abs >= 1) return value.toFixed(1)
+  if (abs >= 0.01) return value.toFixed(3)
+  if (abs >= 0.001) return value.toFixed(4)
+  return value.toExponential(1)
+}
+
+// 同一探头身份跨挂载保留：避免组件重建时 watch immediate 重置共享草稿。
+let lastSensorKey: string | undefined
+export function getEnergySensorKey(): string | undefined { return lastSensorKey }
+export function setEnergySensorKey(key: string) { lastSensorKey = key }
+
+// 自定义波长编辑模式同样跨挂载保留（同一探头）。
+let energyWavelengthMode: 'preset' | 'edit' = 'preset'
+export function getEnergyWavelengthMode(): 'preset' | 'edit' { return energyWavelengthMode }
+export function setEnergyWavelengthMode(mode: 'preset' | 'edit') { energyWavelengthMode = mode }
+
 const RESOLUTION_DIGITS: Record<1 | 2 | 3, 3 | 4 | 5> = { 1: 3, 2: 4, 3: 5 }
 export function digitsForResolution(resolution: 1 | 2 | 3): 3 | 4 | 5 {
   return RESOLUTION_DIGITS[resolution] ?? 4
@@ -256,17 +278,23 @@ export async function applyEnergyParams(params: {
 
 let streamController: AbortController | undefined
 let streamActive = false
+// 流代际：只允许最新一代控制器写 streamActive/streamConnected 或应用样本，
+// 旧代际的 finally 不能清标志或触发重连，避免重复流与标志错乱。
+let streamGeneration = 0
+// 组件级挂起：切页/卸载时停流但不永久处置；重新挂载后恢复订阅，避免重复流。
+let streamSuspended = false
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 let streamBackoff = 1000
 let energyDisposed = false
 
 function startEnergyStream() {
-  if (streamActive || energyDisposed) return
+  if (streamActive || energyDisposed || streamSuspended) return
   if (!service.connected || !service.endpoint) return
   streamActive = true
   streamBackoff = 1000
+  const generation = ++streamGeneration
   streamController = new AbortController()
-  void consumeEnergyStream(streamController.signal)
+  void consumeEnergyStream(streamController.signal, generation)
 }
 
 function stopEnergyStream() {
@@ -278,7 +306,7 @@ function stopEnergyStream() {
 }
 
 function scheduleEnergyReconnect() {
-  if (energyDisposed || reconnectTimer) return
+  if (energyDisposed || streamSuspended || reconnectTimer) return
   if (!energyState.connected && !energyState.monitoring) return
   if (!service.connected) return
   const delay = streamBackoff
@@ -289,7 +317,7 @@ function scheduleEnergyReconnect() {
   }, delay)
 }
 
-async function consumeEnergyStream(signal: AbortSignal) {
+async function consumeEnergyStream(signal: AbortSignal, generation: number) {
   try {
     const response = await fetch(service.endpoint + '/api/experiment/energymeter/stream', {
       headers: { 'X-SimLIBS-Token': service.token },
@@ -306,6 +334,8 @@ async function consumeEnergyStream(signal: AbortSignal) {
     const decoder = new TextDecoder()
     let buffer = ''
     while (true) {
+      // 新一代流已接管或被中止：旧代际立即退出，不清标志、不应用样本。
+      if (generation !== streamGeneration || signal.aborted) break
       const { value, done } = await reader.read()
       if (done) break
       buffer += decoder.decode(value, { stream: true })
@@ -323,25 +353,39 @@ async function consumeEnergyStream(signal: AbortSignal) {
         } catch {
           // 忽略无法解析的单帧
         }
+        if (generation !== streamGeneration) break
       }
     }
   } catch {
     // 流意外中断：带退避自动重连（未中止且仍需订阅时）
   } finally {
+    if (generation !== streamGeneration) return
     streamActive = false
     energyState.streamConnected = false
-    if (!signal.aborted && !energyDisposed) scheduleEnergyReconnect()
+    if (!signal.aborted && !energyDisposed && !streamSuspended) scheduleEnergyReconnect()
   }
 }
 
 // 当 connected 或 monitoring 为真时保持 SSE 流自动订阅；两者都变 false 时断开。
 watch(() => energyState.connected || energyState.monitoring, (value) => {
-  if (value) startEnergyStream()
-  else stopEnergyStream()
+  if (value && !streamSuspended) startEnergyStream()
+  else if (!value) stopEnergyStream()
 })
 
 export async function ensureEnergyConnected() {
   try { await refreshEnergyStatus() } catch { /* 连接失败时由 service.error 展示 */ }
+  if (energyState.connected || energyState.monitoring) startEnergyStream()
+}
+
+// 组件卸载：只停当前订阅，不置 energyDisposed；页面级清理仍由 App.vue 的 disposeEnergyStream 负责。
+export function suspendEnergyStream() {
+  streamSuspended = true
+  stopEnergyStream()
+}
+
+// 组件挂载：恢复订阅；已连接或仍在监控时立即续订，不重复开流。
+export function resumeEnergyStream() {
+  streamSuspended = false
   if (energyState.connected || energyState.monitoring) startEnergyStream()
 }
 

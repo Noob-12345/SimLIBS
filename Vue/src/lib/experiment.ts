@@ -1,6 +1,7 @@
 import { reactive, watch } from 'vue'
 import { checkRuntime, request, runtime, service } from './backend'
 import { numeric } from './model'
+import { trailHistory, type TrailSource } from './stageTrailHistory'
 
 export interface StageParams {
   x_speed: number
@@ -31,6 +32,9 @@ export interface StageStatus {
   soft_limit_message?: string | null
   script_running: boolean
   script_paused?: boolean
+  homing?: boolean
+  home_completed?: boolean
+  home_error?: string | null
   /** 程序停止后需先双轴回零才能再次执行（后端门禁） */
   require_home?: boolean
   limits_enabled: boolean
@@ -80,32 +84,35 @@ export const state = reactive({
   scriptText: 'G,30,2,5',
   // 本次脚本执行起点（全局保留，切页不丢暂停断点；空闲态 UI 以实时硬件位置为准）。
   runOrigin: { x: 0, y: 0 },
-  // 已走过的绝对物理坐标轨迹（mm），全局保留切页不丢，用于示意图红化已走路程。
-  traveledTrail: [] as Array<[number, number]>,
+    homing: false,
+  homeCompleted: false,
+  homeError: null as string | null,
 })
 
-// 已走轨迹追加：运动中按 0.05 mm 阈值采样；脚本结束/停止时补录终点接到实时十字准星。
-const TRAIL_MAX_POINTS = 2000
-function appendTraveledTrail(x: number, y: number, moving: boolean, finalize: boolean) {
-  const trail = state.traveledTrail
-  const last = trail.length ? trail[trail.length - 1] : null
-  const dist = last ? Math.hypot(x - last[0], y - last[1]) : Infinity
-  if (moving) {
-    if (!trail.length || dist >= 0.05) {
-      if (trail.length >= TRAIL_MAX_POINTS) trail.shift()
-      trail.push([x, y])
-    }
-  } else if (finalize && trail.length && dist >= 0.01) {
-    trail.push([x, y])
-  }
+// Stage trail: segmented, persisted history state machine (segments, local persistence, capacity, mock).
+// Maintained by trailHistory; applyStatus only feeds real status samples.
+export const trailView = trailHistory.view
+export function beginTrailRun(source: TrailSource, start?: [number, number]) {
+  trailHistory.beginRun(source, start)
+}
+export function clearTrailHistory() {
+  trailHistory.clear()
+}
+export function flushTrailHistory() {
+  trailHistory.flush()
+}
+export function markCoordinateReset() {
+  trailHistory.markCoordinateReset()
 }
 
-// 重置已走轨迹；传 start 时以该点为起点画一条红线（执行新程序前调用）。
-export function resetTraveledTrail(start?: [number, number]) {
-  state.traveledTrail = start ? [[start[0], start[1]]] : []
+// Coordinate zero entry point (home/clear): bumps epoch; legacy groups hidden by default.
+export function applyCoordinateReset() {
+  trailHistory.markCoordinateReset()
 }
+
 
 function applyStatus(status: StageStatus) {
+  trailHistory.observeStatus(status as unknown as Record<string, unknown>, state.runOrigin)
   state.initialized = status.initialized
   state.driver = status.driver
   state.xPos = status.x_pos
@@ -121,9 +128,11 @@ function applyStatus(status: StageStatus) {
     state.ioBits16 = padded
   }
   state.ioBits = state.ioBits16.slice(0, 6)
-  const prevRunning = state.scriptRunning
   state.scriptRunning = status.script_running
   state.scriptPaused = Boolean(status.script_paused)
+  state.homing = Boolean(status.homing)
+  state.homeCompleted = Boolean(status.home_completed)
+  state.homeError = typeof status.home_error === 'string' ? status.home_error : null
   state.requireHome = status.require_home === true
   state.limitsEnabled = status.limits_enabled
   state.travelLimits = status.travel_limits ?? state.travelLimits
@@ -132,13 +141,6 @@ function applyStatus(status: StageStatus) {
   state.calibrationError = status.calibration_error ?? null
   if (status.soft_limit_message) state.error = String(status.soft_limit_message)
   if (status.last_error) state.error = String(status.last_error)
-  // 已走轨迹：运动中采样，脚本刚结束/刚被停止时补录终点。
-  appendTraveledTrail(
-    status.x_pos,
-    status.y_pos,
-    Boolean(status.script_running || status.x_state === 1 || status.y_state === 1),
-    prevRunning && !status.script_running,
-  )
 }
 
 // 首次拉取 /api/experiment/status 时同步后端持久化的 params 与 dll_path。
@@ -300,6 +302,8 @@ let streamActive = false
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 let streamBackoff = 1000
 let experimentDisposed = false
+// 流代际：旧流的 finally 不得在新区开始后误断新区轨迹（stale finalizer）。
+let streamGeneration = 0
 
 function startExperimentStream() {
   if (streamActive || experimentDisposed) return
@@ -307,7 +311,19 @@ function startExperimentStream() {
   streamActive = true
   streamBackoff = 1000
   streamController = new AbortController()
-  void consumeExperimentStream(streamController.signal)
+  const generation = ++streamGeneration
+  void consumeExperimentStream(streamController.signal, generation)
+}
+
+// SSE EOF / abort / transport interruption: explicit segment break, never a fake line across the hidden gap.
+// Generation guard: a stale stream's end must not break a segment begun by a newer stream.
+function endStream(generation: number) {
+  if (generation !== streamGeneration) return
+  if (!streamActive) return
+  streamActive = false
+  state.streamConnected = false
+  trailHistory.breakTrail()
+  if (!experimentDisposed) scheduleReconnect()
 }
 
 function stopExperimentStream() {
@@ -328,7 +344,7 @@ function scheduleReconnect() {
   }, delay)
 }
 
-async function consumeExperimentStream(signal: AbortSignal) {
+async function consumeExperimentStream(signal: AbortSignal, generation: number) {
   try {
     const response = await fetch(service.endpoint + '/api/experiment/stream', {
       headers: { 'X-SimLIBS-Token': service.token },
@@ -360,9 +376,7 @@ async function consumeExperimentStream(signal: AbortSignal) {
   } catch {
     // 流意外中断：带退避自动重连（未中止且仍需订阅时）
   } finally {
-    streamActive = false
-    state.streamConnected = false
-    if (!signal.aborted && !experimentDisposed) scheduleReconnect()
+    endStream(generation)
   }
 }
 
@@ -387,4 +401,6 @@ export async function ensureExperimentConnected() {
 export function disposeExperimentStream() {
   experimentDisposed = true
   stopExperimentStream()
+  // 生命周期边界：flush 轨迹持久化并解绑 pagehide。
+  trailHistory.dispose()
 }

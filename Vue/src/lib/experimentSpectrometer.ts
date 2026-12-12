@@ -202,26 +202,21 @@ export function validateSpecDraft(mode: SpecMode): SpecDraftValidation {
   }
   const interval = mode === 'time-series' ? parseNonNegativeNumber(specDraft.intervalMs, '采集间隔（ms）') : { ok: true, value: 0 }
   if (!interval.ok) return { ok: false, message: interval.message }
-  if (triggerMode === 'hardware') {
-    // 旧脚本草稿若残留下降沿：显式拒绝，不让陈旧草稿提交下降沿
-    if (specDraft.triggerEdge === 'falling') {
-      return { ok: false, message: 'Avantes 触发仅支持上升沿：检测到陈旧草稿的下降沿设置，已拒绝' }
-    }
-    const delay = parseNonNegativeNumber(specDraft.delayUs, '触发延时（µs）')
-    if (!delay.ok) return { ok: false, message: delay.message }
-    return {
-      ok: true,
-      integrationTimeUs: integration.value!,
-      averages: averages.value!,
-      delayUs: delay.value!,
-      frameCount: frameCount.value!,
-      intervalMs: interval.value!,
-    }
+  // Avantes 积分延时与积分时间、采样间隔相互独立：所有模式（含 LIBS 强制硬件触发、
+  // 默认软件触发）都必须保留并校验有限非负延时（含 0 与小数），不能因原始
+  // triggerMode=software 而丢弃，也不能只在硬件触发时才发送。
+  const delay = parseNonNegativeNumber(specDraft.delayUs, '积分延时（µs）')
+  if (!delay.ok) return { ok: false, message: delay.message }
+  // 安全/沿检查按“生效触发”判断：LIBS 强制硬件触发，即便草稿 triggerMode=software
+  // 也按硬件拒绝下降沿，避免陈旧草稿提交下降沿。
+  if (effectiveSpecTriggerMode(mode, triggerMode) === 'hardware' && specDraft.triggerEdge === 'falling') {
+    return { ok: false, message: 'Avantes 触发仅支持上升沿：检测到下降沿设置，已拒绝' }
   }
   return {
     ok: true,
     integrationTimeUs: integration.value!,
     averages: averages.value!,
+    delayUs: delay.value!,
     frameCount: frameCount.value!,
     intervalMs: interval.value!,
   }
@@ -280,14 +275,20 @@ function applyStatus(status: SpectrometerStatus | null | undefined) {
     specState.runId = status.run_id
     specState.appliedSettings = null
     specState.appliedNotice = ''
+    lastAppliedReceipt = ''
   }
   if (status.applied_settings != null) {
     specState.appliedSettings = status.applied_settings
     const receipt = formatAppliedReceipt(status.applied_settings)
-    if (receipt) specState.appliedNotice = 'SDK 已应用：' + receipt
+    // 同一回执只渲染一次，避免每次状态推送重复显示相同 applied 回执
+    if (receipt && receipt !== lastAppliedReceipt) {
+      lastAppliedReceipt = receipt
+      specState.appliedNotice = 'SDK 已应用：' + receipt
+    }
   } else if (status.applied_settings === null) {
     specState.appliedSettings = null
     specState.appliedNotice = ''
+    lastAppliedReceipt = ''
   }
   specState.connected = status.connected
   specState.acquiring = status.acquiring
@@ -356,7 +357,7 @@ function applyStatusTrusted(status: SpectrometerStatus, trustActive: boolean): b
     return false
   }
   applyStatus(status)
-  if (run?.kind === 'direct' && isTerminalStatus(status)) specRun.value = null
+  if (run?.kind === 'direct' && isTerminalStatus(status)) { specRun.value = null; clearSpecReconcile() }
   return true
 }
 
@@ -370,6 +371,95 @@ export async function refreshSpecStatus() {
   }
   applyStatusTrusted(status, run != null || coordinatorState.active)
   return status
+}
+
+// ---- 有界对账：SSE 缺失/停滞时用 GET status 确认终态，避免永久锁在“采集中” ----
+// 只在本页发起的直接采集处于活动态、且实时流未在推进时触发；最多 SPEC_RECONCILE_MAX_ATTEMPTS 次，
+// 每次之间退避，绝不无界轮询；同一时刻最多一个在途 GET；终态或流恢复即清理定时器。
+const SPEC_RECONCILE_STALL_MS = 2000
+const SPEC_RECONCILE_MAX_ATTEMPTS = 4
+const SPEC_RECONCILE_BACKOFF_MS = 1500
+let reconcileTimer: ReturnType<typeof setTimeout> | undefined
+let reconcileAttempts = 0
+let reconcileInFlight = false
+// 最近一次已渲染的 SDK 应用回执，用于去重（避免每次状态推送重复显示相同回执）
+let lastAppliedReceipt = ''
+
+function activeDirectRun(): SpecRunGuard | null {
+  const run = specRun.value
+  return run && run.kind === 'direct' ? run : null
+}
+
+function clearSpecReconcile() {
+  if (reconcileTimer) { clearTimeout(reconcileTimer); reconcileTimer = undefined }
+  reconcileAttempts = 0
+}
+
+// 有意义进展（帧数增加或时间戳更新）后调用：重置有界计数并重新布防 run 级看门狗。
+// 若随后仅终态事件丢失而连接仍开，看门狗仍会触发对账；重复的零帧状态不会抑制看门狗。
+function noteSpecActivity() {
+  reconcileAttempts = 0
+  if (reconcileTimer) { clearTimeout(reconcileTimer); reconcileTimer = undefined }
+  scheduleSpecReconcile()
+}
+
+function scheduleSpecReconcile() {
+  const run = activeDirectRun()
+  if (!run || reconcileInFlight || specDisposed) return
+  if (reconcileTimer) return
+  reconcileTimer = setTimeout(() => { reconcileTimer = undefined; void runSpecReconcile() }, SPEC_RECONCILE_STALL_MS)
+}
+
+function scheduleSpecReconcileAfterBackoff() {
+  if (reconcileTimer || specDisposed) return
+  reconcileTimer = setTimeout(() => { reconcileTimer = undefined; void runSpecReconcile() }, SPEC_RECONCILE_BACKOFF_MS)
+}
+
+// 不要用更旧的 GET 快照覆盖更新的帧进度
+function isStaleSnapshot(status: SpectrometerStatus): boolean {
+  if (status.frames_acquired != null && specState.framesAcquired != null && status.frames_acquired < specState.framesAcquired) return true
+  if (status.last_acquired_at != null && specState.lastAcquiredAt != null && status.last_acquired_at < specState.lastAcquiredAt) return true
+  return false
+}
+
+async function runSpecReconcile() {
+  const run = activeDirectRun()
+  if (!run || reconcileInFlight || specDisposed) return
+  reconcileInFlight = true
+  let terminal = false
+  let exhausted = false
+  try {
+    let status: SpectrometerStatus | null = null
+    try { status = await request<SpectrometerStatus>('/experiment/spectrometer/status') } catch { status = null }
+    const current = activeDirectRun()
+    // 迟到的旧 GET：身份不匹配即丢弃，不影响新一轮
+    if (current && current.runId === run.runId) {
+      if (!status) {
+        // 网络失败也按有界次数重试，不静默放弃
+        reconcileAttempts += 1
+        if (reconcileAttempts < SPEC_RECONCILE_MAX_ATTEMPTS) scheduleSpecReconcileAfterBackoff()
+        else { exhausted = true; specState.notice = '采集状态确认失败（网络错误），请检查设备或手动停止' }
+      } else if (!isStaleSnapshot(status) || isTerminalStatus(status)) {
+        // 不要用更旧的 GET 快照覆盖更新的帧进度；终态始终采纳
+        applyStatusTrusted(status, true)
+        if (isTerminalStatus(status)) terminal = true
+        else {
+          reconcileAttempts += 1
+          if (reconcileAttempts < SPEC_RECONCILE_MAX_ATTEMPTS) scheduleSpecReconcileAfterBackoff()
+          else { exhausted = true; specState.notice = '采集状态长时间未确认（实时流缺失），请检查设备或手动停止' }
+        }
+      }
+    }
+    // 否则：旧 run 的迟到 GET 直接丢弃
+  } finally {
+    reconcileInFlight = false
+    // 预算未耗尽且 run 仍未变：继续布防；预算耗尽则停止自动 GET，
+    // 交由人工停止/刷新、或真实新进展/新一轮来恢复（noteSpecActivity / startSpecMeasure 会重置计数）
+    if (!terminal && !exhausted) {
+      const cur = activeDirectRun()
+      if (cur && !reconcileTimer && !specDisposed) scheduleSpecReconcile()
+    }
+  }
 }
 
 // 恢复原始契约：LiveSpectrumBrowser 调用 loadLatestSpecFrame 依赖其状态副作用（写入 specState）
@@ -464,7 +554,18 @@ async function consumeSpecStream(signal: AbortSignal) {
             if (pendingStartTerminals && event.status.run_id != null && isTerminalStatus(event.status)) {
               pendingStartTerminals.set(event.status.run_id, event.status)
             }
-            applyStatusTrusted(event.status, specRun.value != null || coordinatorState.active)
+            const runBefore = activeDirectRun()
+            const sameRun = runBefore != null && (event.status.run_id ?? null) === (runBefore.runId ?? null)
+            // 只有在帧数增加或时间戳更新时才视为“有意义进展”，避免重复的零帧状态永久抑制看门狗
+            const progressed = sameRun && (
+              (event.status.frames_acquired != null && specState.framesAcquired != null && event.status.frames_acquired > specState.framesAcquired) ||
+              (event.status.last_acquired_at != null && specState.lastAcquiredAt != null && event.status.last_acquired_at > specState.lastAcquiredAt)
+            )
+            const trusted = applyStatusTrusted(event.status, specRun.value != null || coordinatorState.active)
+            if (trusted && sameRun) {
+              if (isTerminalStatus(event.status)) clearSpecReconcile()
+              else if (progressed) noteSpecActivity()
+            }
           }
         } catch {
           // 忽略无法解析的单帧
@@ -475,6 +576,8 @@ async function consumeSpecStream(signal: AbortSignal) {
     // 流意外中断：带退避自动重连（未中止且仍需订阅时）
     specState.streamRecovering = true
     specState.notice = '光谱仪实时流中断，正在重连；已显示最近一帧'
+    // 流缺失时若仍有本页发起的直接采集，主动用 GET status 有界对账，避免锁死
+    scheduleSpecReconcile()
   } finally {
     streamActive = false
     specState.streamConnected = false
@@ -509,7 +612,8 @@ export async function captureSpecDark() {
       averages: averages.value!,
     })
     applyStatus(status)
-    specState.notice = '暗谱已采集（积分 ' + formatUs(integration.value! * 1000) + ' µs）'
+    // integration.value 已是 µs；不再乘以 1000（此前误把 µs 当 ms 放大了 1000 倍）
+    specState.notice = '暗谱已采集（积分 ' + formatUs(integration.value!) + ' µs）'
   } catch (e) {
     specState.error = String(e instanceof Error ? e.message : e)
   } finally { specState.busy = false }
@@ -518,6 +622,7 @@ export async function captureSpecDark() {
 export async function startSpecMeasure() {
   if (specState.busy) return
   specState.busy = true; specState.error = ''; specState.notice = ''
+  let setRunThisCall = false
   try {
     const run = specRun.value
     const currentStatus = run?.kind === 'direct' && !coordinatorState.active
@@ -533,17 +638,29 @@ export async function startSpecMeasure() {
     }
     const mode = (specDraft.mode || 'single') as SpecMode
     const built = specMeasurePayload(mode)
-    if (!built.ok) { specState.error = built.message!; return }
+    // 收窄：ok 且 payload 存在时才提交，避免对可选字段做不安全断言。
+    if (!built.ok || !built.payload) { specState.error = built.message ?? '采集参数无效'; return }
+    const payload = built.payload
     const terminalStatuses = new Map<string, SpectrometerStatus>()
     pendingStartTerminals = terminalStatuses
-    const response = await request<SpectrometerStatus>('/experiment/spectrometer/measure', built.payload as unknown as SpectrometerMeasureBody)
+    const response = await request<SpectrometerStatus>('/experiment/spectrometer/measure', payload)
     const status = response.run_id != null && !isTerminalStatus(response)
       ? terminalStatuses.get(response.run_id) ?? response
       : response
-    if (!isTerminalStatus(status)) specRun.value = { kind: 'direct', startedAt: Date.now(), runId: status.run_id }
+    if (!isTerminalStatus(status)) {
+      specRun.value = { kind: 'direct', startedAt: Date.now(), runId: status.run_id }; setRunThisCall = true
+      // 新一轮直接采集重新获得完整对账预算，避免上一轮耗尽后锁死后续轮次。
+      reconcileAttempts = 0
+    }
     applyStatusTrusted(status, true)
+    if (!isTerminalStatus(status)) scheduleSpecReconcile()
+    const submittedDelay = payload.delay_us
     if (specState.appliedSettings) {
-      specState.notice = '参数已应用：' + formatAppliedReceipt(specState.appliedSettings)
+      let receipt = formatAppliedReceipt(specState.appliedSettings)
+      if (submittedDelay != null && specState.appliedSettings.delay_us == null) {
+        receipt += ' · 延时：SDK 未回执（该设备可能不支持积分延时参数）'
+      }
+      specState.notice = '参数已应用：' + receipt
     } else {
       specState.notice = '参数已提交，SDK 应用回执待确认'
     }
@@ -551,6 +668,8 @@ export async function startSpecMeasure() {
   } catch (e) {
     specState.error = String(e instanceof Error ? e.message : e)
     specState.phase = 'error'
+    if (setRunThisCall) specRun.value = null
+    clearSpecReconcile()
   } finally {
     pendingStartTerminals = undefined
     specState.busy = false
@@ -563,12 +682,18 @@ export async function stopSpecMeasure() {
   if (!owned) { specState.error = '当前没有本页发起的采集可停止'; return }
   specState.busy = true; specState.error = ''
   try {
-    const status = await request<SpectrometerStatus>('/experiment/spectrometer/stop', {})
+    // 带上当前 run_id 做条件停止；后端 stop(run_id) 向后兼容（无 run_id 时按原行为）。
+    const status = await request<SpectrometerStatus>('/experiment/spectrometer/stop', { run_id: specState.runId })
     if (applyStatusTrusted(status, true) && isTerminalStatus(status)) {
       specState.notice = '已停止采集（人工停止，未达采集次数目标）'
+      clearSpecReconcile()
+    } else if (!isTerminalStatus(status)) {
+      // 停止响应尚未终态（如 stopping）：有界对账到终态，再允许下一轮
+      scheduleSpecReconcile()
     }
   } catch (e) {
     specState.error = String(e instanceof Error ? e.message : e)
+    scheduleSpecReconcile()
   } finally { specState.busy = false }
 }
 
@@ -617,4 +742,5 @@ export async function sendSpecToBrowser(name?: string) {
 export function disposeSpecStream() {
   specDisposed = true
   stopSpecStream()
+  clearSpecReconcile()
 }

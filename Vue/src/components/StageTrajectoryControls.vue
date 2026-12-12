@@ -465,6 +465,12 @@ function onLineMode(mode: LineMode) { emit('set-line-mode', mode) }
 
 .trajectory-tiles.is-compact .tile-title { font-size: var(--text-meta) }
 
+.trajectory-tiles { container-type: inline-size }
+/* 实际容器宽度过窄时允许标题换行，避免截字 */
+@container (max-width: 210px) {
+  .tile-title { white-space: normal; overflow: visible }
+  .tile-pattern-label { white-space: normal; text-align: left; overflow: visible }
+}
 .trajectory-tiles.is-compact .tile-control,
 .trajectory-tiles.is-compact .tile-seg-btn,
 .trajectory-tiles.is-compact .tile-readonly { font-size: var(--text-aux) }

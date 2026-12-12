@@ -27,3 +27,5 @@ Thumbs.db
 # ---------- C# 桥接构建产物 ----------
 Vue/spectrometer-bridge-avantes/bin/
 Vue/spectrometer-bridge-avantes/obj/
+
+test-dist/

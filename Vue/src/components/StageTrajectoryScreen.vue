@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { buildArrowPath, computeScreenGeometry, SCREEN_VIEW_BOX, SCREEN_VB_W, SCREEN_VB_H } from '../lib/stageTrajectory'
+import { buildArrowPath, computeScreenGeometry, SCREEN_VIEW_BOX, SCREEN_VB_W, SCREEN_VB_H, type ScreenFrame, type TrailRenderSegment } from '../lib/stageTrajectory'
+import { TRAIL_LEGEND_MOCK } from '../lib/stageTrailText'
 
 const props = defineProps<{
   points: Array<[number, number]>
@@ -21,17 +22,27 @@ const props = defineProps<{
   calibrationStage: string
   boundsViolation: boolean
   liveOutOfRange: boolean
-  traveledTrail?: Array<[number, number]>
+  trailSegments?: Array<TrailRenderSegment>
+  activeTrailId?: string | null
+  fixedFrame?: ScreenFrame | null
+  showLegacyTrail?: boolean
+  legacyLabel?: string
   compact?: boolean
 }>()
+
+// Legacy coordinate groups (older epoch) are hidden by default; only rendered when explicitly revealed; never fake-connected.
+const renderSegments = computed(() => (props.trailSegments ?? [])
+  .filter((segment) => !segment.legacy || props.showLegacyTrail === true))
 
 const geom = computed(() => computeScreenGeometry(
   props.points,
   props.runOrigin,
   [props.livePos.x, props.livePos.y],
   props.boundaryCorners,
-  props.traveledTrail,
+  renderSegments.value,
+  props.fixedFrame,
 ))
+
 
 const screenPath = computed(() => {
   const pts = geom.value.mapped
@@ -68,11 +79,12 @@ const liveCross = computed(() => {
     + ' M ' + point[0].toFixed(2) + ' ' + (point[1] - half).toFixed(2) + ' V ' + (point[1] + half).toFixed(2)
 })
 
-const traveledPath = computed(() => {
-  const pts = geom.value.trailMapped
-  if (pts.length < 2) return ''
-  return 'M ' + pts.map(point => point[0].toFixed(2) + ' ' + point[1].toFixed(2)).join(' L ')
-})
+// 分段渲染：每段一条独立折线，段与段之间绝不伪造连接线。
+const segmentPaths = computed(() => geom.value.trailMapped.map((pts) => pts.length >= 2
+  ? 'M ' + pts.map(point => point[0].toFixed(2) + ' ' + point[1].toFixed(2)).join(' L ')
+  : ''))
+const hasMockTrail = computed(() => (props.trailSegments ?? []).some(segment => segment.driver === 'mock'))
+const legacyLabel = computed(() => props.legacyLabel || '旧块坐标轨迹')
 
 const boundsRect = computed(() => {
   const corners = geom.value.boundsMapped
@@ -178,7 +190,13 @@ function onMouseDown(event: MouseEvent) {
         <text class="bounds-axis-hint" :x="boundsRect.x + boundsRect.w + 16" :y="boundsRect.y + boundsRect.h / 2" text-anchor="start">↓ +Y</text>
       </g>
       <path v-if="screenPath" class="trace" :d="screenPath" />
-      <path v-if="traveledPath" class="trace-traveled" :d="traveledPath" />
+      <template v-for="(segment, index) in renderSegments" :key="segment.id || index">
+        <path v-if="segmentPaths[index]" class="trace-traveled"
+          :class="{ 'is-past': segment.id !== activeTrailId, 'is-mock': segment.driver === 'mock', 'is-legacy': segment.legacy }"
+          :d="segmentPaths[index]" />
+        <text v-if="segment.legacy && segmentPaths[index]" class="trail-legacy-label"
+          :x="segmentPaths[index].split(' ')[1]" :y="segmentPaths[index].split(' ')[2]">{{ legacyLabel }}</text>
+      </template>
       <path v-if="arrowEnd" class="trace-arrow" :d="arrowEnd" />
       <path v-if="arrowStart" class="trace-arrow" :d="arrowStart" />
       <circle v-if="hasTrajectory" class="trace-start" :cx="startPoint.cx" :cy="startPoint.cy" r="2.6" />
@@ -200,6 +218,7 @@ function onMouseDown(event: MouseEvent) {
     <span v-else class="hud hud-tr" :data-tone="runState.tone">{{ runState.text }}</span>
     <span class="hud hud-br" :title="patternNote">{{ screenRange }}</span>
     <div class="trail-legend" aria-hidden="true">
+      <span v-if="hasMockTrail" class="legend-item"><i class="legend-dot legend-mock"></i>{{ TRAIL_LEGEND_MOCK }}</span>
       <span class="legend-item"><i class="legend-dot legend-plan"></i>计划</span>
       <span class="legend-item"><i class="legend-dot legend-traveled"></i>已走</span>
     </div>
@@ -207,10 +226,11 @@ function onMouseDown(event: MouseEvent) {
 </template>
 
 <style scoped>
+/* 底部预留 footer 行（图例左 / 屏幕范围右），SVG 绘图区止于该行之上，避免与安全边界文字重叠 */
 .stage-trajectory-screen {
   position: relative;
   height: 210px;
-  padding: 8px;
+  padding: 8px 8px 24px;
   border-radius: 12px;
   background: var(--panel-soft);
   border: 1px solid var(--border);
@@ -246,6 +266,8 @@ function onMouseDown(event: MouseEvent) {
   stroke-linejoin: round;
   filter: drop-shadow(0 0 4px color-mix(in srgb, #ef4444 55%, transparent));
 }
+.trace-traveled.is-past { opacity: .55 }
+.trace-traveled.is-mock { stroke-dasharray: 4 3; opacity: .5 }
 .trace-arrow { fill: var(--accent); opacity: .9 }
 .trace-start { fill: var(--panel); stroke: var(--accent-text); stroke-width: 1.4 }
 .live-halo { fill: color-mix(in srgb, var(--accent) 18%, transparent); stroke: color-mix(in srgb, var(--accent) 33%, transparent); stroke-width: 1 }
@@ -294,12 +316,17 @@ function onMouseDown(event: MouseEvent) {
 .live.is-out-of-range .live-core { fill: var(--bad); stroke: var(--panel); filter: drop-shadow(0 0 5px var(--bad)) }
 .live.is-out-of-range .live-cross { stroke: var(--bad) }
 /* 已走路程图例：黄点计划 / 红点已走 */
-.trail-legend { position: absolute; right: 11px; bottom: 24px; z-index: 2; display: inline-flex; gap: 10px; font-size: var(--text-meta); color: var(--muted); font-family: var(--font-ui) }
+.trail-legend { position: absolute; left: 11px; bottom: 6px; z-index: 2; display: inline-flex; gap: 10px; font-size: var(--text-meta); color: var(--muted); font-family: var(--font-ui) }
 .legend-item { display: inline-flex; align-items: center; gap: 4px }
 .legend-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block }
 .legend-plan { background: #d97706 }
 :global(:root[data-theme='dark'] .stage-trajectory-screen .legend-plan) { background: #facc15 }
 .legend-traveled { background: var(--bad) }
+.legend-mock { background: color-mix(in srgb, var(--bad) 40%, transparent); border: 1px dashed var(--bad) }
+.legend-legacy { background: color-mix(in srgb, var(--bad) 25%, transparent); border: 1px dotted var(--bad) }
+
+.trace-traveled.is-legacy { stroke-dasharray: 2 4; opacity: .45 }
+.trail-legacy-label { fill: var(--warn); font-size: 8px; paint-order: stroke; stroke: var(--panel); stroke-width: 2.5px }
 .hud-tr.calibrating-hud {
   display: flex;
   flex-direction: column;
@@ -317,4 +344,13 @@ function onMouseDown(event: MouseEvent) {
   border-color: var(--border);
   box-shadow: var(--shadow);
 }
+.hud-tl { min-width: 0 }
+.hud-code { min-width: 0 }
+.trail-legend { max-width: calc(100% - 22px); flex-wrap: wrap; row-gap: 2px }
+/* 窄面板：HUD 与图例不重叠、不截字 */
+.stage-trajectory-screen.is-compact .hud-tl { max-width: 54% }
+.stage-trajectory-screen.is-compact .hud-tr { padding: 1px 6px; font-size: var(--text-meta) }
+.stage-trajectory-screen.is-compact { padding-bottom: 20px }
+.stage-trajectory-screen.is-compact .trail-legend { bottom: 4px; gap: 8px }
+.stage-trajectory-screen.is-compact .hud-br { bottom: 4px }
 </style>

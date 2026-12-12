@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-11T07:12:06.546Z",
+  "collectedAt": "2026-12-12T21:22:15.056Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -11,15 +11,15 @@
       "kind": "windows-x64-application",
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
-      "bytes": 5298688,
-      "sha256": "f1416a2db3f999e7a824c9988199e126caedff3611d029ac814645a7836f5cee"
+      "bytes": 5314560,
+      "sha256": "f43d535a05ab2072ef7bdfea58bebf6b05e759192de0c24e9666821b2e5c8114"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6221695,
-      "sha256": "7b8ad6900e5e3623eefc828997a28317b36f7e3bddc6000c0faeca14ae59d1cc"
+      "bytes": 6240042,
+      "sha256": "49bcfc2c119040813f0ebeedfbef1c9d48254b9241ea4289b01c36d01dec5071"
     },
     {
       "kind": "python-backend-resource",
@@ -108,8 +108,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_spectrometer.py",
-      "bytes": 73803,
-      "sha256": "5793e63544fe1f85979f4b797a8327558e63d0081edec9a8f8acbc5a57b81386"
+      "bytes": 75113,
+      "sha256": "49fd78246c91e7a8254e3196022c35bd47ef5a5c1269b5c40f287b3f9f0ef681"
     },
     {
       "kind": "python-backend-resource",
@@ -300,8 +300,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/web/server.py",
-      "bytes": 49784,
-      "sha256": "f1fc2d7a656d0055ed3ade22332178b6f54619d46835eef1777d204bfd0deb72"
+      "bytes": 50176,
+      "sha256": "213d690e5d80b417623b5b8ed05a23346f52eb3f768503b529e74a486a1c9a07"
     },
     {
       "kind": "python-backend-resource",

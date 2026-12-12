@@ -511,7 +511,12 @@ class Handler(BaseHTTPRequestHandler):
             except SpectrometerError as exc:
                 raise ApiError(400, str(exc), 'validation')
         elif parts == ['api', 'experiment', 'spectrometer', 'stop']:
-            self._json(SPECTROMETER_MANAGER.stop())
+            run_id = body.get('run_id')
+            if run_id is not None and not isinstance(run_id, str):
+                raise ApiError(400, 'run_id must be a string or null', 'validation')
+            # optional run_id forwards to manager.stop(run_id=...) for strict
+            # ownership; absent/empty run_id keeps the legacy stop-current path
+            self._json(SPECTROMETER_MANAGER.stop(run_id=(run_id or '').strip() or None))
         elif parts == ['api', 'experiment', 'spectrometer', 'dark']:
             integration_time_ms = body.get('integration_time_ms', 1.05)
             averages = body.get('averages', 1)
