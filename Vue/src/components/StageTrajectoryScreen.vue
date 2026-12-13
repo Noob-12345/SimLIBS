@@ -146,10 +146,9 @@ function onWheel(event: WheelEvent) {
 }
 
 function startPan(event: PointerEvent) {
-  if (event.button !== 1 || event.pointerType !== 'mouse') return
+  if (event.button !== 0 || event.pointerType !== 'mouse') return
   const start = pointerToViewBox(event)
   if (!start) return
-  event.preventDefault()
   panStart = { x: start.x, y: start.y, panX: panX.value, panY: panY.value }
   isPanning.value = true
   const svg = event.currentTarget as SVGSVGElement

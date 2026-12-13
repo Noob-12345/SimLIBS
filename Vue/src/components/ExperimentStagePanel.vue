@@ -616,14 +616,14 @@ function onMoveXY() {
     state.notice = ''
     return
   }
-  beginTrailRun('manual')
+  trailHistory.breakTrail()
   resetHold()
   void runAction(undefined, () => moveStageXY(state.xTarget, state.yTarget))
 }
 function onHomeBoth() {
   // 回零期间保留回零前的计划原点：不在此把 runOrigin 置零，
   // 否则空闲回退到实时坐标会让整条黄色路线随十字准星滑动。
-  beginTrailRun('home', [state.xPos, state.yPos])
+  trailHistory.breakTrail()
   resetHold()
   homePending.value = true
   void runAction('双轴已回零', async () => {
@@ -838,21 +838,18 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
       />
 
       <div class="console-keys">
-        <span class="exec-gate" :class="{ 'is-blocked': state.requireHome }" tabindex="0" role="button"
-          :title="state.requireHome ? '程序已停止：需先双轴回零，才能执行程序' : '启动后按脚本逐点运动'"
-          :aria-describedby="controlHelpIds.exec">
-          <button type="button" class="console-key is-run"
-            :disabled="state.scriptRunning || state.busy || needsConnection || state.calibrating || state.requireHome"
-            @click="onExec">
-            执行程序
-          </button>
-        </span>
-        <span :id="controlHelpIds.exec" class="sr-only">启动后按脚本逐点运动；程序停止后需先双轴回零才能再次执行</span>
-        <button type="button" class="console-key is-stop" :title="'立即中断当前运动与脚本执行；之后需双轴回零才能执行新程序'"
+        <button type="button" class="console-key is-run" title="从当前位置按脚本逐点运动"
+          :aria-describedby="controlHelpIds.exec"
+          :disabled="state.scriptRunning || state.busy || needsConnection || state.calibrating"
+          @click="onExec">
+          执行程序
+        </button>
+        <span :id="controlHelpIds.exec" class="sr-only">从当前位置按脚本逐点运动</span>
+        <button type="button" class="console-key is-stop" title="立即中断当前运动与脚本执行"
           :aria-describedby="controlHelpIds.stop" @click="onStop">
           终止程序
         </button>
-        <span :id="controlHelpIds.stop" class="sr-only">立即中断当前运动与脚本执行；之后需双轴回零才能执行新程序</span>
+        <span :id="controlHelpIds.stop" class="sr-only">立即中断当前运动与脚本执行</span>
         <button type="button" class="console-key is-resume" :disabled="!state.scriptPaused || state.scriptRunning || state.busy || needsConnection || state.calibrating"
           :title="'从上次停止的断点继续执行原程序（无需回零）'"
           :aria-describedby="controlHelpIds.resume" @click="onResume">
@@ -1009,9 +1006,6 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 /* 2×2 轨迹设置 + 实体键 */
 .console-controls { display: grid; grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr); gap: 10px; align-items: stretch }
 .console-keys { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0 }
-.exec-gate { display: grid; min-width: 0 }
-.exec-gate.is-blocked { cursor: help }
-.exec-gate.is-blocked > .console-key { pointer-events: none }
 .console-key { position: relative; display: flex; align-items: center; justify-content: center; min-width: 0; min-height: 44px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-weight: 600; line-height: 1.2; white-space: nowrap; cursor: pointer; box-shadow: 0 2px 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 1px 3px #00000018; transition: transform .07s ease, box-shadow .07s ease, background .15s ease }
 .console-key:active:not(:disabled) { transform: translateY(2px); box-shadow: 0 0 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 0 0 #0000 }
 .console-key:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px }

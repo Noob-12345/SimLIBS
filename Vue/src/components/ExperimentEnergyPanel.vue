@@ -93,9 +93,8 @@ const chartFullScale = computed(() => {
     const converted = toDisplayUnit(rawRange)
     if (converted != null && converted > 0) return converted
   }
-  const historyMax = energyState.history.reduce((max, point) => Math.max(max, point.value), 0)
-  const convertedMax = toDisplayUnit(historyMax > 0 ? historyMax : 1)
-  return convertedMax && convertedMax > 0 ? convertedMax : 1
+  // 未收到硬件满量程时由图表按采样峰值定标，新峰值不应触发时间窗复位。
+  return null
 })
 const chartAxisLabel = computed(() => energyState.mode === 'power' ? '功率' : '能量')
 // Resolution：Low/Medium/High 统一控制主读数与统计的显示位数，并持久化兼容旧值。
@@ -220,12 +219,6 @@ const canStop = computed(() => (energyState.connected || energyState.monitoring)
 const canClear = computed(() => energyState.shotCount > 0 && !energyState.busy)
 const isPaused = computed(() => energyState.connected && energyState.paused && !energyState.monitoring)
 const startLabel = computed(() => isPaused.value ? '继续监控' : '开始监控')
-
-// ---- 参数区展开状态（展示层开关，不影响数据流）----
-const paramsOpen = ref(false)
-function onParamsToggle(event: Event) {
-  paramsOpen.value = (event.target as HTMLDetailsElement).open
-}
 
 // ---- 参数下发：只发送刚确认编辑的字段，避免改阈值时重写波长/量程 ----
 function parseNumber(raw: string): number | null {
@@ -377,7 +370,6 @@ onBeforeUnmount(() => { suspendEnergyStream() })
           <button type="button" class="btn sm" :disabled="!canPause" :title="!canPause ? (energyState.monitoring ? (energyState.paused ? '已暂停' : '监控中无法暂停') : '未开始监控') : ''" @click="onPause">暂停</button>
           <button type="button" class="btn sm danger-soft" :disabled="!canStop" :title="energyState.busy ? '正在处理能量计请求' : !canStop ? '能量计未连接' : ''" @click="onStop">停止</button>
           <button type="button" class="btn sm ghost" :disabled="!canClear" :title="!canClear ? (energyState.shotCount === 0 ? '暂无数据' : '统计中无法清零') : ''" @click="onClear">清零</button>
-          <button type="button" class="btn sm ghost params-toggle" :class="{ 'is-open': paramsOpen }" :aria-expanded="paramsOpen" aria-controls="energy-params" @click="paramsOpen = !paramsOpen">参数</button>
         </template>
       </div>
     </header>
@@ -389,45 +381,6 @@ onBeforeUnmount(() => { suspendEnergyStream() })
       <span>{{ energyState.error || energyState.lastError || '能量计连接异常' }}</span>
     </div>
     <p v-if="energyState.notice" class="energy-notice" role="status">{{ energyState.notice }}</p>
-
-    <!-- 联合工作台：唯一一个「参数」 disclosure，紧贴标题栏常规流；展开即露出输入。 -->
-    <details v-if="compactWorkbench" id="energy-params" class="energy-params energy-params-inline" :open="paramsOpen" @toggle="onParamsToggle">
-      <summary class="energy-params-summary" aria-hidden="true">参数</summary>
-      <div class="energy-fields">
-        <label class="ctl">波长 (nm)
-          <select v-model="wavelengthSelect" aria-label="波长选择" :title="energyDraft.wavelength === '' ? '尚未读取探头波长：可先留空跟随设备，或选择预设/自定义后下发' : ''">
-            <option v-if="energyDraft.wavelength === ''" value="" disabled>跟随设备（{{ deviceWavelengthOption != null ? deviceWavelengthOption + ' nm' : '未读取' }}）</option>
-            <option v-for="w in wavelengthOptions" :key="w" :value="String(w)">{{ w }} nm</option>
-            <option v-if="deviceWavelengthOption != null" :key="'device-' + deviceWavelengthOption" :value="String(deviceWavelengthOption)">{{ deviceWavelengthOption }} nm（当前）</option>
-            <option value="edit">自定义 Edit…</option>
-          </select>
-          <input v-if="wavelengthMode === 'edit'" v-model="energyDraft.wavelength" type="text" inputmode="decimal" aria-label="自定义波长" :class="{ 'is-error': wavelengthError }" @blur="onWavelengthBlur" @keyup.enter="onWavelengthBlur" />
-        </label>
-        <label class="ctl">量程
-          <select v-model="energyDraft.range" aria-label="量程" @change="onRangeChange">
-            <option v-for="opt in rangeOptions" :key="String(opt.value)" :value="String(opt.value)">{{ opt.label }}</option>
-          </select>
-          <span v-if="confirmedRangeReadout" class="range-readout">实际 {{ confirmedRangeReadout }}</span>
-        </label>
-        <label class="ctl">Resolution
-          <select v-model="energyDraft.resolution" aria-label="Resolution" @change="onResolutionChange">
-            <option v-for="opt in resolutionOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-          </select>
-        </label>
-        <label class="ctl" :class="{ disabled: !triggerSupported }">触发阈值
-          <input v-model="energyDraft.threshold" type="text" aria-label="触发阈值" :disabled="!triggerSupported" @blur="onThresholdBlur" @keyup.enter="onThresholdBlur" />
-        </label>
-        <label class="ctl">采集时间 (s)
-          <input v-model="energyDraft.durationSeconds" type="text" inputmode="decimal" list="energy-duration-options" aria-label="采集时间（秒）" placeholder="留空持续采集" />
-          <datalist id="energy-duration-options">
-            <option v-for="v in [10, 30, 60]" :key="v" :value="v">{{ v }} s</option>
-          </datalist>
-        </label>
-        <label class="ctl">平均次数
-          <input v-model="energyDraft.avgCount" type="text" inputmode="numeric" aria-label="平均次数" :placeholder="String(energyState.avgCount ?? 1)" @blur="onAvgCountBlur" @keyup.enter="onAvgCountBlur" />
-        </label>
-      </div>
-    </details>
 
     <!-- 非 compact：独立页左控制列右主数据区；无 standalone 时保留旧横向布局。 -->
     <div v-if="!compactWorkbench" class="energy-body" :class="{ 'is-standalone': standalone, 'is-horizontal': !standalone && horizontal }">
@@ -506,8 +459,44 @@ onBeforeUnmount(() => { suspendEnergyStream() })
       </div>
     </div>
 
-    <!-- compact：左趋势图右紧凑读数，参数已上移为标题栏旁的唯一 disclosure。 -->
+    <!-- 联合工作台参数常驻，随面板可用宽度排列采集参数、趋势图和读数。 -->
     <div v-else class="energy-body is-compact-body">
+      <div id="energy-params" class="energy-params-inline" role="group" aria-label="能量计采集参数">
+        <div class="energy-fields">
+          <label class="ctl">波长 (nm)
+            <select v-model="wavelengthSelect" aria-label="波长选择" :title="energyDraft.wavelength === '' ? '尚未读取探头波长：可先留空跟随设备，或选择预设/自定义后下发' : ''">
+              <option v-if="energyDraft.wavelength === ''" value="" disabled>跟随设备（{{ deviceWavelengthOption != null ? deviceWavelengthOption + ' nm' : '未读取' }}）</option>
+              <option v-for="w in wavelengthOptions" :key="w" :value="String(w)">{{ w }} nm</option>
+              <option v-if="deviceWavelengthOption != null" :key="'device-' + deviceWavelengthOption" :value="String(deviceWavelengthOption)">{{ deviceWavelengthOption }} nm（当前）</option>
+              <option value="edit">自定义 Edit…</option>
+            </select>
+            <input v-if="wavelengthMode === 'edit'" v-model="energyDraft.wavelength" type="text" inputmode="decimal" aria-label="自定义波长" :class="{ 'is-error': wavelengthError }" @blur="onWavelengthBlur" @keyup.enter="onWavelengthBlur" />
+          </label>
+          <label class="ctl">量程
+            <select v-model="energyDraft.range" aria-label="量程" @change="onRangeChange">
+              <option v-for="opt in rangeOptions" :key="String(opt.value)" :value="String(opt.value)">{{ opt.label }}</option>
+            </select>
+          </label>
+          <label class="ctl">Resolution
+            <select v-model="energyDraft.resolution" aria-label="Resolution" @change="onResolutionChange">
+              <option v-for="opt in resolutionOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+            </select>
+          </label>
+          <label class="ctl" :class="{ disabled: !triggerSupported }">触发阈值
+            <input v-model="energyDraft.threshold" type="text" aria-label="触发阈值" :disabled="!triggerSupported" @blur="onThresholdBlur" @keyup.enter="onThresholdBlur" />
+          </label>
+          <label class="ctl">采集时间 (s)
+            <input v-model="energyDraft.durationSeconds" type="text" inputmode="decimal" list="energy-duration-options" aria-label="采集时间（秒）" placeholder="留空持续采集" />
+            <datalist id="energy-duration-options">
+              <option v-for="v in [10, 30, 60]" :key="v" :value="v">{{ v }} s</option>
+            </datalist>
+          </label>
+          <label class="ctl">平均次数
+            <input v-model="energyDraft.avgCount" type="text" inputmode="numeric" aria-label="平均次数" :placeholder="String(energyState.avgCount ?? 1)" @blur="onAvgCountBlur" @keyup.enter="onAvgCountBlur" />
+          </label>
+        </div>
+        <p v-if="wavelengthError" class="energy-hint-line hint-error">{{ wavelengthError }}</p>
+      </div>
       <div class="energy-chart-card">
         <div class="energy-chart-head">
           <strong>{{ chartAxisLabel }}趋势</strong>
@@ -556,7 +545,6 @@ onBeforeUnmount(() => { suspendEnergyStream() })
 .arch-tag { flex: none; padding: 2px 8px; border-radius: 6px; font-size: var(--text-aux); border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--border)); color: var(--accent-text); background: color-mix(in srgb, var(--accent) 8%, var(--panel)); white-space: nowrap }
 .energy-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap }
 .energy-actions .btn { height: 30px; padding: 0 10px; white-space: nowrap }
-.params-toggle.is-open { color: var(--accent-text); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 8%, var(--panel)) }
 .btn.accent-soft { color: var(--accent-text); border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); background: color-mix(in srgb, var(--accent) 10%, var(--panel)) }
 .btn.danger-soft { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, var(--border)); background: color-mix(in srgb, var(--bad) 8%, var(--panel)) }
 .btn.warn { color: var(--runtime-warning); border-color: color-mix(in srgb, var(--runtime-warning) 45%, var(--border)) }
@@ -634,12 +622,11 @@ onBeforeUnmount(() => { suspendEnergyStream() })
 }
 
 /* ===== compact：联合工作台新看板 ===== */
-.energy-params-inline { border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft); padding: 0 10px; min-width: 0 }
-.energy-params-inline:not([open]) { display: none }
-.energy-params-inline summary { display: none }
-.energy-params-inline[open] { padding-bottom: 10px }
+.energy-params-inline { grid-area: params; min-width: 0; padding: 2px }
+.energy-panel.is-compact .energy-params-inline .energy-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px }
+.energy-panel.is-compact .energy-params-inline .ctl { padding: 2px 4px; gap: 0 }
 .energy-panel.is-compact > * { flex-shrink: 0 }
-.energy-body.is-compact-body { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(220px, 0.8fr); grid-template-areas: 'chart side'; grid-template-rows: auto; gap: 10px; min-height: 0; flex: 1 0 auto }
+.energy-body.is-compact-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 1.05fr); grid-template-areas: 'chart params' 'chart side'; grid-template-rows: auto 1fr; gap: 4px 8px; min-height: min-content; flex: 1 0 auto }
 .energy-body.is-compact-body .energy-chart-card { grid-area: chart }
 .energy-body.is-compact-body .energy-side { grid-area: side }
 .energy-body.is-compact-body .energy-chart-card { min-height: 148px; min-width: 0 }
@@ -656,29 +643,27 @@ onBeforeUnmount(() => { suspendEnergyStream() })
 .energy-panel.is-compact .energy-readout { padding: 4px 7px; gap: 2px }
 .energy-panel.is-compact .energy-main { gap: 0 }
 .energy-panel.is-compact .energy-label { line-height: 1.25 }
-.energy-panel.is-compact .energy-body.is-compact-body .stat { min-height: 32px; padding: 2px 5px; line-height: 1.18 }
+.energy-panel.is-compact .energy-body.is-compact-body .stat { flex-direction: row; flex-wrap: wrap; align-items: baseline; align-content: center; justify-content: space-between; gap: 0 3px; min-height: 24px; padding: 2px 4px; line-height: 1.18 }
 .energy-panel.is-compact .energy-body.is-compact-body .energy-stats { gap: 4px }
 .energy-panel.is-compact .energy-chart-wrap { position: relative }
 .energy-panel.is-compact .energy-chart-wrap canvas { position: absolute; inset: 0 }
 .energy-chart-unit { font-size: var(--text-aux); color: var(--muted); font-variant-numeric: tabular-nums }
 .energy-value-row { display: flex; align-items: baseline; gap: 5px; min-width: 0 }
-.energy-body.is-compact-body .energy-value { font-size: 22px }
-.energy-body.is-compact-body .energy-readout { gap: 6px; padding: 8px 10px }
+.energy-body.is-compact-body .energy-value { font-size: 22px; line-height: 1.15 }
+.energy-body.is-compact-body .energy-readout { display: grid; grid-template-columns: minmax(70px, 1fr) minmax(0, 2fr); align-items: center; gap: 4px; padding: 3px 5px }
 .energy-body.is-compact-body .energy-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px }
 .energy-body.is-compact-body .stat { min-height: 40px; padding: 4px 8px }
 /* compact 保持原有单卡描边观感：统计容器不Padding，单个读数仍各自成卡。 */
 .energy-body.is-compact-body .energy-stats { padding: 0 }
 .energy-body.is-compact-body .stat { border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); background: var(--panel) }
-.energy-body.is-compact-body .ctl input, .energy-body.is-compact-body .ctl select { min-height: 30px; height: 30px; font-size: 13px }
-@container energy-panel (max-width: 520px) {
-  .energy-body.is-compact-body { grid-template-columns: minmax(0, 1fr); grid-template-areas: 'chart' 'side' }
-  .energy-body.is-compact-body .energy-stats { grid-template-columns: repeat(auto-fit, minmax(86px, 1fr)) }
+@container energy-panel (max-width: 559px) {
+  .energy-body.is-compact-body { grid-template-columns: minmax(0, 1fr); grid-template-areas: 'params' 'chart' 'side'; grid-template-rows: auto minmax(148px, 1fr) auto }
   .energy-title { flex-wrap: wrap }
   .energy-title h3 { white-space: normal }
   .energy-chart-head { flex-wrap: wrap }
 }
 @container energy-panel (max-width: 380px) {
-  .energy-body.is-compact-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto }
+  .energy-panel.is-compact .energy-params-inline .energy-fields { grid-template-columns: repeat(2, minmax(0, 1fr)) }
   .energy-chart-wrap { min-height: 110px }
   .energy-fields { grid-template-columns: minmax(0, 1fr) }
   .energy-actions .btn { padding: 0 8px }

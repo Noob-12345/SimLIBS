@@ -1,6 +1,8 @@
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 
 namespace SimLIBS.AvantesBridgeTests
@@ -68,17 +70,17 @@ namespace SimLIBS.AvantesBridgeTests
             var reader = proc.StandardOutput;
             var writer = proc.StandardInput;
 
-            string Send(string id, string body)
+            Func<string, string, string> Send = (id, body) =>
             {
                 writer.WriteLine("{\"id\":\"" + id + "\",\"cmd\":\"" + body + "\"}");
                 return reader.ReadLine();
-            }
+            };
 
-            string SendBody(string id, string body)
+            Func<string, string, string> SendBody = (id, body) =>
             {
                 writer.WriteLine("{\"id\":\"" + id + "\",\"cmd\":\"start_scan\"," + body + "}");
                 return reader.ReadLine();
-            }
+            };
 
             string r;
 
@@ -116,7 +118,18 @@ namespace SimLIBS.AvantesBridgeTests
             Console.WriteLine("DBG s8=[" + r + "]");
             Check(r != null && r.Contains("\"ok\":true") && r.Contains("\"sdk\":{\"trigger_mode\":0,\"trigger_source\":1,\"trigger_source_type\":0}"), "software mode maps to sdk mode=0 source=1");
 
-            writer.WriteLine("{\"id\":\"d1\",\"cmd\":\"capture_dark\",\"integration_time_ms\":1.05}");
+            double[] times = { 0.03, 1.05, 50.5, 500.0 };
+            double[] delays = { 0.0, 1.0, 10.0, 500000.0 };
+            for (int i = 0; i < times.Length; i++)
+            {
+                r = SendBody("timing" + i, string.Format(CultureInfo.InvariantCulture,
+                    "\"trigger_mode\":\"hardware\",\"integration_time_ms\":{0},\"delay_us\":{1}", times[i], delays[i]));
+                Check(r != null && r.Contains("\"armed\":true"), "timing group armed " + i);
+            }
+            r = SendBody("sync", "\"trigger_mode\":\"hardware\",\"trigger_source\":\"internal\"");
+            Check(r != null && r.Contains("\"armed\":true"), "explicit sync source armed");
+
+            writer.WriteLine("{\"id\":\"d1\",\"cmd\":\"capture_dark\",\"trigger_mode\":\"hardware\",\"trigger_source\":\"external\",\"integration_time_ms\":1.05}");
             r = reader.ReadLine();
             Check(r != null && r.Contains("\"dark\":true") && r.Contains("\"stop_error\":null"), "capture_dark returns dark spectrum + stop cleanup");
 
@@ -154,17 +167,12 @@ namespace SimLIBS.AvantesBridgeTests
             Check(inOrder, "stub call sequence matches expected order");
 
             // ---- 核对 41 字节采集配置字节布局 ----
-            string cfgLine = null;
-            foreach (string line in calls)
+            const string prefix = "PrepareMeasure cfg=";
+            var configs = calls.Where(s => s.StartsWith(prefix)).Select(s => s.Substring(prefix.Length)).ToArray();
+            Check(configs.Length == 8 && configs.All(hex => hex.Length == 82), "eight 41-byte PrepareMeasure configs");
+            if (configs.Length == 8 && configs.All(hex => hex.Length == 82))
             {
-                if (line.StartsWith("PrepareMeasure cfg=")) { cfgLine = line; break; }
-            }
-            Check(cfgLine != null && cfgLine.Length == "PrepareMeasure cfg=".Length + 82, "PrepareMeasure logged 41-byte cfg");
-            if (cfgLine != null)
-            {
-                string hex = cfgLine.Substring("PrepareMeasure cfg=".Length);
-                byte[] cfg = new byte[41];
-                for (int i = 0; i < 41; i++) cfg[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+                byte[] cfg = Decode(configs[0]);
                 float time = BitConverter.ToSingle(cfg, 4);
                 uint delayTicks = BitConverter.ToUInt32(cfg, 8);
                 uint averages = BitConverter.ToUInt32(cfg, 12);
@@ -174,29 +182,33 @@ namespace SimLIBS.AvantesBridgeTests
                 Check(cfg[22] == 1 && cfg[23] == 0 && cfg[24] == 0, "cfg trigger mode/source/sourceType bytes (hardware/external/edge)");
                 Check(cfg[21] == 1, "cfg saturation detection enabled");
                 Check(cfg[16] == 0 && cfg[17] == 100, "cfg dynamic dark off, forget 100");
-            }
-
-            // 软件触发配置：mode=0, source=1
-            bool foundSoftware = false;
-            foreach (string line in calls)
-            {
-                if (line.StartsWith("PrepareMeasure cfg=") && line.Length >= "PrepareMeasure cfg=".Length + 82)
+                cfg = Decode(configs[1]);
+                Check(cfg[22] == 0 && cfg[23] == 1, "software honors set_trigger internal");
+                for (int i = 0; i < times.Length; i++)
                 {
-                    string hex = line.Substring("PrepareMeasure cfg=".Length);
-                    byte[] cfg = new byte[41];
-                    for (int i = 0; i < 41; i++) cfg[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
-                    if (cfg[22] == 0 && cfg[23] == 1 && cfg[24] == 0) foundSoftware = true;
+                    cfg = Decode(configs[i + 2]);
+                    Check(BitConverter.ToSingle(cfg, 4) == (float)times[i], "cfg float32 ms=" + times[i]);
+                    Check(BitConverter.ToUInt32(cfg, 8) == (uint)Math.Round(delays[i] * 48.0), "cfg uint32 delay us=" + delays[i]);
+                    Check(cfg[22] == 1 && cfg[23] == 0, "hardware defaults to external after internal " + i);
                 }
+                cfg = Decode(configs[6]);
+                Check(cfg[22] == 1 && cfg[23] == 1, "hardware honors explicit synchronized source");
+                cfg = Decode(configs[7]);
+                Check(cfg[22] == 0 && cfg[23] == 1, "capture_dark overrides conflicting trigger keys");
             }
-            Check(foundSoftware, "software mode maps to sdk mode=0 source=1 in cfg bytes");
 
             Console.WriteLine(failures == 0 ? "ALL TESTS PASSED" : failures + " TEST(S) FAILED");
             Environment.Exit(failures == 0 ? 0 : 1);
         }
 
+        private static byte[] Decode(string hex)
+        {
+            return Enumerable.Range(0, 41).Select(i => Convert.ToByte(hex.Substring(i * 2, 2), 16)).ToArray();
+        }
+
         private static string Quote(string path)
         {
-            return "\"" + path.Replace("\\", "\\\\") + "\"";
+            return "\"" + path + "\"";
         }
     }
 }

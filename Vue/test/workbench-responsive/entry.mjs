@@ -13,7 +13,7 @@
 const params = new URLSearchParams(location.search)
 const FIXTURE = {
   theme: params.get('theme') === 'night' ? 'dark' : 'light',
-  zoom: params.get('mode') === 'zoomed' ? 130 : 100,
+  zoom: params.get('zoom') === '150' ? 150 : params.get('mode') === 'zoomed' ? 130 : 100,
   offline: params.get('offline') === '1',
   longDiag: params.get('long') === '1',
   view: ['hub', 'spectrometer', 'energymeter', 'stage', 'workbench'].includes(params.get('view') || '') ? params.get('view') : '',
@@ -621,7 +621,107 @@ function updateBadge() {
   badge.textContent = 'fixture · ' + FIXTURE.theme + ' · ' + zoomText + ' · ' + (FIXTURE.offline ? 'offline' : 'connected') + (FIXTURE.longDiag ? ' · long-diag' : '')
 }
 
+function assertEnergy(condition, message) {
+  if (!condition) throw new Error('[energy] ' + message)
+}
+
+function verifyEnergyLayout() {
+  const panel = document.querySelector('.energy-panel.is-compact')
+  assertEnergy(panel, '请在联合工作台运行布局检查')
+  const bounds = panel.getBoundingClientRect()
+  const fields = ['波长选择', '量程', 'Resolution', '触发阈值', '采集时间（秒）', '平均次数']
+  const controls = fields.map(label => panel.querySelector('[aria-label="' + label + '"]'))
+  const stop = panel.querySelector('.energy-actions .danger-soft')
+  const chart = panel.querySelector('canvas')
+  const regions = [...controls, stop, chart, panel.querySelector('.energy-readout')].map(el => el.getBoundingClientRect())
+  for (const [i, r] of regions.entries()) {
+    assertEnergy(r.width > 0 && r.height > 0 && r.left >= bounds.left - 1 && r.right <= bounds.right + 1,
+      '控件隐藏或水平裁切 ' + (fields[i] || i))
+    if (i < fields.length) assertEnergy(r.top >= bounds.top - 1 && r.bottom <= bounds.bottom + 1, '参数未常驻展开 ' + fields[i])
+    for (const other of regions.slice(i + 1)) {
+      assertEnergy(r.right <= other.left + 1 || other.right <= r.left + 1 || r.bottom <= other.top + 1 || other.bottom <= r.top + 1, '参数、读数、按钮或趋势图重叠')
+    }
+  }
+  assertEnergy(chart.clientHeight >= 120, '趋势图高度不足')
+  stop.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' })
+  const r = stop.getBoundingClientRect()
+  assertEnergy(stop.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)), '停止按钮被遮挡')
+  return { fields: fields.length, chartHeight: chart.clientHeight }
+}
+
+// 用实际画出的脉冲坐标判断时间窗；固定的样本能量使每个点的 y 坐标唯一。
+async function verifyEnergyTrend() {
+  const { h, ref, nextTick } = await import('vue')
+  const { default: Chart } = await import('../../src/components/EnergyTrendChart.vue')
+  const sample = index => ({ index, value: index + 1, timestamp: 1700000000 + index })
+  const points = ref(Array.from({ length: 21 }, (_, i) => sample(i)))
+  const host = document.createElement('div')
+  host.style.cssText = 'position:fixed;left:-2000px;top:0;width:600px;height:220px'
+  document.body.append(host)
+  const chartApp = createApp(() => h(Chart, { points: points.value, unitLabel: 'J', fullScale: 30 }))
+  chartApp.mount(host)
+  try {
+    const canvas = host.querySelector('canvas')
+    const ctx = canvas.getContext('2d')
+    let pulses = []
+    const clear = ctx.clearRect.bind(ctx), arc = ctx.arc.bind(ctx)
+    ctx.clearRect = (...args) => { pulses = []; clear(...args) }
+    ctx.arc = (x, y, ...args) => { pulses.push({ x, y }); arc(x, y, ...args) }
+    const frame = async () => {
+      await nextTick()
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    }
+    await frame()
+    const initial = pulses.slice()
+    assertEnergy(initial.length === points.value.length, '全图未显示全部采样')
+    const left = initial[0].x, right = initial.at(-1).x
+    const rect = canvas.getBoundingClientRect()
+    const clientY = rect.top + rect.height / 2
+    const clientX = rect.left + (right + left) / 2
+    const wheel = (deltaY, x = clientX) => canvas.dispatchEvent(new WheelEvent('wheel', { deltaY, clientX: x, clientY, cancelable: true }))
+    for (let i = 0; i < 6; i++) wheel(-1)
+    await frame()
+    const zoomed = pulses.slice()
+    assertEnergy(zoomed.length < initial.length && zoomed.at(-1).y === initial.at(-1).y, '实时放大应保留最新脉冲')
+    points.value.push(sample(21))
+    await frame()
+    assertEnergy(pulses.at(-1).y < zoomed.at(-1).y && Math.abs(pulses.at(-1).x - right) < 1 &&
+      pulses.at(-2).x < zoomed.at(-1).x, '新增采样后缩放窗口未跟随最新时间')
+
+    // 合成 PointerEvent 没有浏览器分配的活动指针，但仍走组件实际的拖动处理函数。
+    canvas.setPointerCapture = () => {}
+    const pointer = (type, dx) => canvas.dispatchEvent(new PointerEvent(type, {
+      pointerId: 1, pointerType: 'mouse', button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: clientX + dx, clientY,
+    }))
+    const drag = async dx => { pointer('pointerdown', 0); pointer('pointermove', dx); pointer('pointerup', dx); await frame() }
+    await drag((right - left) / 2)
+    assertEnergy(pulses.at(-1).y > zoomed.at(-1).y, '向右拖动未显示较早历史')
+    const frozen = pulses.map(p => p.x)
+    points.value.push(sample(22))
+    await frame()
+    assertEnergy(pulses.length === frozen.length && pulses.every((p, i) => p.x === frozen[i]), '历史窗口随采样漂移')
+    const anchor = pulses[Math.floor(pulses.length / 2)]
+    wheel(-1, rect.left + anchor.x)
+    await frame()
+    assertEnergy(pulses.some(p => p.y === anchor.y && Math.abs(p.x - anchor.x) < 1), '历史缩放未保留光标锚点')
+    await drag(-(right - left) * 2)
+    points.value.push(sample(23))
+    await frame()
+    assertEnergy(Math.abs(pulses.at(-1).x - right) < 1 && pulses.at(-1).y < zoomed.at(-1).y && pulses.length < initial.length, '拖回右边界未恢复缩放跟随')
+    canvas.dispatchEvent(new MouseEvent('dblclick'))
+    await frame()
+    assertEnergy(pulses.length === points.value.length && Math.abs(pulses[0].x - left) < 1, '双击未复位至全历史')
+    assertEnergy(wheel(1), '全图继续缩小时应允许页面滚动')
+    return { initial: initial.length, zoomed: zoomed.length, reset: pulses.length }
+  } finally {
+    chartApp.unmount()
+    host.remove()
+  }
+}
+
 window.__WORKBENCH_FIXTURE__ = {
+  verifyEnergyLayout,
+  verifyEnergyTrend,
   ready: true,
   entered: entered,
   workbenchRendered: Boolean(document.querySelector('.workbench-grid')),

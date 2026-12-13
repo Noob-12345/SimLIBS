@@ -15,6 +15,8 @@ RLock + Condition，home()/脚本在后台线程执行，可被 stop() 中断。
 
 from __future__ import annotations
 
+from functools import wraps
+
 import json
 import math
 import os
@@ -48,6 +50,9 @@ DEFAULT_TRAVEL_LIMITS = {
 
 # 默认最大单侧探测距离（mm）：与实测 45 mm 导轨匹配，范围 5~200。
 DEFAULT_MAX_SEEK_MM = 45.0
+
+
+_BRIDGE_RESET = '位移平台桥接已重置，请重新连接初始化'
 
 
 class StageError(RuntimeError):
@@ -104,6 +109,7 @@ class Bridge9030Client:
 
     def __init__(self, exe_path=None, request_timeout=30.0):
         self.exe_path = Path(exe_path) if exe_path else _DEFAULT_EXE
+        self.generation = 0
         self.request_timeout = request_timeout
         self._proc = None
         self._start_lock = threading.Lock()
@@ -135,7 +141,7 @@ class Bridge9030Client:
                 )
             except OSError as exc:
                 raise StageError(f'拉起桥接进程失败：{exc}') from exc
-            self._reader = threading.Thread(target=self._read_loop, daemon=True)
+            self._reader = threading.Thread(target=self._read_loop, args=(self._proc,), daemon=True)
             self._reader.start()
 
     def _reap_locked(self):
@@ -143,6 +149,7 @@ class Bridge9030Client:
         self._proc = None
         if proc is None:
             return
+        self.generation += 1
         try:
             if proc.poll() is None:
                 proc.kill()
@@ -156,15 +163,13 @@ class Bridge9030Client:
             except Exception:
                 pass
 
-    def _reap(self):
+    def _reap(self, expected=None):
         """线程安全的进程回收封装（持 _start_lock 调 _reap_locked）。"""
         with self._start_lock:
-            self._reap_locked()
+            if expected is None or self._proc is expected:
+                self._reap_locked()
 
-    def _read_loop(self):
-        proc = self._proc
-        if proc is None:
-            return
+    def _read_loop(self, proc):
         for raw in iter(proc.stdout.readline, b''):
             line = raw.decode('utf-8', 'replace').strip()
             if not line:
@@ -182,7 +187,13 @@ class Bridge9030Client:
     # ---- JSON-Lines 请求 ----
 
     def _request(self, cmd, args=None, timeout=None):
-        self.start()
+        if cmd in ('init', 'ping'):
+            self.start()
+        proc = self._proc
+        if proc is None or proc.poll() is not None:
+            if proc is not None:
+                self._reap(proc)
+            raise StageError(_BRIDGE_RESET)
         req_id = uuid.uuid4().hex[:12]
         holder = {'event': threading.Event(), 'response': None}
         with self._pending_lock:
@@ -190,17 +201,17 @@ class Bridge9030Client:
         payload = {'id': req_id, 'cmd': cmd, 'args': args or {}}
         try:
             with self._write_lock:
-                self._proc.stdin.write((json.dumps(payload, ensure_ascii=False) + chr(10)).encode('utf-8'))
-                self._proc.stdin.flush()
+                proc.stdin.write((json.dumps(payload, ensure_ascii=False) + chr(10)).encode('utf-8'))
+                proc.stdin.flush()
         except (BrokenPipeError, OSError, ValueError) as exc:
             with self._pending_lock:
                 self._pending.pop(req_id, None)
-            self._reap()
+            self._reap(proc)
             raise StageError(f'桥接进程写入失败：{exc}') from exc
         if not holder['event'].wait(timeout if timeout is not None else self.request_timeout):
             with self._pending_lock:
                 self._pending.pop(req_id, None)
-            self._reap()
+            self._reap(proc)
             raise StageError(f'桥接进程无响应（{cmd}），请检查 9030 控制卡状态')
         resp = holder['response'] or {}
         if not resp.get('ok'):
@@ -382,6 +393,14 @@ class MockStageClient:
             self._animator = threading.Thread(target=self._animate, daemon=True)
             self._animator.start()
 
+    def _require_initialized(self):
+        if not self._initialized:
+            raise StageError('平台未初始化，请先初始化')
+
+    def _halt_axes(self):
+        self._x_target, self._y_target = self._x_pos, self._y_pos
+        self._x_state = self._y_state = 0
+
     def _set_target(self, axis, pos):
         if axis == 'x':
             self._x_target = float(pos)
@@ -397,6 +416,8 @@ class MockStageClient:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self._cv:
+                if self._script_stop.is_set():
+                    return True
                 state = self._x_state if axis == 'x' else self._y_state
                 pos = self._x_pos if axis == 'x' else self._y_pos
                 tgt = self._x_target if axis == 'x' else self._y_target
@@ -420,11 +441,13 @@ class MockStageClient:
         if axis not in ('x', 'y'):
             raise StageError('axis 必须为 x 或 y')
         with self._lock:
+            self._require_initialized()
             self._set_target(axis, pos)
 
     def move_xy(self, x, y):
         """双轴同时定位：与桥接 MoveXY 一致，两个目标同时下发（非阻塞）。"""
         with self._lock:
+            self._require_initialized()
             self._set_target('x', x)
             self._set_target('y', y)
 
@@ -432,8 +455,12 @@ class MockStageClient:
         with self._lock:
             self._script_stop.set()
             self._cal_stop.set()
-            self._x_target, self._y_target = self._x_pos, self._y_pos
-            self._x_state = self._y_state = 0
+            self._halt_axes()
+            workers = (self._script_thread, self._cal_thread, self._home_thread)
+        deadline = time.monotonic() + 1.0
+        for worker in workers:
+            if worker and worker is not threading.current_thread():
+                worker.join(max(0, deadline - time.monotonic()))
 
     def exit(self):
         self.stop()
@@ -450,7 +477,13 @@ class MockStageClient:
             raise StageError('axis 必须为 x、y 或 both')
         names = ('x',) if axis == 'x' else (('y',) if axis == 'y' else ('x', 'y'))
         with self._lock:
-            self._homing = True
+            self._require_initialized()
+            if self._homing:
+                raise StageError('回零正在执行，请稍候再试')
+        self.stop()
+        with self._lock:
+            if self._script_running or self._calibrating:
+                raise StageError('旧任务尚未停止，请稍后重试')
             self._script_stop.clear()
             self._home_done = {name: False for name in names}
             self._homing = True
@@ -466,7 +499,7 @@ class MockStageClient:
                         self._home_done[name] = True
                 with self._lock:
                     # 双轴均回零完成才标记 home_completed（单轴/被中断不标记）
-                    if names == ['x', 'y']:
+                    if axis == 'both' and not self._script_stop.is_set():
                         self._homing = False
                         self._home_completed = True
             finally:
@@ -518,6 +551,7 @@ class MockStageClient:
         if axis not in ('x', 'y'):
             raise StageError('axis 必须为 x 或 y')
         with self._lock:
+            self._require_initialized()
             if axis == 'x':
                 self._x_pos, self._x_target, self._x_state = 0.0, 0.0, 0
             else:
@@ -538,12 +572,17 @@ class MockStageClient:
         if not lines:
             raise StageError('脚本不能为空')
         with self._lock:
+            self._require_initialized()
             if self._script_running:
                 raise StageError('程序正在执行，请先终止程序后再执行')
+            if self._homing or self._calibrating:
+                raise StageError('平台正在回零或标定，请稍后执行')
+            self._halt_axes()
             self._script_error = None
             steps = self._parse_steps(list(lines))
             if self._script_error:
                 raise StageError(self._script_error)
+            self._validate_steps(steps)
             self._script_running = True
             self._script_stop.clear()
             self._script_steps = steps
@@ -589,6 +628,21 @@ class MockStageClient:
                 self._script_error = '脚本指令格式错误'
                 return []
         return steps
+
+    def _validate_steps(self, steps):
+        if not self._soft_limits['enabled']:
+            return
+        pos = {'x': self._x_pos, 'y': self._y_pos}
+        for step in steps:
+            if 'home' in step:
+                pos[step['home']] = 0.0
+                continue
+            axis = step['axis']
+            target = step.get('target', pos[axis] + step.get('delta', 0))
+            lo, hi = self._soft_limits[axis + '_min'], self._soft_limits[axis + '_max']
+            if hi is not None and not lo <= target <= hi:
+                raise StageError(f'{axis.upper()} 轴目标 {target:.3f} mm 超出标定行程 [{lo}, {hi}] mm')
+            pos[axis] = target
 
     def _run_script(self):
         interrupted = False
@@ -639,6 +693,8 @@ class MockStageClient:
             if (not self._script_paused or not self._script_steps
                     or self._resume_index >= len(self._script_steps)):
                 raise StageError('当前没有可继续运行的已中断程序')
+            self._validate_steps(self._script_steps[self._resume_index:])
+            self._script_error = None
             self._script_paused = False
             self._script_running = True
             self._script_stop.clear()
@@ -758,6 +814,7 @@ class MockStageClient:
                 'soft_limit_tripped': self._soft_tripped,
                 'soft_limit_message': self._soft_msg,
                 'script_running': self._script_running,
+                'script_error': self._script_error,
                 'script_paused': self._script_paused,
                 'script_step': self._resume_index,
                 'script_total': len(self._script_steps),
@@ -805,6 +862,20 @@ class _SnapshotQueue:
 CLOSE_SENTINEL = object()   # SSE 关闭哨兵（server.py 复用同一对象）
 
 
+def _stage_operation(method):
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        with self._lock:
+            self._op_seq += 1
+            self._sync_bridge_state()
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            with self._lock:
+                self._sync_bridge_state()
+    return run
+
+
 class StageManager:
     """位移平台管理器：server.py 实例化为进程级单例 STAGE_MANAGER。
 
@@ -829,9 +900,9 @@ class StageManager:
         self._dll_path = None
         self._last_error = None
         self._travel_limits = dict(DEFAULT_TRAVEL_LIMITS)
-        self._require_home = False
+        self._op_seq = 0
+        self._client_generation = getattr(self._client, 'generation', 0)
         self._user_exited = False
-        self._home_seq = 0
         self._auto_init_attempted = False
         self._load_params()
 
@@ -929,9 +1000,7 @@ class StageManager:
         if not tripped:
             return
         try:
-            client.stop()
-            with self._lock:
-                self._require_home = True
+            self.stop()
         except StageError:
             pass
         with self._lock:
@@ -946,6 +1015,7 @@ class StageManager:
         再按默认顺序解析 resolve_dll_dir。
         """
         with self._lock:
+            self._sync_bridge_state()
             if self._initialized:
                 if mock is not None and bool(mock) != self._mock:
                     raise StageError('初始化后不能再切换驱动后端，请先退出')
@@ -965,6 +1035,7 @@ class StageManager:
                 self._client.close()
                 raise
             self._last_error = None
+            self._client_generation = getattr(self._client, 'generation', 0)
             self._initialized = True
             self._user_exited = False
             self._auto_init_attempted = False
@@ -973,6 +1044,7 @@ class StageManager:
             self._start_polling()
             return self.read_status()
 
+    @_stage_operation
     def exit(self):
         """停机：停轮询 -> exit 停机释放控制卡 -> close() 回收桥接进程句柄。"""
         with self._lock:
@@ -1057,6 +1129,7 @@ class StageManager:
     def ping(self):
         return self._client.ping()
 
+    @_stage_operation
     def move(self, axis, pos):
         if axis not in ('x', 'y'):
             raise StageError('axis 必须为 x 或 y')
@@ -1067,6 +1140,7 @@ class StageManager:
             cur=(cur[0] if axis == 'x' else cur[1]) if cur else None)
         self._client.move(axis, float(pos))
 
+    @_stage_operation
     def move_xy(self, x, y):
         """双轴同时定位：一次请求同时下发 X、Y 目标。"""
         self._require_initialized()
@@ -1075,64 +1149,31 @@ class StageManager:
         self._assert_axis_within_limits('y', float(y), cur=(cur[1] if cur else None))
         self._client.move_xy(float(x), float(y))
 
+    @_stage_operation
     def stop(self):
         # 未初始化时静默返回（no-op）；已初始化时立即下发，不被 home/脚本阻塞
         if not self._initialized:
             return
         self._client.stop()
-        # 停机后执行程序需先双轴回零：防止从中断点直接跑新程序造成坐标错位
-        with self._lock:
-            self._require_home = True
-            # 作废在途回零回调（序号递增），防止 stop 后旧回调解锁
-            self._home_seq += 1
 
+    @_stage_operation
     def home(self, axis):
         self._require_initialized()
-        with self._lock:
-            # 序号递增 + 捕获本次请求的客户端：换 client/stop 后旧回调作废
-            self._home_seq += 1
-            seq = self._home_seq
-            client = self._client
-        result = client.home(axis)
-        # 桥接回零失败（如「回零正在执行」）不解锁门禁
+        result = self._client.home(axis)
         if isinstance(result, str) and result:
             raise StageError(result)
-        thread = getattr(client, '_home_thread', None)
-        if thread is not None and thread.is_alive():
-            # 后台回零（mock）：线程结束后确认双轴均完成才解锁
-            def _clear_after_home():
-                thread.join(timeout=10.0)
-                with self._lock:
-                    home_done = dict(getattr(client, '_home_done', {}) or {})
-                self._finish_home(seq, axis, home_done.get('x') and home_done.get('y'))
 
-            threading.Thread(target=_clear_after_home, daemon=True).start()
-        else:
-            # 桥接非阻塞回零：轮询显式 homing/home_completed 直到真正完成
-            def _poll_after_home():
-                deadline = time.monotonic() + 30.0
-                completed = False
-                while time.monotonic() < deadline:
-                    try:
-                        status = client.read_status() or {}
-                    except StageError:
-                        break
-                    if not status.get('homing'):
-                        completed = bool(status.get('home_completed'))
-                        break
-                    time.sleep(0.05)
-                self._finish_home(seq, axis, completed)
-
-            threading.Thread(target=_poll_after_home, daemon=True).start()
-
-    def _finish_home(self, seq, axis, completed):
-        """回零真正完成后才解锁；仅双轴回零解锁；序号防旧回零完成误解锁。"""
+    @property
+    def op_seq(self):
         with self._lock:
-            if self._home_seq != seq:
-                return
-            if axis == 'both' and completed:
-                self._require_home = False
+            return self._op_seq
 
+    @property
+    def operation_lock(self):
+        """供协调器原子地采样停止序号、核对序号并下发归零。"""
+        return self._lock
+
+    @_stage_operation
     def zero(self, axis):
         if axis not in ('x', 'y'):
             raise StageError('axis 必须为 x 或 y')
@@ -1167,6 +1208,7 @@ class StageManager:
         self._require_initialized()
         self._client.set_limits(enabled)
 
+    @_stage_operation
     def exec(self, lines):
         if isinstance(lines, str):
             raw = lines.split(chr(10))
@@ -1183,16 +1225,13 @@ class StageManager:
         if not lines:
             raise StageError('脚本不能为空')
         self._require_initialized()
-        with self._lock:
-            require_home = self._require_home
-        if require_home:
-            raise StageError('程序已停止，请先双轴回零，再执行程序')
         self._validate_script_within_limits(lines)
         self._client.exec(list(lines))
 
     # exec_script 别名（server.py 与测试可用任一名字）
     exec_script = exec
 
+    @_stage_operation
     def resume_script(self):
         """继续执行上次 stop() 中断的脚本剩余步骤（先做累计越界校验）。"""
         self._require_initialized()
@@ -1207,8 +1246,9 @@ class StageManager:
     def _current_pos(self):
         """读取当前实时位置（读失败返回 None，仅影响报错文案，不影响拦截本身）。"""
         try:
-            data = self._client.read_status()
+            data = self._read_client_status()
         except StageError:
+            self._require_initialized()
             return None
         return (float(data.get('x_pos', 0.0) or 0.0), float(data.get('y_pos', 0.0) or 0.0))
 
@@ -1224,7 +1264,7 @@ class StageManager:
         hi = limits.get(hi_key)
         if hi is None:
             return
-        if pos < lo or pos > float(hi):
+        if not lo <= pos <= float(hi):
             raise StageError(
                 '%s 轴目标 %.3f mm（当前 %.3f mm）超出标定行程 [%.3f, %.3f] mm，已拦截'
                 % (name, pos, cur if cur is not None else float('nan'), lo, float(hi)))
@@ -1238,8 +1278,9 @@ class StageManager:
         if not limits.get('calibrated'):
             return
         try:
-            data = self._client.read_status()
+            data = self._read_client_status()
         except StageError as exc:
+            self._require_initialized()
             raise StageError('无法读取当前实时位置，已拦截程序执行以防超限') from exc
         cur_x = float(data.get('x_pos', 0.0) or 0.0)
         cur_y = float(data.get('y_pos', 0.0) or 0.0)
@@ -1290,6 +1331,7 @@ class StageManager:
             except (ValueError, IndexError):
                 continue   # 格式错误交由 exec 自身的解析校验报错
 
+    @_stage_operation
     def calibrate_limits(self, axes='both', max_seek_mm=DEFAULT_MAX_SEEK_MM):
         """低速行程与限位标定；完成后按轴合并写入并持久化 travel_limits。"""
         if axes not in ('x', 'y', 'both'):
@@ -1308,11 +1350,11 @@ class StageManager:
             # 轮询等待标定结束（桥接后台线程 / Mock 后台线程均在此期间可被 stop() 取消）
             deadline = time.monotonic() + 300.0
             while time.monotonic() < deadline:
-                data = self._client.read_status()
+                data = self._read_client_status()
                 if not data.get('calibrating'):
                     break
                 time.sleep(0.1)
-            data = self._client.read_status()
+            data = self._read_client_status()
             error = data.get('calibration_error')
             if error:
                 raise StageError(str(error))
@@ -1384,9 +1426,33 @@ class StageManager:
         self._sync_soft_limits()
         return self.read_status()
 
+    def _sync_bridge_state(self, data=None):
+        if self._initialized and (
+                getattr(self._client, 'generation', 0) != self._client_generation
+                or (data is not None and data.get('initialized') is False)):
+            self._initialized = False
+            self._auto_init_attempted = True
+            self._last_error = _BRIDGE_RESET
+
     def _require_initialized(self):
-        if not self._initialized:
-            raise StageError('平台未初始化，请先初始化')
+        with self._lock:
+            self._sync_bridge_state()
+            if not self._initialized:
+                if self._last_error == _BRIDGE_RESET:
+                    raise StageError(_BRIDGE_RESET)
+                raise StageError('平台未初始化，请先初始化')
+
+    def _read_client_status(self):
+        self._require_initialized()
+        try:
+            data = self._client.read_status() or {}
+        except StageError:
+            self._require_initialized()
+            raise
+        with self._lock:
+            self._sync_bridge_state(data)
+            self._require_initialized()
+        return data
 
     def read_status(self):
         """返回完整状态快照。未初始化时绝不调用 client.read_status()
@@ -1403,9 +1469,11 @@ class StageManager:
         data = {}
         if initialized:
             try:
-                data = self._client.read_status() or {}
+                data = self._read_client_status()
             except StageError as exc:
                 with self._lock:
+                    if not self._initialized:
+                        return self._empty_status()
                     self._last_error = str(exc)
                 data = {}
                 last_error = str(exc)
@@ -1414,6 +1482,7 @@ class StageManager:
             'driver': driver,
             'x_pos': data.get('x_pos', 0.0),
             'y_pos': data.get('y_pos', 0.0),
+            'status_error': not bool(data),
             'x_state': data.get('x_state', 0),
             'y_state': data.get('y_state', 0),
             'io_bits': data.get('io_bits', [0, 0, 0, 0, 0, 0]),
@@ -1421,13 +1490,14 @@ class StageManager:
             'soft_limit_tripped': bool(data.get('soft_limit_tripped', False)),
             'soft_limit_message': data.get('soft_limit_message') or '',
             'script_running': data.get('script_running', False),
+            'script_error': data.get('script_error'),
             'script_paused': data.get('script_paused', False),
             'script_step': data.get('script_step', 0),
             'script_total': data.get('script_total', 0),
             'homing': bool(data.get('homing', False)),
             'home_completed': bool(data.get('home_completed', False)),
             'home_error': data.get('home_error') or '',
-            'require_home': self._require_home,
+            'require_home': False,
             'limits_enabled': data.get('limits_enabled', True),
             'params': params,
             'dll_path': dll_path,
@@ -1458,13 +1528,14 @@ class StageManager:
             'soft_limit_tripped': False,
             'soft_limit_message': '',
             'script_running': False,
+            'script_error': None,
             'script_paused': False,
             'script_step': 0,
             'script_total': 0,
             'homing': False,
             'home_completed': False,
             'home_error': '',
-            'require_home': self._require_home,
+            'require_home': False,
             'limits_enabled': True,
             'params': params,
             'dll_path': dll_path,
@@ -1506,6 +1577,7 @@ class StageManager:
         一次失败后不再反复重试（force_retry=True 才重试）。
         """
         with self._lock:
+            self._sync_bridge_state()
             if self._initialized:
                 return True
             if self._mock:

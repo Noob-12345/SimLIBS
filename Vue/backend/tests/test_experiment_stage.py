@@ -265,7 +265,9 @@ class StageManagerMockTests(unittest.TestCase):
     def _mock_mgr(self):
         td = tempfile.mkdtemp()
         self.addCleanup(self._cleanup_dir, td)
-        return StageManager(mock=True, data_dir=td)
+        mgr = StageManager(mock=True, data_dir=td)
+        self.addCleanup(mgr.shutdown)
+        return mgr
 
     @staticmethod
     def _cleanup_dir(path):
@@ -852,97 +854,30 @@ class StageManagerMockTests(unittest.TestCase):
             mgr.exec(['G,30,2,1'])
         self.assertIn('超出标定行程', str(ctx.exception))
 
-    # ---- 停止后执行门禁：必须双轴回零完成才解锁执行程序 ----
-
-    @staticmethod
-    def _wait_require_home_clear(mgr, timeout=10.0):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if not mgr.read_status()['require_home']:
-                return True
-            time.sleep(0.02)
-        return False
-
-    def test_exec_blocked_until_dual_axis_home_after_stop(self):
-        """中途 stop 正在运行的程序后，exec 被拦截直到双轴回零完成。"""
+    def test_stop_then_exec_from_current_position(self):
         mgr = self._mock_mgr()
         mgr.init()
-        mgr.set_params(x_speed=20, y_speed=20, x_acc=100, y_acc=100)
-        mgr.exec(['G,20,2,4'])
-        time.sleep(0.4)
-        self.assertTrue(mgr.read_status()['script_running'])
+        mgr.exec(['X,20'])
         mgr.stop()
-        self.assertTrue(_wait_script_paused(mgr))
-        status = mgr.read_status()
-        self.assertTrue(status['require_home'])
-        with self.assertRaises(StageError) as ctx:
-            mgr.exec(['X,1'])
-        self.assertIn('请先双轴回零', str(ctx.exception))
-        # 拦截发生在任何运动下发之前：脚本未启动
-        self.assertFalse(mgr.read_status()['script_running'])
-        mgr.home('both')
-        self.assertTrue(_wait_status(mgr, 'x_pos', 0.0))
-        self.assertTrue(_wait_status(mgr, 'y_pos', 0.0))
-        self.assertTrue(self._wait_require_home_clear(mgr))
+        self.assertFalse(mgr.read_status()['require_home'])
+        with self.assertRaisesRegex(StageError, '超出标定行程'):
+            mgr.exec(['XI,41'])
         mgr.exec(['X,1'])
         self.assertTrue(_wait_script_done(mgr))
+        self.assertAlmostEqual(mgr.read_status()['x_pos'], 1)
 
-    def test_single_axis_home_does_not_unlock_exec(self):
-        """单轴回零完成后仍拦截执行程序（只有双轴回零解锁）。"""
+    def test_exec_settles_manual_motion_and_home_preempts_script(self):
         mgr = self._mock_mgr()
         mgr.init()
-        mgr.set_params(x_speed=20, y_speed=20, x_acc=100, y_acc=100)
-        mgr.set_params(x_speed=20, y_speed=20, x_acc=100, y_acc=100)
-        mgr.exec(['G,20,2,4'])
-        time.sleep(0.4)
-        mgr.stop()
-        self.assertTrue(_wait_script_paused(mgr))
-        mgr.home('x')
-        self.assertTrue(_wait_status(mgr, 'x_pos', 0.0))
-        status = mgr.read_status()
-        self.assertTrue(status['require_home'])
-        with self.assertRaises(StageError):
-            mgr.exec(['X,1'])
-
-    def test_home_interrupted_by_stop_keeps_exec_blocked(self):
-        """回零被 stop 中断（未完成）不解锁；刚发送回零指令也不解锁。"""
-        mgr = self._mock_mgr()
-        mgr.init()
-        mgr.set_params(x_speed=20, y_speed=20, x_acc=100, y_acc=100)
-        mgr.set_params(x_speed=20, y_speed=20, x_acc=100, y_acc=100)
-        mgr.exec(['G,20,2,4'])
-        time.sleep(0.4)
-        mgr.stop()
-        self.assertTrue(_wait_script_paused(mgr))
+        mgr.move_xy(30, 30)
+        mgr.exec(['X,20'])
+        st = mgr.read_status()
+        self.assertEqual(st['y_state'], 0)
+        self.assertTrue(st['script_running'])
         mgr.home('both')
-        # 刚发送回零指令：尚未完成，执行仍被拦截
-        status = mgr.read_status()
-        self.assertTrue(status['require_home'])
-        mgr.stop()   # 立即中断回零
-        time.sleep(0.3)
-        status = mgr.read_status()
-        self.assertTrue(status['require_home'])
-        with self.assertRaises(StageError):
-            mgr.exec(['X,1'])
-
-    def test_exec_over_limit_still_rejected_after_home_unlock(self):
-        """解锁后软限位拦截仍然生效（全脚本越界拒绝，无运动下发）。"""
-        mgr = self._mock_mgr()
-        mgr.init()
-        mgr.calibrate_limits()
-        mgr.set_params(x_speed=20, y_speed=20, x_acc=100, y_acc=100)
-        mgr.exec(['G,10,2,1'])
-        time.sleep(0.3)
-        mgr.stop()
-        self.assertTrue(_wait_script_paused(mgr))
-        mgr.home('both')
-        self.assertTrue(_wait_status(mgr, 'x_pos', 0.0))
-        self.assertTrue(_wait_status(mgr, 'y_pos', 0.0))
-        self.assertTrue(self._wait_require_home_clear(mgr))
-        with self.assertRaises(StageError) as ctx:
-            mgr.exec(['X,60'])
-        self.assertIn('超出标定行程', str(ctx.exception))
         self.assertFalse(mgr.read_status()['script_running'])
+        self.assertTrue(_wait_status(mgr, 'home_completed', True))
+        self.assertEqual((mgr.read_status()['x_pos'], mgr.read_status()['y_pos']), (0, 0))
 
     def test_resume_allowed_after_stop_without_home(self):
         """继续运行恢复原程序：stop 后无需回零即可 resume（保留原有校验）。"""
@@ -979,179 +914,28 @@ class StageManagerMockTests(unittest.TestCase):
 
 
 
-class _FakeAsyncHomeClient:
-    """模拟 9030 桥接：非阻塞 home（立即返回），status 显式 homing/home_completed。"""
-
-    def __init__(self, homing_calls=3, completed=True):
-        self._homing_calls = homing_calls
-        self._completed = completed
-        self._calls = 0
-        self.home_calls = []
-
-    def init(self):
-        pass
-
-    def connect(self):
-        pass
-
-    def close(self):
-        pass
-
-    def exit(self):
-        pass
-
-    def stop(self):
-        pass
-
-    def home(self, axis):
-        # 非阻塞：立即返回（与真实 TurntableController.Home 一致）
-        self.home_calls.append(axis)
-        return {"axis": axis}
-
-    def set_params(self, **kwargs):
-        pass
-
-    def set_soft_limits(self, *args, **kwargs):
-        pass
-
-    def start_status_stream(self):
-        pass
-
-    def read_status(self):
-        self._calls += 1
-        homing = self._calls <= self._homing_calls
-        return {"homing": homing, "home_completed": (not homing and self._completed)}
-
-
-class StageManagerAsyncHomeTests(unittest.TestCase):
-    """非阻塞桥接回零门禁：刚发指令/单轴/取消/失败/旧回零完成不误解锁，仅双轴真正完成解锁。"""
-
-    def _mgr(self, fake):
-        # mock=True 避免构造真实桥接进程，随后注入模拟异步客户端
-        mgr = StageManager(mock=True)
-        mgr._client = fake
+class StageBridgeResetTests(unittest.TestCase):
+    def test_reap_invalidates_actions_before_next_poll(self):
+        mgr = StageManager()
+        client = mgr._client
+        self.addCleanup(client.close)
+        client.ping()
         mgr._initialized = True
-        return mgr
+        mgr._client_generation = client.generation
+        client._reap()
+        with self.assertRaisesRegex(StageError, '桥接已重置'):
+            mgr.home('both')
+        self.assertFalse(mgr.read_status()['initialized'])
+        self.assertIsNone(client._proc)
 
-    @staticmethod
-    def _wait_require_home_clear(mgr, timeout=5.0):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if not mgr.read_status()["require_home"]:
-                return True
-            time.sleep(0.02)
-        return False
+    def test_uninitialized_status_invalidates_connection(self):
+        mgr = StageManager(mock=True)
+        mgr._initialized = True
+        self.assertFalse(mgr.read_status()['initialized'])
+        with self.assertRaisesRegex(StageError, '桥接已重置'):
+            mgr.exec(['X,1'])
 
-    def test_async_home_both_clears_only_after_completion(self):
-        # Event 显式切换完成状态，避免计数式非确定性（后台轮询与显式读取共享计数会提前消耗读数）
-        allow = threading.Event()
 
-        class _EventHomeClient(_FakeAsyncHomeClient):
-            def read_status(self):
-                homing = not allow.is_set()
-                return {"homing": homing, "home_completed": (not homing and self._completed)}
-
-        fake = _EventHomeClient(completed=True)
-        mgr = self._mgr(fake)
-        mgr.stop()
-        self.assertTrue(mgr.read_status()["require_home"])
-        mgr.home("both")
-        # 刚发指令：homing=True 且门禁保持（Event 未置位，不依赖 sleep 计时）
-        st = mgr.read_status()
-        self.assertTrue(st["homing"])
-        self.assertTrue(st["require_home"])
-        time.sleep(0.1)
-        self.assertTrue(mgr.read_status()["require_home"])
-        # 显式允许回零完成后才解锁
-        allow.set()
-        self.assertTrue(self._wait_require_home_clear(mgr))
-        self.assertFalse(mgr.read_status()["require_home"])
-        self.assertEqual(fake.home_calls, ["both"])
-
-    def test_async_home_single_axis_never_clears(self):
-        fake = _FakeAsyncHomeClient(homing_calls=2, completed=True)
-        mgr = self._mgr(fake)
-        mgr.stop()
-        mgr.home("x")
-        time.sleep(0.3)
-        self.assertTrue(mgr.read_status()["require_home"])
-
-    def test_async_home_cancelled_never_clears(self):
-        # 回零被取消：homing 清除但 home_completed=False
-        fake = _FakeAsyncHomeClient(homing_calls=2, completed=False)
-        mgr = self._mgr(fake)
-        mgr.stop()
-        mgr.home("both")
-        time.sleep(0.4)
-        self.assertTrue(mgr.read_status()["require_home"])
-        time.sleep(0.5)
-        self.assertTrue(mgr.read_status()["require_home"])
-
-    def test_async_home_failure_does_not_clear(self):
-        class _ErrHome(_FakeAsyncHomeClient):
-            def home(self, axis):
-                return "回零正在执行，请稍候再试"
-
-        fake = _ErrHome()
-        mgr = self._mgr(fake)
-        mgr.stop()
-        with self.assertRaises(StageError):
-            mgr.home("both")
-        self.assertTrue(mgr.read_status()["require_home"])
-
-    def test_stop_during_home_invalidates_callback(self):
-        fake = _FakeAsyncHomeClient(homing_calls=50, completed=True)
-        mgr = self._mgr(fake)
-        mgr.stop()
-        mgr.home("both")
-        time.sleep(0.1)
-        self.assertTrue(mgr.read_status()["require_home"])
-        # 回零进行中 stop()：序号递增使在途回调作废
-        mgr.stop()
-        time.sleep(0.3)
-        self.assertTrue(mgr.read_status()["require_home"])
-
-    def test_home_failure_allows_retry(self):
-        class _ErrHome(_FakeAsyncHomeClient):
-            def home(self, axis):
-                return "回零正在执行，请稍候再试"
-
-        fake = _ErrHome()
-        mgr = self._mgr(fake)
-        mgr.stop()
-        with self.assertRaises(StageError):
-            mgr.home("both")
-        self.assertTrue(mgr.read_status()["require_home"])
-        # 失败后仍可再次尝试回零（换回正常客户端）
-        fake2 = _FakeAsyncHomeClient(homing_calls=1, completed=True)
-        mgr._client = fake2
-        mgr.home("both")
-        self.assertTrue(self._wait_require_home_clear(mgr))
-    def test_stale_home_completion_does_not_unlock(self):
-        fake = _FakeAsyncHomeClient(homing_calls=1, completed=True)
-        mgr = self._mgr(fake)
-        mgr.stop()
-        mgr.home("both")
-        self.assertTrue(self._wait_require_home_clear(mgr))
-        # 停机后门禁重新带上；旧回零完成回调不得解锁
-        mgr.stop()
-        self.assertTrue(mgr.read_status()["require_home"])
-        stale_seq = mgr._home_seq - 1
-        mgr._finish_home(stale_seq, "both", True)
-        # 旧回零完成回调不得误解锁：门禁保持
-        self.assertTrue(mgr.read_status()["require_home"])
-
-    def test_reconnect_does_not_bypass_gate(self):
-        fake = _FakeAsyncHomeClient(homing_calls=1, completed=True)
-        mgr = self._mgr(fake)
-        mgr.stop()
-        # 未回零时断开并重新连接（exit → init），门禁不得被绕过
-        mgr.exit()
-        mgr.init(mock=True)
-        self.assertTrue(mgr.read_status()["require_home"])
-        # 也不得因重连接而直接解锁：执行仍被拦截
-        with self.assertRaises(StageError):
-            mgr.exec(["X,5"])
 class BridgeCalibrationTests(unittest.TestCase):
     """桥接 EXE 标定协议：calibrate_limits 启动、stop 取消、状态字段完整。"""
 
@@ -1320,8 +1104,6 @@ class ExperimentApiTests(unittest.TestCase):
         self._stage_manager._data_dir = Path(self._stage_tmp.name)
         self._stage_manager._params_path = self._stage_manager._data_dir / 'stage_params.json'
         self.module.STAGE_MANAGER.exit()
-        # 测试隔离：重置停机回零门禁，避免前一个测试的 stop 残留状态污染后续测试
-        self.module.STAGE_MANAGER._require_home = False
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), self.module.Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -1435,15 +1217,6 @@ class ExperimentApiTests(unittest.TestCase):
             if not st['script_running']:
                 break
             time.sleep(0.05)
-        # 停机后执行程序需先双轴回零解锁
-        self._request('POST', '/api/experiment/home', {'axis': 'both'})
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            _, st = self._request('GET', '/api/experiment/status')
-            if not st.get('require_home'):
-                break
-            time.sleep(0.05)
-
         status, body = self._request(
             'POST', '/api/experiment/script/exec', {'text': 'X,1' + chr(10) + 'Y,2'})
         self.assertEqual(status, 200)
@@ -1630,15 +1403,6 @@ class ExperimentApiTests(unittest.TestCase):
             time.sleep(0.05)
         self.module.STAGE_MANAGER._client.zero('x')
         self.module.STAGE_MANAGER._client.zero('y')
-        # 停机后需先双轴回零解锁执行，再验证软限位拦截
-        self._request('POST', '/api/experiment/home', {'axis': 'both'})
-        # 等待双轴回零完成解锁后再验证软限位拦截
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            _, st = self._request('GET', '/api/experiment/status')
-            if not st.get('require_home'):
-                break
-            time.sleep(0.05)
         status, body = self._request('POST', '/api/experiment/script/exec', {'lines': ['X,60']})
         self.assertEqual(status, 400)
         self.assertIn('超出标定行程', body['error']['message'])

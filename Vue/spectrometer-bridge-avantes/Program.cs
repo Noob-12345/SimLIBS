@@ -140,7 +140,7 @@ namespace SimLIBS.AvantesBridge
             public string SerialNumber = "";
             public string UserName = "";
             public bool Measuring = false;
-            public byte TriggerSource = 0;          // 0=外部触发, 1=内部(软件触发)
+            public byte TriggerSource = (byte)TriggerSourceSdk.External; // internal 参数对应 SDK 同步源
             public string TriggerEdge = "rising";  // rising / falling
             public double[] LastScopeData;        // 最近一次采集的 scope 缓存（read_latest 用）
             public uint LastTimeLabel;
@@ -293,16 +293,9 @@ internal string HandleLine(string line)
         internal string StartScan(string line)
         {
             if (Handle < 0) return "{\"error\":\"未连接，请先 connect\"}";
-            string triggerSourceRaw = ReadJsonValue(line, "trigger_source") ?? "";
-            if (triggerSourceRaw == "internal") TriggerSource = 1;
-            else if (triggerSourceRaw == "external") TriggerSource = 0;
-            // 触发边沿仅在请求显式给出时临时采用；参数校验失败不得污染会话状态
-            string savedEdge = TriggerEdge;
-            string requestedEdge = ReadJsonValue(line, "trigger_edge") ?? TriggerEdge;
-            TriggerEdge = requestedEdge;
             string error;
             var cfg = BuildConfig(line, out error);
-            if (cfg == null) { TriggerEdge = savedEdge; return "{\"error\":\"" + JsonEscape(error) + "\"}"; }
+            if (cfg == null) return "{\"error\":\"" + JsonEscape(error) + "\"}";
             IntPtr pCfg = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(MeasConfigType)));
             try
             {
@@ -338,14 +331,15 @@ internal string HandleLine(string line)
         /// SDK 不表达上升/下降沿：仅接受 trigger_edge=rising（映射为 EDGE 默认边沿触发），
         /// falling 显式拒绝（不支持），其他值报错 —— 绝不静默忽略。
         /// </summary>
-        internal MeasConfigType? BuildConfig(string line, out string error)
+        internal MeasConfigType? BuildConfig(string line, out string error, bool dark = false)
         {
             error = null;
             double integrationTime = ParseDouble(ReadJsonValue(line, "integration_time_ms"), 1.05);
             string averagesRaw = ReadJsonValue(line, "averages") ?? "1";
             uint averages = ParseUint(averagesRaw, 1);
-            string triggerMode = ReadJsonValue(line, "trigger_mode") ?? "software";
-            string triggerEdge = TriggerEdge;
+            string triggerMode = dark ? "software" : (ReadJsonValue(line, "trigger_mode") ?? "software");
+            string triggerSource = dark ? "internal" : ReadJsonValue(line, "trigger_source");
+            string triggerEdge = ReadJsonValue(line, "trigger_edge") ?? TriggerEdge;
             double delayUs = ParseDouble(ReadJsonValue(line, "delay_us"), 0);
 
             if (string.IsNullOrEmpty(triggerMode) || (triggerMode != "software" && triggerMode != "hardware"))
@@ -384,7 +378,14 @@ internal string HandleLine(string line)
             }
             uint delayTicks = (uint)delayTicksD;
             byte triggerModeSdk = triggerMode == "hardware" ? (byte)1 : (byte)0;
-            byte triggerSourceSdk = TriggerSource;
+            byte triggerSourceSdk = triggerMode == "hardware" ? (byte)TriggerSourceSdk.External : TriggerSource;
+            if (triggerSource == "internal") triggerSourceSdk = (byte)TriggerSourceSdk.Synchronized;
+            else if (triggerSource == "external") triggerSourceSdk = (byte)TriggerSourceSdk.External;
+            else if (triggerSource != null)
+            {
+                error = "trigger_source 必须为 external 或 internal";
+                return null;
+            }
             return new MeasConfigType
             {
                 m_StartPixel = 0,
@@ -412,9 +413,8 @@ internal string HandleLine(string line)
         internal string CaptureDark(string line)
         {
             if (Handle < 0) return "{\"error\":\"未连接，请先 connect\"}";
-            string darkLine = line + ",\"trigger_mode\":\"software\",\"trigger_source\":\"internal\"";
             string error;
-            var cfg = BuildConfig(darkLine, out error);
+            var cfg = BuildConfig(line, out error, true);
             if (cfg == null) return "{\"error\":\"暗谱采集参数非法：" + JsonEscape(error) + "\"}";
             IntPtr pCfg = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(MeasConfigType)));
             try
@@ -453,13 +453,12 @@ internal string HandleLine(string line)
             if (Handle < 0) return "{\"error\":\"未连接，请先 connect\"}";
             string source = ReadJsonValue(line, "trigger_source") ?? "external";
             string edge = ReadJsonValue(line, "trigger_edge") ?? TriggerEdge;
-            if (source == "internal") TriggerSource = 1;
-            else if (source == "external") TriggerSource = 0;
-            else return "{\"error\":\"trigger_source 必须为 external 或 internal\"}";
+            if (source != "internal" && source != "external") return "{\"error\":\"trigger_source 必须为 external 或 internal\"}";
             if (edge != "rising")
             {
                 return "{\"error\":\"不支持的 trigger_edge：" + JsonEscape(edge) + "（SDK 仅 EDGE/LEVEL，falling 无法选择）\"}";
             }
+            TriggerSource = source == "internal" ? (byte)TriggerSourceSdk.Synchronized : (byte)TriggerSourceSdk.External;
             TriggerEdge = edge;
             return "{\"trigger_source\":\"" + (TriggerSource == 1 ? "internal" : "external") + "\",\"trigger_edge\":\"" + TriggerEdge + "\"}";
         }

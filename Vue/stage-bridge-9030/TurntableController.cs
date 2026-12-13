@@ -3,6 +3,7 @@
 // YI 指令读取 Y 轴（修正原代码读 X 轴的笔误），脚本/回零线程可被 Stop() 抢占取消。
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 
 namespace SimLIBS.StageBridge
@@ -12,6 +13,8 @@ namespace SimLIBS.StageBridge
         /// <summary>平台移动 1mm 对应的脉冲数（原 _k = 10000）</summary>
         private const int PULSES_PER_MM = 10000;
 
+        // 可从状态锁进入 DLL 锁。持 DLL 锁期间绝不获取状态锁、等待线程或休眠。
+        private readonly object _dllLock = new object();
         private readonly object _lock = new object();
 
         /// <summary>控制卡的编号</summary>
@@ -19,7 +22,7 @@ namespace SimLIBS.StageBridge
 
         /// <summary>工作模式，1 表示开环脉冲</summary>
 
-        private bool _initialized = false;
+        private volatile bool _initialized = false;
         private bool _limitsEnabled = true;
 
         // ---- 用户最近一次设置的速度/加速度（回零与标定结束后恢复） ----
@@ -60,6 +63,7 @@ namespace SimLIBS.StageBridge
         private CancellationTokenSource _scriptCts;
         private volatile bool _scriptRunning;
         private volatile bool _scriptPaused;
+        private volatile string _scriptError;
 
         /// <summary>当前脚本展开后的绝对坐标步骤（续跑断点即 _resumeIndex）。</summary>
         private readonly List<ScriptStep> _scriptSteps = new List<ScriptStep>();
@@ -113,51 +117,48 @@ namespace SimLIBS.StageBridge
         /// <summary>读取轴的位置（毫米）</summary>
         public float ReadAxisPos(ushort axis)
         {
-            return ToMm(Native9030.ReadAxisPos_9030(_board_NO, axis));
+            lock (_dllLock) return ToMm(Native9030.ReadAxisPos_9030(_board_NO, axis));
         }
 
         /// <summary>读取轴的状态</summary>
         public short ReadAxisState(ushort axis)
         {
-            return Native9030.ReadAxisState_9030(_board_NO, axis);
+            lock (_dllLock) return Native9030.ReadAxisState_9030(_board_NO, axis);
         }
 
         /// <summary>读取IO口状态（索引 1-32）</summary>
         public short ReadIOBit(short ioIndex)
         {
-            return Native9030.ReadIOBit_9030(_board_NO, ioIndex);
+            lock (_dllLock) return Native9030.ReadIOBit_9030(_board_NO, ioIndex);
         }
 
         /// <summary>设置轴的加速度（mm/s2）</summary>
         private short SetAxisAcc(ushort axis, float acceleration)
         {
-            return Native9030.SetAxisAcc_9030(_board_NO, axis, ToPulses(acceleration));
+            lock (_dllLock) return Native9030.SetAxisAcc_9030(_board_NO, axis, ToPulses(acceleration));
         }
 
         /// <summary>减速度（mm/s2）</summary>
         private short SetAxisDec(ushort axis, float acceleration)
         {
-            return Native9030.SetAxisDec_9030(_board_NO, axis, ToPulses(acceleration));
+            lock (_dllLock) return Native9030.SetAxisDec_9030(_board_NO, axis, ToPulses(acceleration));
         }
 
         /// <summary>stop 指令的减速度（mm/s2）</summary>
         private short SetAxisStopDec(ushort axis, float acceleration)
         {
-            return Native9030.SetAxisStopDec_9030(_board_NO, axis, ToPulses(acceleration));
+            lock (_dllLock) return Native9030.SetAxisStopDec_9030(_board_NO, axis, ToPulses(acceleration));
         }
 
         /// <summary>设置轴的速度（mm/s）</summary>
         private short SetAxisVel(ushort axis, float velocity)
         {
-            return Native9030.SetAxisVel_9030(_board_NO, axis, ToPulses(velocity));
+            lock (_dllLock) return Native9030.SetAxisVel_9030(_board_NO, axis, ToPulses(velocity));
         }
 
         private static void SleepWithCancel(CancellationToken ct, int ms)
         {
-            if (ct.IsCancellationRequested) ct.ThrowIfCancellationRequested();
-            try { Thread.Sleep(ms); }
-            catch (ThreadInterruptedException) { /* 忽略中断 */ }
-            ct.ThrowIfCancellationRequested();
+            if (ct.WaitHandle.WaitOne(ms)) ct.ThrowIfCancellationRequested();
         }
 
         // ================= 初始化 / 退出（Form1.button1_Click） =================
@@ -170,22 +171,25 @@ namespace SimLIBS.StageBridge
         {
             lock (_lock)
             {
-                short n = Native9030.InitCard_9030(0, 0, 0, 0, 0, 0);   // 初始化时已经设置卡的工作模式
+                short n;
+                lock (_dllLock) n = Native9030.InitCard_9030(0, 0, 0, 0, 0, 0);   // 初始化时已经设置卡的工作模式
                 if (n != 0)
                 {
                     return "9030初始化失败！";
                 }
                 _initialized = true;
-                StartSoftLimitGuard();
+
 
                 setAxisLim(0);    // 设置X轴限位
                 setAxisLim(1);    // 设置Y轴限位
-                Native9030.Home_9030(0, 0);   // 设置home点
-                Native9030.Home_9030(0, 1);
+                lock (_dllLock)
+                {
+                    Native9030.Home_9030(0, 0);   // 设置home点
+                    Native9030.Home_9030(0, 1);
 
-                Native9030.SetAxisWorkMode_9030(0, 0, 1);   // 设工作模式
-                Native9030.SetAxisWorkMode_9030(0, 1, 1);
-
+                    Native9030.SetAxisWorkMode_9030(0, 0, 1);   // 设工作模式
+                    Native9030.SetAxisWorkMode_9030(0, 1, 1);
+                }
                 // 以下设定各轴加速度和速度,以mm/s2和mm/s为单位
                 SetAxisAcc(0, 30);
                 SetAxisStopDec(0, 30);
@@ -203,6 +207,7 @@ namespace SimLIBS.StageBridge
                 _lastXAcc = 30f;
                 _lastYAcc = 30f;
 
+                StartSoftLimitGuard();
                 return null;
             }
         }
@@ -210,9 +215,10 @@ namespace SimLIBS.StageBridge
         /// <summary>退出：先 Stop() 再 ExitCard_9030(0)</summary>
         public void Exit()
         {
+            if (!_initialized) return;
             Stop();
             StopSoftLimitGuard();
-            Native9030.ExitCard_9030(_board_NO);
+            lock (_dllLock) Native9030.ExitCard_9030(_board_NO);
             lock (_lock)
             {
                 _scriptSteps.Clear();
@@ -249,6 +255,7 @@ namespace SimLIBS.StageBridge
 
         private void setAxisLim(ushort axis)
         {
+            lock (_dllLock)
             switch (axis)
             {
                 case 0:
@@ -270,6 +277,7 @@ namespace SimLIBS.StageBridge
         /// <summary>取消轴极限</summary>
         private void CancelAxisLim(ushort axis)
         {
+            lock (_dllLock)
             switch (axis)
             {
                 case 0:
@@ -292,44 +300,79 @@ namespace SimLIBS.StageBridge
         /// <summary>设置单轴移动，目标位置单位毫米</summary>
         public void MoveAxis(ushort axis, float position)
         {
-            ushort workMode = 1;   // 开环脉冲模式
-            if (workMode == 1)
-            {
-                Native9030.SetAxisMotorOnOff_9030(_board_NO, axis, 0);
-            }
-            // 记录目标位置供软限位看门狗使用
-            if (_softLimitsEnabled && !_calibrating && (_homeThread == null || !_homeThread.IsAlive))
-            {
-                if (axis == 0) _targetX = position;
-                else _targetY = position;
-                _softLimitTripped = false;
-                _softLimitMessage = null;
-            }
-            int target = ToPulses(position);
-            Native9030.SetAxisPos_9030(_board_NO, axis, target);   // 设置目标位置
-            Native9030.StartAxis_9030(_board_NO, axis);
+            MoveAxis(axis, position, CancellationToken.None);
         }
 
-        /// <summary>轴同步运动，运动到指定位置才退出（轮询 20ms 并响应取消令牌）</summary>
+        private void RequireInitialized()
+        {
+            if (!_initialized) throw new InvalidOperationException("平台未初始化，请先初始化");
+        }
+
+        private void MoveAxis(ushort axis, float position, CancellationToken ct)
+        {
+            lock (_lock)
+            {
+                RequireInitialized();
+                ct.ThrowIfCancellationRequested();
+                if (_softLimitsEnabled && !_calibrating && (_homeThread == null || !_homeThread.IsAlive))
+                {
+                    if (axis == 0) _targetX = position;
+                    else _targetY = position;
+                    _softLimitTripped = false;
+                    _softLimitMessage = null;
+                }
+                lock (_dllLock)
+                {
+                    Native9030.SetAxisMotorOnOff_9030(_board_NO, axis, 0);
+                    Native9030.SetAxisPos_9030(_board_NO, axis, ToPulses(position));
+                    Native9030.StartAxis_9030(_board_NO, axis);
+                }
+            }
+        }
+
+        private void AbortAxis(ushort axis)
+        {
+            lock (_dllLock) Native9030.AbortAxis_9030(_board_NO, axis);
+        }
+
+        private void AbortBoth()
+        {
+            lock (_dllLock)
+            {
+                Native9030.AbortAxis_9030(_board_NO, 0);
+                Native9030.AbortAxis_9030(_board_NO, 1);
+            }
+        }
+
         private void axisMoveSyn(ushort axis, float position, CancellationToken ct)
         {
-            MoveAxis(axis, position);
-            SleepWithCancel(ct, 500);
-            float deadzone = 0.001f;   // 目标和实际位置差值小于该值说明已经到位
-            while (true)
+            MoveAxis(axis, position, ct);
+            float lastPos = ReadAxisPos(axis);
+            var progress = Stopwatch.StartNew();
+            string name = axis == 0 ? "X" : "Y";
+            do
             {
-                ct.ThrowIfCancellationRequested();
-                if (ReadAxisState(axis) == 0)   // 轴到达位置
+                SleepWithCancel(ct, 20);
+                short state = ReadAxisState(axis);
+                if (state == 0) return;
+                if (state != 1)
                 {
-                    break;
+                    AbortAxis(axis);
+                    throw new InvalidOperationException(name + " 轴异常停止，状态码 " + state);
                 }
                 float pos = ReadAxisPos(axis);
-                if (Math.Abs(pos - position) < deadzone)
+                if (Math.Abs(position - pos) < 0.001f) return;
+                if (Math.Abs(pos - lastPos) >= 0.005f)
                 {
-                    break;
+                    lastPos = pos;
+                    progress.Restart();
                 }
-                SleepWithCancel(ct, 20);
-            }
+                else if (progress.ElapsedMilliseconds >= 5000)
+                {
+                    AbortAxis(axis);
+                    throw new TimeoutException(name + " 轴运动停滞，5 秒内位移不足 0.005 mm");
+                }
+            } while (true);
         }
 
         // ================= 回零命令（后台顺序执行，避免两个裸线程抢 DLL） =================
@@ -340,12 +383,21 @@ namespace SimLIBS.StageBridge
         /// </summary>
         public string Home(string axis)
         {
+            RequireInitialized();
             lock (_lock)
             {
                 if (_homeThread != null && _homeThread.IsAlive)
                 {
                     return "回零正在执行，请稍候再试";
                 }
+                if (_scriptCts != null) _scriptCts.Cancel();
+                if (_calCts != null) _calCts.Cancel();
+                AbortBoth();
+            }
+            if (!JoinWorkers(_scriptThread, _calThread))
+                return "旧任务尚未停止，请稍后重试回零";
+            lock (_lock)
+            {
                 _homeCts = new CancellationTokenSource();
                 _homeCompleted = false;
                 _homeError = null;
@@ -397,7 +449,11 @@ namespace SimLIBS.StageBridge
                     try { Thread.Sleep(20); } catch { break; }
                     if (!_initialized || !_softLimitsEnabled || _calibrating) continue;
                     if (_homeThread != null && _homeThread.IsAlive) continue;
-                    CheckSoftLimits();
+                    lock (_lock)
+                    {
+                        if (_initialized && !_calibrating && (_homeThread == null || !_homeThread.IsAlive))
+                            CheckSoftLimits();
+                    }
                 }
             });
             _softLimitGuardThread.IsBackground = true;
@@ -469,7 +525,7 @@ namespace SimLIBS.StageBridge
         {
             _softLimitTripped = true;
             _softLimitMessage = "触发安全软限位：" + axisName + " 轴已到达 " + (axisName == "X" ? _softXMax.Value : _softYMax.Value).ToString("0.0") + " mm，已自动立即停止";
-            Stop();
+            CancelAndAbort();
         }
 
         /// <summary>设置软限位参数（部分轴可 null 表示该轴不启用）。</summary>
@@ -532,11 +588,11 @@ namespace SimLIBS.StageBridge
                 // 取消限位，往正方向走 1 毫米脱离开关，再重新设零
                 CancelAxisLim(axis);
                 SleepWithCancel(ct, 500);
-                Native9030.Home_9030(_board_NO, axis);
-                MoveAxis(axis, 1);
+                ZeroAxis(axis);
+                MoveAxis(axis, 1, ct);
                 WaitAxisStop(axis, ct);
                 setAxisLim(axis);
-                Native9030.Home_9030(_board_NO, axis);   // 设当前位置为0
+                ZeroAxis(axis);   // 设当前位置为0
             }
             finally
             {
@@ -584,7 +640,7 @@ namespace SimLIBS.StageBridge
                 ct.ThrowIfCancellationRequested();
                 float step = Math.Min(20f, remaining);
                 float target = ReadAxisPos(axis) - step;
-                MoveAxis(axis, target);
+                MoveAxis(axis, target, ct);
                 SleepWithCancel(ct, 40);
                 while (true)
                 {
@@ -593,7 +649,7 @@ namespace SimLIBS.StageBridge
                     short io = ReadIOBit(ioIndex);
                     if (io == 1 || state == -8)
                     {
-                        Native9030.AbortAxis_9030(_board_NO, axis);
+                        AbortAxis(axis);
                         hitPos = ReadAxisPos(axis);
                         return true;
                     }
@@ -605,7 +661,7 @@ namespace SimLIBS.StageBridge
                 }
                 remaining -= step;
             }
-            Native9030.AbortAxis_9030(_board_NO, axis);
+            AbortAxis(axis);
             hitPos = ReadAxisPos(axis);
             return false;
         }
@@ -625,7 +681,7 @@ namespace SimLIBS.StageBridge
                 ct.ThrowIfCancellationRequested();
                 float step = Math.Min(20f, remaining);
                 float target = ReadAxisPos(axis) + step;
-                MoveAxis(axis, target);
+                MoveAxis(axis, target, ct);
                 SleepWithCancel(ct, 40);
                 while (true)
                 {
@@ -634,7 +690,7 @@ namespace SimLIBS.StageBridge
                     short io = ReadIOBit(ioIndex);
                     if (io == 1 || state == -7)
                     {
-                        Native9030.AbortAxis_9030(_board_NO, axis);
+                        AbortAxis(axis);
                         hitPos = ReadAxisPos(axis);
                         return true;
                     }
@@ -646,7 +702,7 @@ namespace SimLIBS.StageBridge
                 }
                 remaining -= step;
             }
-            Native9030.AbortAxis_9030(_board_NO, axis);
+            AbortAxis(axis);
             hitPos = ReadAxisPos(axis);
             return false;
         }
@@ -659,17 +715,23 @@ namespace SimLIBS.StageBridge
         /// </summary>
         public string ExecScript(string[] codes)
         {
+            RequireInitialized();
             lock (_lock)
             {
                 if (_scriptRunning)
                 {
                     return "程序正在执行，请终止程序后再执行";
                 }
+                if (_calibrating || (_homeThread != null && _homeThread.IsAlive))
+                    return "平台正在回零或标定，请稍后执行";
+                SettleManualMotion();
                 // 新脚本重置旧的暂停断点
                 _scriptSteps.Clear();
                 _resumeIndex = 0;
                 _scriptPaused = false;
                 ParseSteps(codes);
+                ValidateRemainingSteps();
+                _scriptError = null;
                 _scriptCts = new CancellationTokenSource();
                 _scriptThread = new Thread(() => codeWorker(_scriptCts.Token));
                 _scriptThread.IsBackground = true;
@@ -753,6 +815,41 @@ namespace SimLIBS.StageBridge
             }
         }
 
+        private void SettleManualMotion()
+        {
+            if (ReadAxisState(0) != 1 && ReadAxisState(1) != 1) return;
+            AbortBoth();
+            var elapsed = Stopwatch.StartNew();
+            while (ReadAxisState(0) == 1 || ReadAxisState(1) == 1)
+            {
+                if (elapsed.ElapsedMilliseconds >= 800)
+                    throw new TimeoutException("双轴在 800 ms 内未停稳，已拦截程序执行");
+                Thread.Sleep(10);
+            }
+        }
+
+        private void ValidateRemainingSteps()
+        {
+            if (!_softLimitsEnabled) return;
+            float[] pos = { ReadAxisPos(0), ReadAxisPos(1) };
+            for (int i = _resumeIndex; i < _scriptSteps.Count; i++)
+            {
+                ScriptStep step = _scriptSteps[i];
+                ushort axis = step.Axis;
+                if (step.IsHome)
+                {
+                    pos[axis] = 0;
+                    continue;
+                }
+                float target = step.IsRelative && !step.Resolved ? pos[axis] + step.Delta : step.Target;
+                float? lo = axis == 0 ? _softXMin : _softYMin;
+                float? hi = axis == 0 ? _softXMax : _softYMax;
+                if (hi.HasValue && !(target >= lo.GetValueOrDefault() && target <= hi.Value))
+                    throw new InvalidOperationException((axis == 0 ? "X" : "Y") + " 轴目标 " + target + " mm 超出标定行程");
+                pos[axis] = target;
+            }
+        }
+
         private static bool TryParseFloat(string[] ps, int index, out float value)
         {
             value = 0;
@@ -783,6 +880,11 @@ namespace SimLIBS.StageBridge
                 {
                     return "当前没有可继续运行的已中断程序";
                 }
+                if (_calibrating || (_homeThread != null && _homeThread.IsAlive))
+                    return "平台正在回零或标定，请稍后执行";
+                SettleManualMotion();
+                ValidateRemainingSteps();
+                _scriptError = null;
                 _scriptPaused = false;
                 _scriptRunning = true;
                 _scriptCts = new CancellationTokenSource();
@@ -824,8 +926,9 @@ namespace SimLIBS.StageBridge
                 // 脚本被 Stop() 取消：保留剩余步骤，等待 ResumeScript()
                 interrupted = true;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                _scriptError = ex.Message;
                 // 硬件异常同样保留断点，避免已完成的步骤被重跑
                 interrupted = true;
             }
@@ -940,11 +1043,11 @@ namespace SimLIBS.StageBridge
                     }
                     CancelAxisLim(0);
                     SleepWithCancel(ct, 500);
-                    Native9030.Home_9030(_board_NO, 0);
-                    MoveAxis(0, 1);
+                    ZeroAxis(0);
+                    MoveAxis(0, 1, ct);
                     WaitAxisStop(0, ct);
                     setAxisLim(0);
-                    Native9030.Home_9030(_board_NO, 0);
+                    ZeroAxis(0);
 
                     _calibrationStage = "正在低速测量 X 轴正限位行程...";
                     float rawXMax;
@@ -955,7 +1058,7 @@ namespace SimLIBS.StageBridge
                         return;
                     }
                     CancelAxisLim(0);
-                    MoveAxis(0, Math.Max(0f, rawXMax - 1f));
+                    MoveAxis(0, Math.Max(0f, rawXMax - 1f), ct);
                     WaitAxisStop(0, ct);
                     setAxisLim(0);
                     xMax = Math.Max(0f, (float)Math.Round(rawXMax - 1.0f, 1));
@@ -974,11 +1077,11 @@ namespace SimLIBS.StageBridge
                     }
                     CancelAxisLim(1);
                     SleepWithCancel(ct, 500);
-                    Native9030.Home_9030(_board_NO, 1);
-                    MoveAxis(1, 1);
+                    ZeroAxis(1);
+                    MoveAxis(1, 1, ct);
                     WaitAxisStop(1, ct);
                     setAxisLim(1);
-                    Native9030.Home_9030(_board_NO, 1);
+                    ZeroAxis(1);
 
                     _calibrationStage = "正在低速测量 Y 轴正限位行程...";
                     float rawYMax;
@@ -989,7 +1092,7 @@ namespace SimLIBS.StageBridge
                         return;
                     }
                     CancelAxisLim(1);
-                    MoveAxis(1, Math.Max(0f, rawYMax - 1f));
+                    MoveAxis(1, Math.Max(0f, rawYMax - 1f), ct);
                     WaitAxisStop(1, ct);
                     setAxisLim(1);
                     yMax = Math.Max(0f, (float)Math.Round(rawYMax - 1.0f, 1));
@@ -1048,40 +1151,40 @@ namespace SimLIBS.StageBridge
         /// </summary>
         public void Stop()
         {
-            lock (_lock)
+            if (!_initialized) return;
+            lock (_lock) CancelAndAbort();
+            if (!JoinWorkers(_scriptThread, _calThread, _homeThread))
+                throw new TimeoutException("旧任务未在 1 秒内退出，双轴已急停");
+        }
+
+        private void CancelAndAbort()
+        {
+            if (_scriptCts != null) _scriptCts.Cancel();
+            if (_calCts != null) _calCts.Cancel();
+            if (_homeCts != null) _homeCts.Cancel();
+            AbortBoth();
+        }
+
+        private static bool JoinWorkers(params Thread[] workers)
+        {
+            var elapsed = Stopwatch.StartNew();
+            foreach (Thread worker in workers)
             {
-                if (_scriptCts != null)
-                {
-                    try { _scriptCts.Cancel(); }
-                    catch (ObjectDisposedException) { /* 已释放 */ }
-                }
-                if (_homeCts != null)
-                {
-                    try { _homeCts.Cancel(); }
-                    catch (ObjectDisposedException) { /* 已释放 */ }
-                }
-                if (_calCts != null)
-                {
-                    try { _calCts.Cancel(); }
-                    catch (ObjectDisposedException) { /* 已释放 */ }
-                }
+                if (worker != null && worker.IsAlive &&
+                    !worker.Join(Math.Max(0, 1000 - (int)elapsed.ElapsedMilliseconds))) return false;
             }
-            Native9030.AbortAxis_9030(0, 0);
-            Native9030.AbortAxis_9030(0, 1);
+            return true;
         }
 
         /// <summary>读取状态快照（位置/状态/IO1~6/IO1~16/脚本运行/限位）</summary>
         public Dictionary<string, object> ReadStatus()
         {
-            var ioBits = new List<object>();
-            for (short i = 1; i <= 6; i++)
+            if (!_initialized)
+                return new Dictionary<string, object> { { "initialized", false } };
+            var ioBits16 = new List<object>(16);
+            lock (_dllLock)
             {
-                ioBits.Add(ReadIOBit(i));
-            }
-            var ioBits16 = new List<object>();
-            for (short i = 1; i <= 16; i++)
-            {
-                ioBits16.Add(ReadIOBit(i));
+                for (short i = 1; i <= 16; i++) ioBits16.Add(ReadIOBit(i));
             }
             bool scriptRunning, scriptPaused;
             int scriptStep, scriptTotal;
@@ -1113,9 +1216,10 @@ namespace SimLIBS.StageBridge
                 { "y_pos", ReadAxisPos(1) },
                 { "x_state", ReadAxisState(0) },
                 { "y_state", ReadAxisState(1) },
-                { "io_bits", ioBits },
+                { "io_bits", ioBits16.GetRange(0, 6) },
                 { "io_bits_16", ioBits16 },
                 { "script_running", scriptRunning },
+                { "script_error", _scriptError },
                 { "script_paused", scriptPaused },
                 { "script_step", scriptStep },
                 { "script_total", scriptTotal },
@@ -1157,7 +1261,8 @@ namespace SimLIBS.StageBridge
         /// <summary>清零（btnX0_Click / btnY0_Click）：调用 Home_9030</summary>
         public void ZeroAxis(ushort axis)
         {
-            Native9030.Home_9030(_board_NO, axis);
+            RequireInitialized();
+            lock (_dllLock) Native9030.Home_9030(_board_NO, axis);
         }
     }
 }

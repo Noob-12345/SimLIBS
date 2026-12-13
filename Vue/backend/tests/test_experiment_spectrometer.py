@@ -153,6 +153,23 @@ class ResolveDllTests(unittest.TestCase):
         self.assertEqual(result['arch'], 'x64')
         self.assertEqual(result['dll_path'], str(self.x64))
 
+    def test_session_uses_x86_when_both_architectures_installed(self):
+        for configured in (self.x64.parent, self.x64):
+            with self.subTest(configured=configured):
+                client = SpectrometerSessionClient(dll_path=configured)
+                with patch.object(es.subprocess, 'Popen') as popen, patch.object(es.threading, 'Thread'):
+                    client._ensure()
+                self.assertEqual(popen.call_args.args[0][-1], str(self.x86))
+
+    def test_session_rejects_x64_only_before_starting_bridge(self):
+        self.x86.unlink()
+        with patch.object(es, 'COMMON_DLL_DIRS', [self._tmp.name]), \
+                patch.object(es.SPECTROMETER_CONFIG, 'get_config', return_value={}), \
+                patch.object(es.subprocess, 'Popen') as popen:
+            with self.assertRaisesRegex(SpectrometerError, '64 位.*32 位.*avaspec.dll'):
+                SpectrometerSessionClient()._ensure()
+            popen.assert_not_called()
+
     def test_common_dirs_priority_and_subdir_scan(self):
         # 常见目录与一级子目录扫描：优先 AvaSoft8，再 AvaSpecX64，再子目录
         with tempfile.TemporaryDirectory() as tmp:
@@ -1201,6 +1218,38 @@ class AcquisitionLifecycleTests(unittest.TestCase):
         while time.time() < deadline and mgr.acquiring:
             time.sleep(0.02)
         return not mgr.acquiring
+
+    def test_frame_timing_tracks_adjacent_labels_wrap_missing_and_run_reset(self):
+        client = MockSpectrometerClient()
+        labels = iter([0xfffffffe, 3, None, 4, 50])
+        client.poll_scan = lambda: {'ready': True, 'intensities': [10.0],
+                                    'timestamp_label': next(labels)}
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        self.addCleanup(mgr.shutdown)
+        mgr.connect()
+        snapshots = []
+        with patch.object(mgr, '_broadcast', side_effect=lambda: snapshots.append(mgr.status())):
+            mgr.start_measure(mode='libs', frame_count=4, interval_ms=0)
+            self.assertTrue(self._wait_idle(mgr))
+            by_frame = {s['frames_acquired']: s for s in snapshots if s['frames_acquired']}
+            for i, (label, delta) in enumerate([(0xfffffffe, None), (3, 0.05),
+                                                 (None, None), (4, None)], 1):
+                self.assertEqual(by_frame[i]['last_timestamp_label'], label)
+                self.assertEqual(by_frame[i]['timestamp_delta_ms'], delta)
+                self.assertGreaterEqual(by_frame[i]['last_frame_elapsed_ms'], 0)
+            mgr.start_measure(mode='single')
+            self.assertTrue(self._wait_idle(mgr))
+            self.assertEqual(mgr.status()['last_timestamp_label'], 50)
+            self.assertIsNone(mgr.status()['timestamp_delta_ms'])
+
+    def test_timing_script_mock(self):
+        result = subprocess.run([sys.executable, str(ROOT / 'scripts' / 'verify_avantes_timing.py'),
+                                 '--mock', '--hardware-trigger'], timeout=30, capture_output=True,
+                                encoding='utf-8', env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('PASS（模拟', result.stdout)
+        self.assertIn('24000000', result.stdout)
+        self.assertIn('外触发', result.stdout)
 
     def test_double_start_rejected_with_single_worker(self):
         client = _SlowStartClient(frames=[[1.0, 2.0, 3.0, 4.0]])

@@ -2,7 +2,7 @@
 // Reproducibility: jsdom is NOT in package.json manifests. Install it isolated before running:
 //   cd Vue && npm install --no-save jsdom
 // Build output lands in test-dist/ (gitignored). Run:
-//   npx vite build --config test/stage-trail/vite.config.mjs && node test-dist/stage-trail-test.js
+//   npx vite build --config test/stage-trail/vite.config.mjs --outDir test-dist/stage-trail && node test-dist/stage-trail/stage-trail-test.js
 // Covers: segmented persisted trail, reload/clear persistence, mock vs real,
 // uninitialized/coordinate-jump safety, capacity decimation, storage failure,
 // invariant screen projection during homing (calibrated + frozen fit), and the
@@ -11,6 +11,7 @@ import { JSDOM } from 'jsdom'
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' })
 globalThis.window = dom.window
+dom.window.matchMedia = () => ({ matches: false, addEventListener() {} })
 globalThis.document = dom.window.document
 globalThis.localStorage = dom.window.localStorage
 try { globalThis.navigator = dom.window.navigator } catch { /* read-only in newer Node */ }
@@ -55,7 +56,9 @@ let homeMode = 'ok' // 'ok' | 'fail'
 globalThis.fetch = async (url, options) => {
   const target = String(url)
   fetchLog.push({ target, method: options?.method || 'GET' })
-  if (target.includes('/api/experiment/stream')) return new Response('', { status: 200 })
+  if (target.includes('/api/experiment/stream')) {
+    return new Response(new ReadableStream({ start() {} }), { status: 200 })
+  }
   if (target.includes('/experiment/home')) {
     if (homeMode === 'fail') return { ok: false, status: 500, json: async () => ({ error: { message: '回零失败（模拟）' } }) }
     return { ok: true, status: 200, json: async () => ({}) }
@@ -86,7 +89,7 @@ function memoryStorage() {
 const KEY = 'simlibs-vue-stage-trail-v1'
 
 function feed(history, overrides) {
-  history.observeStatus({ initialized: true, driver: 'bridge', x_pos: 20, y_pos: 10, x_state: 0, y_state: 0, ...overrides }, { x: 0, y: 0 })
+  history.observeStatus({ initialized: true, driver: 'bridge', script_running: true, x_pos: 20, y_pos: 10, x_state: 0, y_state: 0, ...overrides }, { x: 0, y: 0 })
 }
 
 async function main() {
@@ -171,8 +174,8 @@ async function main() {
     const h = createTrailHistory(storage)
     h.beginRun('script', [10, 10])
     feed(h, { x_pos: 30, y_pos: 10, x_state: 1 })
-    feed(h, { x_pos: 30, y_pos: 10 })
-    feed(h, { x_pos: 5, y_pos: 40 }) // idle jump
+    feed(h, { x_pos: 30, y_pos: 10, script_running: false, script_paused: true })
+    feed(h, { x_pos: 5, y_pos: 40, script_running: false, script_paused: true }) // idle jump
     feed(h, { x_pos: 7, y_pos: 40, x_state: 1 })
     feed(h, { x_pos: 12, y_pos: 40 })
     check('idle jump opens a new segment', h.view.value.segments.length === 2)
@@ -275,7 +278,7 @@ async function main() {
   }
 
   // ---------- screen rendering: segments never connect ----------
-  const { createApp, h } = await import('vue')
+  const { createApp, h, nextTick } = await import('vue')
   const { default: StageTrajectoryScreen } = await import('../../src/components/StageTrajectoryScreen.vue')
   {
     const app = createApp({
@@ -315,6 +318,30 @@ async function main() {
     const firstB = dB.trim().split(' ')[1]
     check('no false connecting stroke between segments', lastA !== firstB, lastA + ' vs ' + firstB)
     check('past segment is dimmed, active is not', paths[0].getAttribute('class').includes('is-past') && !paths[1].getAttribute('class').includes('is-past'))
+    const svg = el.querySelector('.screen-art')
+    svg.getBoundingClientRect = () => ({ left: 0, top: 0, width: 300, height: 132 })
+    const transform = () => svg.querySelector('g').getAttribute('transform')
+    const initial = transform()
+    function pointer(type, x, y) {
+      const event = new MouseEvent(type, { button: 0, clientX: x, clientY: y, cancelable: true })
+      Object.defineProperty(event, 'pointerType', { value: 'mouse' })
+      return svg.dispatchEvent(event)
+    }
+    pointer('pointerdown', 10, 20)
+    pointer('pointermove', 40, 60)
+    await nextTick()
+    check('left drag pans both axes', transform() === 'translate(30.00 40.00) scale(1.0000)', transform())
+    pointer('pointerup', 40, 60)
+    svg.dispatchEvent(new dom.window.WheelEvent('wheel', { deltaY: -1, clientX: 130, clientY: 100 }))
+    await nextTick()
+    check('wheel zoom keeps pointer anchored after pan', transform() === 'translate(15.00 31.00) scale(1.1500)', transform())
+    for (let click = 0; click < 2; click++) {
+      check('left click accepts default pointerdown', pointer('pointerdown', 40, 60))
+      pointer('pointerup', 40, 60)
+    }
+    svg.dispatchEvent(new MouseEvent('dblclick', { button: 0, detail: 2 }))
+    await nextTick()
+    check('double click resets pan and zoom', transform() === initial)
     app.unmount()
   }
 
@@ -356,9 +383,27 @@ service.connected = true
   // sec 11: Successful homing keeps the yellow route put while the crosshair walks.
   {
     const { app, el } = await mountPanel()
+    moving(18, 10, { script_running: true })
+    await experiment.refreshExperimentStatus()
+    moving(20, 10, { script_running: true })
+    await experiment.refreshExperimentStatus()
+    setStatus({ script_running: false, x_state: 0, y_state: 0, require_home: true })
     await experiment.refreshExperimentStatus()
     await sleep(30)
     check('panel renders the planned route', traceD().length > 0)
+    check('require_home allows a new script', experiment.state.requireHome && !el.querySelector('.console-key.is-run').disabled)
+    const execButton = el.querySelector('.console-key.is-run')
+    setStatus({ x_pos: 39 })
+    execButton.click()
+    await sleep(30)
+    check('execute refreshes live position before checking limits', experiment.state.xPos === 39 && experiment.state.error.length > 0)
+    check('out-of-bounds script is withheld', !fetchLog.some(call => call.target.includes('/experiment/script/exec')))
+    setStatus({ x_pos: 0 })
+    execButton.click()
+    await sleep(30)
+    check('in-bounds script is submitted with require_home set', fetchLog.some(call => call.target.includes('/experiment/script/exec')))
+    setStatus({ x_pos: 20 })
+    await experiment.refreshExperimentStatus()
     const btn = homeButton()
     check('home button exists', Boolean(btn))
     btn.click()
@@ -382,10 +427,10 @@ service.connected = true
       await sleep(20)
       if (samples.indexOf(s) === samples.length - 1) planDuring = traceD()
       check('yellow route stays put during home sample ' + s.x + ',' + s.y, traceD() === baseline, traceD().slice(0, 48) + ' | ' + baseline.slice(0, 48))
-      check('red trail grows during home sample ' + s.x + ',' + s.y, trailCount() >= (samples.indexOf(s) === 0 ? 0 : 1))
+      check('home retains exactly the previous script path', trailCount() === 1 && oldTrailD.length > 0)
       const cur = crosshair()
       check('crosshair moves during home sample ' + s.x + ',' + s.y, JSON.stringify(before) !== JSON.stringify(cur), JSON.stringify(before) + ' -> ' + JSON.stringify(cur))
-      check('old red vertices stay put during home sample ' + s.x, (el.querySelectorAll('.trace-traveled')[0]?.getAttribute('d') ?? '').startsWith(oldTrailD.slice(0, 45)), 'cur=' + (el.querySelectorAll('.trace-traveled')[0]?.getAttribute('d') ?? '').slice(0, 45))
+      check('old red vertices stay put during home sample ' + s.x, el.querySelector('.trace-traveled')?.getAttribute('d') === oldTrailD)
     }
     setStatus({ homing: false, home_completed: true, x_pos: 0, y_pos: 0, x_state: 0, y_state: 0, require_home: true })
     await experiment.refreshExperimentStatus()
@@ -406,9 +451,9 @@ service.connected = true
     const { app, el } = await mountPanel()
     await experiment.refreshExperimentStatus()
     await sleep(30)
-    const baseline = traceD()
     homeButton().click()
     await sleep(20)
+    const baseline = traceD()
     moving(12, 8, { homing: true })
     await experiment.refreshExperimentStatus()
     await sleep(20)
@@ -416,7 +461,7 @@ service.connected = true
     await experiment.refreshExperimentStatus()
     await sleep(20)
     check('uncalibrated frozen fit keeps route put', traceD() === baseline)
-    check('uncalibrated home still samples the trail', trailCount() >= 1)
+    check('uncalibrated home retains only the previous script path', trailCount() === 1)
     app.unmount()
     el.remove()
   }
@@ -448,13 +493,13 @@ service.connected = true
     const { app, el } = await mountPanel()
     await experiment.refreshExperimentStatus()
     await sleep(30)
-    moving(30, 20, {})
+    moving(29, 20, { script_running: true })
     await experiment.refreshExperimentStatus()
     await sleep(20)
-    moving(30, 20, {})
+    moving(30, 20, { script_running: true })
     await experiment.refreshExperimentStatus()
     await sleep(20)
-    setStatus({ x_state: 0, y_state: 0 })
+    setStatus({ x_state: 0, y_state: 0, script_running: false })
     await experiment.refreshExperimentStatus()
     await sleep(20)
     const before = document.querySelectorAll('.trace-traveled').length
@@ -501,7 +546,7 @@ service.connected = true
     h.beginRun('script', [1, 1])
     feed(h, { x_pos: 5, y_pos: 5, x_state: 1 })
     check('no flush mid-motion', storage.dump() === null)
-    feed(h, { x_pos: 5, y_pos: 5 })
+    feed(h, { x_pos: 5, y_pos: 5, script_running: false })
     check('motion end flushes immediately', storage.dump() !== null)
   }
 
@@ -631,7 +676,7 @@ service.connected = true
     }
     const crossDuring = h.el.querySelector('.live-halo') ? [h.el.querySelector('.live-halo').getAttribute('cx'), h.el.querySelector('.live-halo').getAttribute('cy')] : null
     check('crosshair actually changes while homing on mount', JSON.stringify(crossBefore) !== JSON.stringify(crossDuring), JSON.stringify(crossBefore) + ' -> ' + JSON.stringify(crossDuring))
-    check('trail records the homing samples while frozen on mount', h.el.querySelectorAll('.trace-traveled').length >= 1, 'trail=' + h.el.querySelectorAll('.trace-traveled').length)
+    check('home detected on mount leaves the trail empty', h.el.querySelectorAll('.trace-traveled').length === 0)
     setStatus({ x_pos: 12, y_pos: 20, x_state: 0, y_state: 0, homing: false, home_completed: true })
     await experiment.refreshExperimentStatus()
     await sleep(30)
@@ -699,18 +744,18 @@ service.connected = true
   }
 
   // 25)
-  // sec 25: final idle pose - large jump breaks before appending; ordinary final samples preserved
+  // A stationary pause keeps the script segment available for resume.
   {
     const storage = memoryStorage()
     const h = createTrailHistory(storage)
     h.beginRun('script', [1, 1])
     feed(h, { x_pos: 5, y_pos: 5, x_state: 1 })
     feed(h, { x_pos: 6, y_pos: 5 })
-    feed(h, { x_pos: 6.5, y_pos: 5 })
+    feed(h, { x_pos: 6, y_pos: 5, script_running: false, script_paused: true })
     const view = h.view.value
-    check('ordinary final sample appended', view.segments[0].points.length === 2, JSON.stringify(view.segments[0].points))
-    check('later idle samples are not re-appended', view.segments[0].points.length === 2)
-    check('segment still active after final sample', view.activeId !== null)
+    check('pause persists the last script sample', JSON.parse(storage.dump())?.device[0].points.length === 2)
+    feed(h, { x_pos: 7, y_pos: 5 })
+    check('resume continues the same script segment', h.view.value.segments.length === 1 && h.view.value.segments[0].points.length === 3 && h.view.value.activeId === view.activeId)
   }
   {
     const storage = memoryStorage()
@@ -718,11 +763,44 @@ service.connected = true
     h.beginRun('script', [1, 1])
     feed(h, { x_pos: 5, y_pos: 5, x_state: 1 })
     feed(h, { x_pos: 6, y_pos: 5 })
-    feed(h, { x_pos: 40, y_pos: 40 })
+    feed(h, { x_pos: 40, y_pos: 40, script_running: false, script_paused: true })
     const view = h.view.value
     check('large idle jump breaks the segment', view.activeId === null)
     check('jump not appended as a final point', view.segments[0].points.length === 2, JSON.stringify(view.segments[0].points))
     check('jump flagged', view.segments[0].frameNote === 'coordinate-jump')
+  }
+
+  for (const [name, motion] of Object.entries({
+    manual: { script_running: false, x_state: 1 },
+    home: { script_running: false, homing: true, x_state: 1 },
+    'overlapping home': { script_running: true, homing: true },
+    calibration: { script_running: true, calibrating: true },
+  })) {
+    const storage = memoryStorage()
+    const history = createTrailHistory(storage)
+    feed(history, { ...motion, x_pos: 0, y_pos: 0 })
+    check(name + ' alone leaves no segments', history.view.value.segments.length === 0)
+    feed(history, { x_pos: 1, y_pos: 1 })
+    feed(history, { x_pos: 2, y_pos: 2 })
+    feed(history, { ...motion, x_pos: 3, y_pos: 3 })
+    check(name + ' closes the script segment immediately', history.view.value.activeId === null)
+    const saved = JSON.parse(storage.dump())?.device
+    check(name + ' flushes only script samples', saved?.length === 1 && saved[0].source === 'script' && JSON.stringify(saved[0].points) === '[[1,1],[2,2]]')
+    feed(history, { ...motion, x_pos: 4, y_pos: 4 })
+    feed(history, { x_pos: 5, y_pos: 5 })
+    const segments = history.view.value.segments
+    check(name + ' cannot connect the next program to the previous one', JSON.stringify(segments.map(s => s.points)) === '[[[1,1],[2,2]],[[5,5]]]')
+    history.dispose()
+  }
+  {
+    const storage = memoryStorage()
+    const segments = ['home', 'script', 'manual', 'jog', 'auto'].map(source => ({ source, points: [[1, 2], [2, 3]] }))
+    storage.setItem(KEY, JSON.stringify({ version: 1, device: segments, mock: segments.map(s => ({ ...s, driver: 'mock' })) }))
+    const history = createTrailHistory(storage)
+    for (const bucket of [history.view.value.segments, history.view.value.mockSegments]) {
+      check('reload keeps only old script paths', bucket.length === 1 && bucket[0].source === 'script')
+    }
+    history.dispose()
   }
 
   } finally {

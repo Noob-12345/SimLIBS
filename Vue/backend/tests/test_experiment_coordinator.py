@@ -37,6 +37,8 @@ class FakeStage:
         self.running = False
         self.paused = False
         self.lines = []
+        self.op_seq = 0
+        self.home_calls = []
         self.stopped = False
         self.x_pos = 0.0
         self.y_pos = 0.0
@@ -50,20 +52,26 @@ class FakeStage:
         return None
 
     def exec(self, lines):
+        self.op_seq += 1
         self.lines = list(lines)
         self.running = True
         # 模拟实际运动：设置 x_state=1
         self.x_state = 1
         self.x_pos = 1.0
 
+    def home(self, axis):
+        self.op_seq += 1
+        self.home_calls.append(axis)
+
     def stop(self):
+        self.op_seq += 1
         self.running = False
         self.stopped = True
         self.x_state = 0
         self.y_state = 0
 
     def read_status(self):
-        return {'script_running': self.running, 'script_paused': self.paused,
+        return {'initialized': True, 'script_running': self.running, 'script_paused': self.paused,
                 'x_state': self.x_state, 'y_state': self.y_state,
                 'x_pos': self.x_pos, 'y_pos': self.y_pos}
 
@@ -284,6 +292,51 @@ class NoTokenModernSpec(ModernSpec):
             except Exception:
                 break
         self.assertIsNotNone(got)
+
+
+class AutoHomeTests(unittest.TestCase):
+    def setUp(self):
+        self.stage = FakeStage()
+        self.coord = ExperimentCoordinator(stage_manager=self.stage)
+        self.coord.AUTO_HOME_DELAY_S = 0.08
+        self.addCleanup(self.coord.shutdown)
+        self.start_run()
+
+    def start_run(self):
+        self.coord.start('X,1', use_energymeter=False, use_spectrometer=False)
+
+    def test_stopped_run_homes_both(self):
+        self.coord.stop()
+        self.assertTrue(_wait_for(lambda: self.stage.home_calls == ['both'], 1))
+        self.assertIn('已自动触发', self.coord.status()['message'])
+
+    def test_restart_cancels_home(self):
+        self.coord.stop()
+        self.start_run()
+        time.sleep(0.16)
+        self.assertEqual(self.stage.home_calls, [])
+
+    def test_manual_stop_cancels_home(self):
+        self.coord.stop()
+        self.stage.stop()
+        self.assertTrue(_wait_for(lambda: '新操作' in self.coord.status()['message'], 1))
+        self.assertEqual(self.stage.home_calls, [])
+
+    def test_shutdown_cancels_pending_home(self):
+        self.coord.stop()
+        self.coord.shutdown()
+        time.sleep(0.16)
+        self.assertEqual(self.stage.home_calls, [])
+
+    def test_busy_stage_and_home_error(self):
+        self.coord.stop()
+        self.stage.x_state = 1
+        time.sleep(0.16)
+        self.assertEqual(self.stage.home_calls, [])
+        self.start_run()
+        self.coord.stop()
+        with patch.object(self.stage, 'home', side_effect=RuntimeError('回零失败')):
+            self.assertTrue(_wait_for(lambda: self.coord.status()['last_error'], 1))
 
 
 class PreRollTests(unittest.TestCase):

@@ -3,7 +3,7 @@
 // 设计约束（来自任务要求）：
 // - 只从「已初始化」的真实状态采样；未初始化的回退坐标绝不绘制、绝不记录。
 // - 拒绝 null / 字符串 / 未知驱动 的坐标与状态：绝不 Number(null) => 0 假坐标。
-// - 分段路径：脚本执行 / 手动移动 / 回零各自成段，段与段之间绝不伪造连接线。
+// - 只记录程序段，手动移动、回零与标定均为断段边界。
 // - 流断开、SSE EOF/abort/传输中断、坐标系跳变都会显式断段，绝不横跨隐藏间隙画线。
 // - mock 驱动采样的点只进入模拟桶，绝不混入真实历史；驱动切换即断段。
 // - 预命令起点会与首个真实运动采样校验：相距过远视为过期，以真实采样为段起点。
@@ -58,7 +58,6 @@ const MAX_SEGMENTS = 32
 const MAX_TOTAL_POINTS = 2400
 const MAX_SEGMENT_POINTS = 400
 const SAMPLE_MIN_MM = 0.05
-const FINALIZE_MIN_MM = 0.01
 const DISCONTINUITY_MM = 5
 
 let idCounter = 0
@@ -84,11 +83,6 @@ function browserStorage(): TrailStorage {
   } catch {
     return memoryStorage()
   }
-}
-
-function validSource(value: unknown): value is TrailSource {
-  return value === 'script' || value === 'manual' || value === 'home'
-    || value === 'jog' || value === 'auto'
 }
 
 function validPoint(value: unknown): value is [number, number] {
@@ -135,7 +129,7 @@ function compressPoints(points: Array<[number, number]>, maxPoints: number): Arr
 function cleanSegment(value: unknown, defaultEpoch: number): TrailSegment | null {
   if (!value || typeof value !== 'object') return null
   const raw = value as Record<string, unknown>
-  if (!Array.isArray(raw.points)) return null
+  if (raw.source !== 'script' || !Array.isArray(raw.points)) return null
   const points: Array<[number, number]> = []
   for (const point of raw.points.slice(0, MAX_SEGMENT_POINTS)) {
     if (validPoint(point)) points.push([point[0], point[1]])
@@ -150,7 +144,7 @@ function cleanSegment(value: unknown, defaultEpoch: number): TrailSegment | null
     id: typeof raw.id === 'string' && raw.id ? raw.id : nextId(),
     points,
     driver: raw.driver === 'mock' ? 'mock' : 'device',
-    source: validSource(raw.source) ? raw.source : 'auto',
+    source: 'script',
     origin: { x: Number.isFinite(origin.x) ? origin.x : 0, y: Number.isFinite(origin.y) ? origin.y : 0 },
     epoch,
     createdAt: Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : Date.now(),
@@ -179,9 +173,7 @@ export function createTrailHistory(storage: TrailStorage = browserStorage()): Tr
     storageNotice: string
   }>({ device: [], mock: [], activeId: null, coordinateEpoch: 0, capacityNotice: '', storageNotice: '' })
 
-  let pendingSource: TrailSource | null = null
   let pendingStart: [number, number] | null = null
-  let prevMoving = false
   let saveTimer: ReturnType<typeof setTimeout> | undefined
   let disposed = false
   let pageHideBound = false
@@ -274,12 +266,12 @@ export function createTrailHistory(storage: TrailStorage = browserStorage()): Tr
     return bucket.find((segment) => segment.id === id) ?? null
   }
 
-  function beginSegment(bucket: TrailSegment[], source: TrailSource, start: [number, number], origin: { x: number; y: number }): TrailSegment {
+  function beginSegment(bucket: TrailSegment[], start: [number, number], origin: { x: number; y: number }): TrailSegment {
     const segment: TrailSegment = {
       id: nextId(),
       points: [[start[0], start[1]]],
       driver: bucket === store.mock ? 'mock' : 'device',
-      source,
+      source: 'script',
       origin: { x: origin.x, y: origin.y },
       epoch: store.coordinateEpoch,
       createdAt: Date.now(),
@@ -310,74 +302,56 @@ export function createTrailHistory(storage: TrailStorage = browserStorage()): Tr
     let bucket: TrailSegment[] | null = null
     if (rawDriver === 'mock') bucket = store.mock
     else if (rawDriver === 'bridge' || rawDriver === 'device') bucket = store.device
-    const moving = bucket !== null && (Boolean(status?.script_running) || status?.x_state === 1 || status?.y_state === 1)
-    if (!initialized || bucket === null || !pos) {
-      // Boundary: uninitialized / unknown driver / invalid coordinates. Drop the in-flight run
-      // intent, finalize any active segment once (flush), so a later sample cannot
-      // fabricate a segment across the gap.
-      if (store.activeId !== null) {
-        store.activeId = null
-        saveNow()
-      }
-      pendingSource = null
-      pendingStart = null
-      prevMoving = false
+    const recording = bucket !== null && status?.script_running === true && status?.homing !== true && status?.calibrating !== true
+    if (!initialized || !bucket || !pos) {
+      breakTrail()
       return
     }
-    if (moving) {
-      const active = findSegment(bucket, store.activeId)
-      if (store.activeId === null || !active) {
-        // 新的一次执行/移动/回零，或 mock/真实驱动切换：绝不延续上一段。
-        // 预命令起点与首个真实运动采样校验：过远视为过期，以真实采样为段起点。
-        const start = pendingStart && distance(pendingStart, pos) <= DISCONTINUITY_MM ? pendingStart : pos
-        const segment = beginSegment(bucket, pendingSource ?? 'auto', start, origin ?? { x: 0, y: 0 })
-        pendingSource = null
-        pendingStart = null
-        // pending start differs from the first real sample: append that sample immediately (never drop the first point)
-        if (start[0] !== pos[0] || start[1] !== pos[1]) appendSample(segment, pos, SAMPLE_MIN_MM)
-      } else {
-        appendSample(active, pos, SAMPLE_MIN_MM)
-        // 单段点数上限：保证渲染成本有界（保端点与拐点压缩）。
-        if (active.points.length > MAX_SEGMENT_POINTS) {
-          active.points = compressPoints(active.points, MAX_SEGMENT_POINTS)
+    const active = findSegment(bucket, store.activeId)
+    if (!recording) {
+      if (status?.homing === true || status?.calibrating === true || status?.x_state === 1 || status?.y_state === 1) {
+        breakTrail()
+      } else if (active && status?.script_paused === true) {
+        // 静止暂停时保留段供继续运行。坐标跳变则断段，防止续画跨越间隙。
+        if (distance(active.points[active.points.length - 1], pos) > DISCONTINUITY_MM) {
+          active.frameNote = 'coordinate-jump'
+          breakTrail()
+        } else if (saveTimer) {
+          saveNow()
         }
+      } else if (store.activeId !== null) {
+        breakTrail()
       }
-    } else if (store.activeId !== null) {
-      const segment = findSegment(bucket, store.activeId)
-      if (segment) {
-        // idle pose: check discontinuity BEFORE appending - a large jump breaks the segment, an ordinary final sample is preserved
-        const last = segment.points[segment.points.length - 1]
-        if (pos && !prevMoving && distance(last, pos) > DISCONTINUITY_MM) {
-          if (!segment.frameNote) segment.frameNote = 'coordinate-jump'
-          store.activeId = null
-        } else if (prevMoving && pos) {
-          appendSample(segment, pos, FINALIZE_MIN_MM)
-        }
-      }
-      // 真实运动结束（moving -> idle）：立即 finalize 并 flush，不等 pagehide。
-      if (prevMoving && !moving) saveNow()
+      return
     }
-    prevMoving = moving
+    const start = pendingStart && distance(pendingStart, pos) <= DISCONTINUITY_MM ? pendingStart : pos
+    const segment = active ?? beginSegment(bucket, start, origin ?? { x: 0, y: 0 })
+    pendingStart = null
+    appendSample(segment, pos, SAMPLE_MIN_MM)
+    if (segment.points.length > MAX_SEGMENT_POINTS) {
+      segment.points = compressPoints(segment.points, MAX_SEGMENT_POINTS)
+    }
     enforceCapacity()
     scheduleSave()
   }
 
   function beginRun(source: TrailSource, start?: [number, number]) {
-    pendingSource = source
-    pendingStart = start ?? null
-    // 新的一次执行/移动/回零绝不延续上一段。
-    store.activeId = null
+    breakTrail()
+    if (source === 'script') pendingStart = start ?? null
   }
 
   // 坐标系归零（回零/清零）：递增 epoch，旧坐标系分组默认隐藏、可显式查看。
   function markCoordinateReset() {
     store.coordinateEpoch += 1
+    pendingStart = null
     store.activeId = null
     saveNow()
   }
 
   // 流断开 / SSE EOF / abort / 传输中断：显式断段，绝不横跨隐藏间隙画线。
   function breakTrail() {
+    pendingStart = null
+    if (store.activeId === null) return
     store.activeId = null
     saveNow()
   }
@@ -387,9 +361,7 @@ export function createTrailHistory(storage: TrailStorage = browserStorage()): Tr
     store.mock = []
     store.activeId = null
     store.capacityNotice = ''
-    pendingSource = null
     pendingStart = null
-    prevMoving = false
     saveNow()
   }
 
