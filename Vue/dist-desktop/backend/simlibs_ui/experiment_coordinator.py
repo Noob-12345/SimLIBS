@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import threading
 import time
 
@@ -16,6 +18,8 @@ class CoordinatorError(RuntimeError):
 
 
 class ExperimentCoordinator:
+    AUTO_HOME_DELAY_S = 3.0
+
     def __init__(self, stage_manager=None, spectrometer_manager=None,
                  energymeter_manager=None, watch_manager=None):
         self._stage = stage_manager
@@ -43,6 +47,7 @@ class ExperimentCoordinator:
         self._blue_switched = False
         self._stage_start_x = None
         self._stage_start_y = None
+        self._auto_home_cancel = None
         self._epoch = 0
         self._start_lock = threading.Lock()
         self._owned_spec_run_id = None
@@ -95,6 +100,8 @@ class ExperimentCoordinator:
 
     def start(self, stage_script, spec_params=None, energy_params=None,
               use_energymeter=True, use_spectrometer=True):
+        with self._lock:
+            self._cancel_auto_home()
         if not self._start_lock.acquire(blocking=False):
             raise CoordinatorError('上一次启动仍在收尾，请稍后再试')
         try:
@@ -194,11 +201,6 @@ class ExperimentCoordinator:
                 except Exception:
                     pass
             self._release_energy_phase()
-            with self._lock:
-                self._phase = 'stopped'
-                self._active = False
-                self._ended_at = time.time()
-                self._message = '已停止一键联合采集'
             self._broadcast()
             return self.status()
         # 启动光谱仪（直连时强制 LIBS 模式，保留原触发参数）
@@ -247,11 +249,6 @@ class ExperimentCoordinator:
                 except Exception:
                     pass
             self._release_energy_phase()
-            with self._lock:
-                self._phase = 'stopped'
-                self._active = False
-                self._ended_at = time.time()
-                self._message = '已停止一键联合采集'
             self._broadcast()
             return self.status()
 
@@ -275,11 +272,6 @@ class ExperimentCoordinator:
                         except Exception:
                             pass
                     self._release_energy_phase()
-                    with self._lock:
-                        self._phase = 'stopped'
-                        self._active = False
-                        self._ended_at = time.time()
-                        self._message = '已停止一键联合采集'
                     self._broadcast()
                     return self.status()
                 if not armed:
@@ -317,10 +309,6 @@ class ExperimentCoordinator:
                     except Exception:
                         pass
                 self._release_energy_phase()
-                self._phase = 'stopped'
-                self._active = False
-                self._ended_at = time.time()
-                self._message = '已停止一键联合采集'
                 self._broadcast()
                 return self.status()
             self._mono_start = time.monotonic()
@@ -330,33 +318,77 @@ class ExperimentCoordinator:
 
     # ---- 停止 ----
 
-    def stop(self):
+    def _cancel_auto_home(self):
+        if self._auto_home_cancel is not None:
+            self._auto_home_cancel.set()
+            self._auto_home_cancel = None
+            self._message = '已取消自动双轴归零'
+
+    def stop(self, auto_home=True):
         with self._lock:
+            if not auto_home:
+                self._cancel_auto_home()
             if not self._active and self._phase in ('idle', 'completed', 'stopped', 'error'):
                 self._broadcast()
                 return self.status()
             self._stop_event.set()
-        # 原子同时停止三台设备，单台异常不阻断其余
-        for mgr, method in ((self._stage, 'stop'), (self._energy, 'pause')):
-            if mgr is None:
-                continue
-            try:
-                getattr(mgr, method)()
-            except Exception:
-                pass
-        # 光谱仪按 run 所有权条件停止，避免误停无关/后续直连 run
-        self._stop_spec_if_owned()
-        self._release_energy_phase()
-        with self._lock:
+            seq = None
+            if self._stage is not None:
+                try:
+                    with getattr(self._stage, 'operation_lock', nullcontext()):
+                        self._stage.stop()
+                        seq = self._stage.op_seq
+                except Exception:
+                    pass
+            if self._energy is not None:
+                try:
+                    self._energy.pause()
+                except Exception:
+                    pass
+            self._stop_spec_if_owned()
+            self._release_energy_phase()
             self._phase = 'stopped'
             self._active = False
             self._ended_at = time.time()
             self._message = '已停止一键联合采集'
-        self._broadcast()
-        return self.status()
+            if auto_home and seq is not None:
+                status = self._stage_read_status_safe() or {}
+                if status.get('initialized') and not status.get('status_error'):
+                    cancel = threading.Event()
+                    self._auto_home_cancel = cancel
+                    self._message += f'，{self.AUTO_HOME_DELAY_S:g} 秒后位移平台自动双轴归零'
+                    threading.Thread(target=self._auto_home, args=(cancel, self._epoch, seq),
+                                     daemon=True).start()
+            self._broadcast()
+            return self.status()
+
+    def _auto_home(self, cancel, epoch, seq):
+        if cancel.wait(self.AUTO_HOME_DELAY_S):
+            return
+        # 状态查询可能阻塞。查询期间仍可立即取消，最后在锁内核对代次和操作序号。
+        status = self._stage_read_status_safe() or {}
+        with self._lock:
+            if cancel.is_set() or self._epoch != epoch or self._auto_home_cancel is not cancel:
+                return
+            self._auto_home_cancel = None
+            try:
+                with getattr(self._stage, 'operation_lock', nullcontext()):
+                    if self._stage.op_seq != seq:
+                        self._message = '检测到新操作，已取消自动双轴归零'
+                    elif (not status.get('initialized') or status.get('status_error')
+                          or status.get('script_running') or status.get('homing')
+                          or status.get('calibrating') or status.get('x_state') == 1
+                          or status.get('y_state') == 1):
+                        self._message = '平台未就绪，已取消自动双轴归零'
+                    else:
+                        self._stage.home('both')
+                        self._message = '已自动触发位移平台双轴归零'
+            except Exception as exc:
+                self._last_error = self._message = f'自动双轴归零失败：{exc}'
+            self._broadcast()
 
     def shutdown(self):
-        self.stop()
+        self.stop(auto_home=False)
         with self._lock:
             for q in list(self._subscribers):
                 try:

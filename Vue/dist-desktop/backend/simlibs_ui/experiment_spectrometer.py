@@ -149,9 +149,9 @@ def read_pe_machine(path):
         return None
 
 
-def _candidate_files(dll_path=None):
+def _candidate_files(dll_path=None, *, use_env=True):
     """按优先级收集候选 DLL 路径；返回 (candidates, configured_missing)。"""
-    env = os.environ.get('SIMLIBS_SPECTROMETER_DLL') or os.environ.get('SIMLIBS_SPECTROMETER_DRIVER')
+    env = (os.environ.get('SIMLIBS_SPECTROMETER_DLL') or os.environ.get('SIMLIBS_SPECTROMETER_DRIVER')) if use_env else None
     explicit = str(dll_path).strip() if dll_path else (str(env).strip() if env else '')
     if explicit:
         path = Path(explicit)
@@ -507,6 +507,36 @@ class SpectrometerError(RuntimeError):
     """光谱仪采集相关错误。"""
 
 
+def resolve_avantes_bridge_dll(dll_path=None):
+    """按 PE 架构为 32 位会话查找 SDK，兼容探测页配置的 x64 安装路径。"""
+    candidates, _ = _candidate_files(dll_path)
+    x64 = None
+    for path in candidates:
+        machine = read_pe_machine(path)
+        if machine == PE_MACHINE_X86:
+            return str(path.resolve())
+        if machine == PE_MACHINE_X64:
+            x64 = path
+    if x64:
+        common, _ = _candidate_files(use_env=False)
+        for path in [x64.with_name('avaspec.dll'), *common]:
+            if read_pe_machine(path) == PE_MACHINE_X86:
+                return str(path.resolve())
+        raise SpectrometerError(f'找到 64 位驱动 {x64}，请安装或指定 32 位 avaspec.dll')
+    raise SpectrometerError('未找到有效的 32 位 Avantes 驱动，请配置 avaspec.dll 路径')
+
+
+def timestamp_label(data):
+    value = data.get('timestamp_label')
+    return value if type(value) is int and 0 <= value <= 0xffffffff else None
+
+
+def timestamp_delta_ms(previous, current):
+    if previous is None or current is None:
+        return None
+    return ((current - previous) & 0xffffffff) * 0.01
+
+
 SPECTROMETER_CLOSE_SENTINEL = object()
 
 
@@ -619,6 +649,9 @@ class _SpecRun:
         self.stop_error = None
         self.created_at = time.time()
         self.last_acquired_at = None
+        self.last_timestamp_label = None
+        self.timestamp_delta_ms = None
+        self.last_frame_elapsed_ms = None
         self.ended_at = None
         self.cleanup_event = threading.Event()
         self.thread = None
@@ -680,12 +713,9 @@ class SpectrometerSessionClient:
         if self._proc is not None and self._proc.poll() is None:
             return
         dll = self._dll
-        if not dll:
-            resolved = resolve_avantes_dll(SPECTROMETER_CONFIG.get_config().get('dll_path'))
-            if not resolved.get('found'):
-                raise SpectrometerError('未找到 Avantes 驱动，请先在实验页配置 avaspec.dll 路径')
-            dll = resolved['dll_path']
-            self._dll = dll
+        # 显式缺失的路径仍可启动独立于 SDK 的会话 ping；connect 会报告加载错误。
+        if not dll or Path(dll).exists():
+            dll = resolve_avantes_bridge_dll(dll or SPECTROMETER_CONFIG.get_config().get('dll_path'))
         self._dll_resolved = dll
         if not self._exe.exists():
             raise SpectrometerError(f'桥接程序不存在：{self._exe}')
@@ -851,6 +881,8 @@ class MockSpectrometerClient:
         ]
         self._serial = serial_number
         self._frames = 0
+        self._timestamp_label = 0
+        self._latest = None
         self._started = False
         self._stopped = False
 
@@ -866,18 +898,30 @@ class MockSpectrometerClient:
                    trigger_edge='rising', delay_us=0.0, timeout_ms=15000):
         self._started = True
         self._stopped = False
-        return {'started': True}
+        delay_ticks = math.floor(delay_us * 48 + 0.5)
+        self._integration_ms = integration_time_ms
+        period_ms = integration_time_ms + delay_ticks / 48000.0
+        self._period_ticks = max(1, round(period_ms * 100))
+        self._ready_at = time.monotonic() + period_ms / 1000
+        return {'started': True, 'armed': True, 'applied_settings': {
+            'integration_time_ms': integration_time_ms, 'averages': averages,
+            'trigger_mode': trigger_mode, 'trigger_edge': trigger_edge,
+            'delay_us': delay_ticks / 48.0, 'delay_ticks': delay_ticks,
+        }, 'sdk_trigger_source': 0}
 
     def poll_scan(self):
-        if not self._started or self._stopped or self._frames >= 50:
+        if not self._started or self._stopped or time.monotonic() < self._ready_at:
             return {'ready': False}
+        self._ready_at = math.inf  # 单帧完成，等待 rearm
         self._frames += 1
-        peak = 300.0 + 20.0 * (self._frames % 7)
+        self._timestamp_label = (self._timestamp_label + self._period_ticks) & 0xffffffff
+        peak = 100.0 * self._integration_ms
         intensities = [
             max(0.0, peak * math.exp(-((w - 632.8) / 40.0) ** 2)) + 50.0
             for w in self.wavelengths
         ]
-        return {'ready': True, 'intensities': intensities, 'timestamp_label': self._frames}
+        self._latest = intensities
+        return {'ready': True, 'intensities': list(intensities), 'timestamp_label': self._timestamp_label}
 
     def stop_scan(self):
         self._stopped = True
@@ -891,13 +935,10 @@ class MockSpectrometerClient:
         ]}
 
     def read_latest(self):
-        if self._frames == 0:
+        if self._latest is None:
             return {'ready': False}
-        peak = 300.0 + 20.0 * (self._frames % 7)
-        return {'ready': True, 'source': 'latest', 'intensities': [
-            max(0.0, peak * math.exp(-((w - 632.8) / 40.0) ** 2)) + 50.0
-            for w in self.wavelengths
-        ], 'timestamp_label': self._frames }
+        return {'ready': True, 'source': 'latest', 'intensities': list(self._latest),
+                'timestamp_label': self._timestamp_label}
 
     def disconnect(self):
         self._stopped = True
@@ -1169,6 +1210,7 @@ class SpectrometerManager:
                     trigger_edge=run.submitted_settings['trigger_edge'],
                     delay_us=run.submitted_settings['delay_us'])
                 start_kwargs.update(run.extra_start_settings)
+                frame_start = time.monotonic()
                 data = client.start_scan(**start_kwargs)
             applied = _extract_applied_settings(data)
             with self._lock:
@@ -1206,6 +1248,7 @@ class SpectrometerManager:
                 try:
                     with _sdk_lock():
                         data = client.poll_scan()
+                        frame_end = time.monotonic()
                 except Exception:
                     consecutive_poll_errors += 1
                     time.sleep(SPECTROMETER_POLL_INTERVAL_S)
@@ -1219,7 +1262,7 @@ class SpectrometerManager:
                     continue
                 if not _valid_intensities(data.get('intensities')):
                     continue
-                self._on_frame(run, data['intensities'])
+                self._on_frame(run, data['intensities'], timestamp_label(data), (frame_end - frame_start) * 1000)
                 last_progress = time.monotonic()
                 if run.trigger_mode == 'hardware':
                     # hardware trigger deadline is per-frame: reset armed_at
@@ -1254,6 +1297,7 @@ class SpectrometerManager:
                             trigger_edge=run.submitted_settings['trigger_edge'],
                             delay_us=run.submitted_settings['delay_us'])
                         rearm_kwargs.update(run.extra_start_settings)
+                        frame_start = time.monotonic()
                         client.start_scan(**rearm_kwargs)
                         armed_at = time.monotonic()
                 if run.interval_ms > 0 and run.mode in ('time-series', 'continuous', 'libs'):
@@ -1324,7 +1368,7 @@ class SpectrometerManager:
         while not run.stop_event.is_set() and time.time() < deadline:
             time.sleep(min(0.02, max(0.0, deadline - time.time())))
 
-    def _on_frame(self, run, intensities):
+    def _on_frame(self, run, intensities, label, elapsed_ms):
         with self._lock:
             if self.run is not run:
                 return
@@ -1336,6 +1380,9 @@ class SpectrometerManager:
             else:
                 displayed = raw
             run.frames_acquired += 1
+            run.timestamp_delta_ms = timestamp_delta_ms(run.last_timestamp_label, label)
+            run.last_timestamp_label = label
+            run.last_frame_elapsed_ms = elapsed_ms
             self.frames_acquired = run.frames_acquired
             self._latest_frame = list(raw)
             self.intensities = displayed
@@ -1573,6 +1620,9 @@ class SpectrometerManager:
                 'wavelengths': list(self.wavelengths),
                 'intensities': list(self.intensities),
                 'last_acquired_at': self.last_acquired_at,
+                'last_timestamp_label': run.last_timestamp_label if run else None,
+                'timestamp_delta_ms': run.timestamp_delta_ms if run else None,
+                'last_frame_elapsed_ms': run.last_frame_elapsed_ms if run else None,
                 'last_error': self.last_error,
                 'stop_error': run.stop_error if run is not None else None,
             }
