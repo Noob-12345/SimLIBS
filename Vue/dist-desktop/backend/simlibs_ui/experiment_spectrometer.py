@@ -1682,8 +1682,15 @@ class SpectrometerManager:
             if run_id is not None and run_id != current:
                 return {'run_id': current, 'wavelengths': list(self.wavelengths),
                         'frames': [], 'total': 0}
-            frames = [dict(item, intensities=list(item['intensities']))
-                      for item in self._preview_frames[after:after + limit]]
+            frames = [
+                {
+                    'index': item['index'],
+                    'intensities': list(item['intensities']),
+                    'acquired_at': item['acquired_at'],
+                    'timestamp_label': item.get('timestamp_label'),
+                }
+                for item in self._preview_frames[after:after + limit]
+            ]
             return {'run_id': current, 'wavelengths': list(self._preview_wavelengths or self.wavelengths),
                     'frames': frames, 'total': len(self._preview_frames)}
 
