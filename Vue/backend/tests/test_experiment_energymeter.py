@@ -1866,5 +1866,191 @@ class EnergymeterHttpTests(unittest.TestCase):
         stage.auto_init_if_ready.assert_called_with(force_retry=True)
 
 
+class DeferredGateTests(unittest.TestCase):
+    """Deferred display gate: hidden while waiting, latest in-window shot promoted at release."""
+
+    def _manager(self, pulses=None):
+        client = RecordingClient(pulses=pulses)
+        manager = em.EnergyMeterManager(client_factory=lambda dll, arch: client)
+        return manager, client
+
+    def _wait_shots(self, manager, count, timeout=2.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if manager.status()['shot_count'] >= count:
+                return True
+            time.sleep(0.02)
+        return False
+
+    def test_deferred_monitoring_hides_all_data(self):
+        manager, client = self._manager(pulses=[1.0, 2.0, 3.0])
+        self.addCleanup(manager.stop)
+        status = manager.start_deferred()
+        self.assertTrue(status['monitoring'])
+        self.assertEqual(status['shot_count'], 0)
+        self.assertEqual(status['history'], [])
+        self.assertEqual(status['trend_history'], [])
+        self.assertIsNone(status['last_value'])
+        time.sleep(0.3)
+        status = manager.status()
+        self.assertEqual(status['shot_count'], 0)
+        self.assertEqual(status['history'], [])
+        self.assertEqual(status['trend_history'], [])
+
+    def test_release_promotes_latest_in_window_with_meta(self):
+        manager, client = self._manager(pulses=[1.0, 2.0])
+        self.addCleanup(manager.stop)
+        manager.start_deferred()
+        time.sleep(0.3)
+        meta = {'one_click': True, 'spec_run_id': 'run-1', 'spec_frame_index': 1,
+                'stage_x': 2.5, 'stage_y': -1.0}
+        status = manager.release_deferred_gate(
+            trigger_mono=time.monotonic(), shot_meta=meta, sync_window_s=0.5, phase='stage_moving')
+        self.assertEqual(status['shot_count'], 1)
+        self.assertEqual(status['history'][0]['value'], 2.0)
+        self.assertEqual(status['history'][0]['one_click'], True)
+        self.assertEqual(status['history'][0]['spec_run_id'], 'run-1')
+        self.assertEqual(status['history'][0]['spec_frame_index'], 1)
+        self.assertEqual(status['history'][0]['stage_x'], 2.5)
+        self.assertEqual(status['history'][0]['stage_y'], -1.0)
+        self.assertEqual(status['history'][0]['phase'], 'stage_moving')
+        self.assertEqual(status['history'][0]['index'], 1)  # 提升的第 1 发编号必须为 1
+
+    def test_start_deferred_accepts_duration_s(self):
+        manager, client = self._manager(pulses=[1.0])
+        self.addCleanup(manager.stop)
+        status = manager.start_deferred(duration_s=5.0)  # 不得 TypeError
+        self.assertTrue(status['monitoring'])
+        self.assertEqual(status['shot_count'], 0)
+        time.sleep(0.3)  # 等待期不得因 duration_s 提前结束
+        self.assertEqual(manager.status()['shot_count'], 0)
+        self.assertFalse(manager.status()['paused'])
+        client.pulses.append(2.0)
+        manager.release_deferred_gate(duration_s=0.2)
+        self.assertTrue(self._wait_shots(manager, 1))
+        deadline = time.time() + 2
+        while time.time() < deadline and not manager.status()['paused']:
+            time.sleep(0.05)
+        self.assertTrue(manager.status()['paused'])
+
+    def test_release_discards_older_outside_window(self):
+        manager, client = self._manager(pulses=[])
+        self.addCleanup(manager.stop)
+        manager.start_deferred()
+        now = time.monotonic()
+        manager._deferred_buffer.append((now - 2.0, 9.9, 'old'))
+        manager._deferred_buffer.append((now - 0.1, 1.1, 'new'))
+        status = manager.release_deferred_gate(trigger_mono=now, sync_window_s=0.5)
+        self.assertEqual(status['shot_count'], 1)
+        self.assertEqual(status['history'][0]['value'], 1.1)
+
+    def test_release_with_empty_buffer_then_next_shot_is_first(self):
+        manager, client = self._manager(pulses=[])
+        self.addCleanup(manager.stop)
+        manager.start_deferred()
+        status = manager.release_deferred_gate(trigger_mono=time.monotonic())
+        self.assertEqual(status['shot_count'], 0)
+        self.assertEqual(status['history'], [])
+        client.pulses.append(5.0)
+        self.assertTrue(self._wait_shots(manager, 1))
+        self.assertEqual(manager.status()['history'][0]['value'], 5.0)
+
+    def test_cancel_and_pause_discard_buffer(self):
+        manager, client = self._manager(pulses=[1.0, 2.0])
+        self.addCleanup(manager.stop)
+        manager.start_deferred()
+        time.sleep(0.2)
+        manager.cancel_deferred_gate()
+        status = manager.status()
+        self.assertEqual(status['shot_count'], 0)
+        self.assertEqual(status['history'], [])
+        manager.start_deferred()
+        time.sleep(0.2)
+        manager.pause()
+        status = manager.status()
+        self.assertEqual(status['shot_count'], 0)
+        self.assertEqual(status['history'], [])
+
+    def test_duration_counts_from_release_not_defer(self):
+        manager, client = self._manager(pulses=[1.0])
+        self.addCleanup(manager.stop)
+        manager.start_deferred()
+        time.sleep(0.4)
+        status = manager.release_deferred_gate(duration_s=0.3)
+        self.assertTrue(status['monitoring'])
+        self.assertTrue(self._wait_shots(manager, 1))
+        deadline = time.time() + 1.5
+        while time.time() < deadline and not manager.status()['paused']:
+            time.sleep(0.05)
+        self.assertTrue(manager.status()['paused'])
+
+    def test_shot_meta_provider_only_on_real_shots(self):
+        manager, client = self._manager(pulses=[1.0, 2.0])
+        self.addCleanup(manager.stop)
+        manager.start_deferred()
+        time.sleep(0.3)  # 让静默监控先缓冲脉冲
+        meta_calls = []
+
+        def provider():
+            meta_calls.append(True)
+            return {'one_click': True, 'spec_run_id': 'run-1', 'spec_frame_index': 1,
+                    'stage_x': 0.0, 'stage_y': 0.0}
+        status = manager.release_deferred_gate(
+            trigger_mono=time.monotonic(),
+            shot_meta={'one_click': True, 'spec_run_id': 'run-1', 'spec_frame_index': 1},
+            shot_meta_provider=provider)
+        self.assertEqual(len(meta_calls), 0)
+        self.assertEqual(status['history'][0]['one_click'], True)
+        self.assertEqual(status['history'][0]['spec_run_id'], 'run-1')
+        client.pulses.append(3.0)
+        deadline = time.time() + 2
+        while time.time() < deadline and len(meta_calls) < 1:
+            time.sleep(0.02)
+        self.assertGreaterEqual(len(meta_calls), 1)
+        point = manager.status()['history'][-1]
+        self.assertEqual(point['value'], 3.0)
+        self.assertEqual(point['one_click'], True)
+        self.assertEqual(point['spec_run_id'], 'run-1')
+
+    def test_provider_exception_does_not_break_sampling(self):
+        manager, client = self._manager(pulses=[1.0, 2.0])
+        self.addCleanup(manager.stop)
+        manager.start_deferred()
+        time.sleep(0.3)
+
+        def bad_provider():
+            raise RuntimeError('meta boom')
+        status = manager.release_deferred_gate(
+            trigger_mono=time.monotonic(), shot_meta_provider=bad_provider)
+        self.assertEqual(status['shot_count'], 1)
+        self.assertNotIn('one_click', status['history'][0])
+
+    def test_no_pulse_point_has_no_one_click(self):
+        manager, client = self._manager(pulses=[])
+        self.addCleanup(manager.stop)
+        manager.set_collection_phase('pre_roll')
+        manager.start()
+        deadline = time.time() + 1
+        while time.time() < deadline and not manager.status()['waiting_pulse']:
+            time.sleep(0.02)
+        trend = manager.status()['trend_history']
+        self.assertTrue(any(point.get('no_pulse') for point in trend))
+        self.assertFalse(any(point.get('one_click') for point in trend))
+        manager.stop()
+
+    def test_provider_unbound_after_clear(self):
+        manager, client = self._manager(pulses=[1.0])
+        self.addCleanup(manager.stop)
+        manager.start()
+        self.assertTrue(self._wait_shots(manager, 1))
+        manager.set_shot_meta_provider(lambda: {'one_click': True})
+        manager.set_shot_meta_provider(None)  # 显式解绑后新脉冲不再携带元数据
+        client.pulses.append(2.0)
+        self.assertTrue(self._wait_shots(manager, 1))
+        self.assertNotIn('one_click', manager.status()['history'][0])
+
+
+
+
 if __name__ == '__main__':
     unittest.main()

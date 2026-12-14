@@ -19,7 +19,8 @@ import {
 import { trailHistory } from '../lib/stageTrailHistory'
 import { TRAIL_SHOW_LEGACY_LABEL } from '../lib/stageTrailText'
 
-import { STAGE_PATTERNS, type PatternId, type LineMode, fitFrame, frameFromCorners, unionFrame, type ScreenFrame } from '../lib/stageTrajectory'
+import { STAGE_PATTERNS, type PatternId, type LineMode, fitFrame, frameFromCorners, unionFrame, type ScreenFrame, stageBoundsError, clearStageBoundsError, validateStageScriptBounds } from '../lib/stageTrajectory'
+import { inspectedShot } from '../lib/oneClickSelection'
 import StageTrajectoryScreen from './StageTrajectoryScreen.vue'
 import StageTrajectoryControls from './StageTrajectoryControls.vue'
 import AppIcon from './AppIcon.vue'
@@ -189,93 +190,42 @@ const displayOrigin = computed(() => {
   return { x: state.xPos, y: state.yPos }
 })
 
-// 目标坐标越界文案（不含轴名前缀），用于组合「当前位置 + 将到达」提示。
-function axisRangeText(axis: 'x' | 'y', value: number): string {
-  const range = axis === 'x' ? limitRanges.value.x : limitRanges.value.y
-  if (!range) return ''
-  return axis.toUpperCase() + ' ' + formatNumber(value) + ' mm，超出安全限位 ['
-    + formatNumber(range[0]) + ', ' + formatNumber(range[1]) + '] mm'
-}
-
-// 纯函数：从 (startX, startY) 出发按顺序逐条模拟脚本，任一步超界即返回中文报错。
-// G 完整展开全部 cycles 次往返（不截断），X/Y 绝对坐标，XI/YI 累计增量，HOMEX/HOMEY 归零。
-function checkScriptBounds(scriptText: string, startX: number, startY: number): string | null {
-  const lines = scriptText.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
-  let curX = startX
-  let curY = startY
-  for (const raw of lines) {
-    const parts = raw.split(',').map(part => part.trim())
-    const cmd = (parts[0] ?? '').toUpperCase()
-    try {
-      if (cmd === 'G') {
-        const xSpan = parseFloat(parts[1])
-        const yStep = parseFloat(parts[2])
-        const cycles = parseInt(parts[3], 10)
-        if (!Number.isFinite(xSpan) || !Number.isFinite(yStep)
-          || !Number.isInteger(cycles) || cycles < 1) {
-          return '脚本指令格式错误：G,xSpan,yStep,cycles'
-        }
-        for (let i = 0; i < cycles; i++) {
-          const xTarget = curX + xSpan
-          if (outOfRangeText('x', xTarget)) {
-            return scriptViolationMessage(curX, curY, axisRangeText('x', xTarget))
-          }
-          const yTarget1 = curY + yStep
-          if (outOfRangeText('y', yTarget1)) {
-            return scriptViolationMessage(curX, curY, axisRangeText('y', yTarget1))
-          }
-          if (outOfRangeText('x', curX)) {
-            return scriptViolationMessage(curX, curY, axisRangeText('x', curX))
-          }
-          const yTarget2 = curY + 2 * yStep
-          if (outOfRangeText('y', yTarget2)) {
-            return scriptViolationMessage(curX, curY, axisRangeText('y', yTarget2))
-          }
-          curY = yTarget2
-        }
-      } else if (cmd === 'X' || cmd === 'Y') {
-        const value = parseFloat(parts[1])
-        if (!Number.isFinite(value)) return '脚本指令格式错误'
-        if (cmd === 'X') {
-          if (outOfRangeText('x', value)) return scriptViolationMessage(curX, curY, axisRangeText('x', value))
-          curX = value
-        } else {
-          if (outOfRangeText('y', value)) return scriptViolationMessage(curX, curY, axisRangeText('y', value))
-          curY = value
-        }
-      } else if (cmd === 'XI' || cmd === 'YI') {
-        const delta = parseFloat(parts[1])
-        if (!Number.isFinite(delta)) return '脚本指令格式错误'
-        if (cmd === 'XI') {
-          const next = curX + delta
-          if (outOfRangeText('x', next)) return scriptViolationMessage(curX, curY, axisRangeText('x', next))
-          curX = next
-        } else {
-          const next = curY + delta
-          if (outOfRangeText('y', next)) return scriptViolationMessage(curX, curY, axisRangeText('y', next))
-          curY = next
-        }
-      } else if (cmd === 'HOMEX') {
-        curX = 0
-      } else if (cmd === 'HOMEY') {
-        curY = 0
-      }
-    } catch {
-      return '脚本指令格式错误'
-    }
-  }
-  return null
-}
-
-function scriptViolationMessage(curX: number, curY: number, targetText: string): string {
-  return '当前位置 (X ' + formatNumber(curX) + ', Y ' + formatNumber(curY)
-    + ') mm，执行本程序将到达 ' + targetText + '，请先双轴回零或调小行程'
-}
-
 // 实时位置超界（屏幕亮点转红提示）
 const liveOutOfRange = computed(() => {
   const text = outOfRangeText('x', state.xPos) ?? outOfRangeText('y', state.yPos)
   return Boolean(text)
+})
+
+// 用户修改脚本、移动/回零平台或更新安全限位时自动清除旧的超限红点。
+watch(
+  () => [state.scriptText, state.xPos, state.yPos,
+    state.travelLimits.calibrated, state.travelLimits.x_min,
+    state.travelLimits.x_max, state.travelLimits.y_min, state.travelLimits.y_max],
+  () => clearStageBoundsError(),
+)
+
+// 一键采集脉冲高亮：选中的脉冲对应位移台坐标在轨迹图上高亮。
+const inspectedStagePos = computed(() => {
+  const shot = inspectedShot.value
+  if (!shot || shot.stageX == null || shot.stageY == null) return null
+  return {
+    x: shot.stageX,
+    y: shot.stageY,
+    label: '#' + shot.shotIndex + ' (' + formatNumber(shot.stageX) + ', ' + formatNumber(shot.stageY) + ')',
+  }
+})
+
+// 超限错误高亮：当前实时位置执行脚本时检测到越界，在轨迹图上醒目高亮。
+const boundsErrorPos = computed(() => {
+  const err = stageBoundsError.value
+  if (!err || err.axis == null) return null
+  return {
+    x: err.x,
+    y: err.y,
+    fromX: err.fromX,
+    fromY: err.fromY,
+    label: '超限 (' + formatNumber(err.x) + ', ' + formatNumber(err.y) + ')',
+  }
 })
 
 // 真实工作台安全边界（物理坐标），未标定时为 null
@@ -521,8 +471,8 @@ const boundsLabelMax = computed(() => {
   return '安全红线 X ' + xText + ' × Y ' + yText + ' mm'
 })
 const boundsLabelMin = computed(() => '0, 0')
-// 边界框或轨迹/手动目标超界时变红预警
-const boundsViolation = computed(() => Boolean(manualViolation.value))
+// 边界框或轨迹/手动目标超界时变红预警（含脚本超限）
+const boundsViolation = computed(() => Boolean(manualViolation.value || stageBoundsError.value))
 
 const screenRange = computed(() => trajectory.value.range)
 
@@ -658,12 +608,14 @@ async function onExec() {
   } catch {
     // 沿用最新 SSE 坐标
   }
-  const violation = checkScriptBounds(state.scriptText, state.xPos, state.yPos)
+  const violation = validateStageScriptBounds(state.scriptText, state.xPos, state.yPos, state.travelLimits)
   if (violation) {
-    state.error = violation
+    stageBoundsError.value = violation
+    state.error = violation.message
     state.notice = ''
     return
   }
+  clearStageBoundsError()
   if (!customScript.value && patternScript.value.error) {
     state.error = patternScript.value.error
     state.notice = ''
@@ -740,6 +692,8 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
       :calibration-stage="state.calibrationStage || ''"
       :bounds-violation="boundsViolation"
       :live-out-of-range="liveOutOfRange"
+      :highlight-pos="inspectedStagePos"
+      :error-pos="boundsErrorPos"
       :compact="compactWorkbench"
     />
 

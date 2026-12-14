@@ -16,6 +16,7 @@ const FIXTURE = {
   zoom: params.get('zoom') === '150' ? 150 : params.get('mode') === 'zoomed' ? 130 : 100,
   offline: params.get('offline') === '1',
   longDiag: params.get('long') === '1',
+  oneClickCheck: params.get('oneclick') === '1',
   view: ['hub', 'spectrometer', 'energymeter', 'stage', 'workbench'].includes(params.get('view') || '') ? params.get('view') : '',
 }
 const MOCK_ORIGIN = 'http://simlibs.workbench-fixture.test'
@@ -409,6 +410,36 @@ function sseStream(makeFrame, intervalMs, signal) {
   })
 }
 
+// 一键采集 fixture 状态机：waiting_spectrum → running → completed（含自动双轴归零倒计时）
+const oneClickFixture = { startedAt: 0 }
+
+function oneClickStreamStatus() {
+  const elapsed = Date.now() - oneClickFixture.startedAt
+  const base = { use_spectrometer: true, use_energymeter: true, spec_frames_delta: live.specFrame, energy_shots_delta: live.frame }
+  if (elapsed < 1200) return oneClickStatus(Object.assign({ phase: 'waiting_spectrum', active: true, message: 'fixture：等待首帧光谱（合成数据）' }, base))
+  if (elapsed < 6000) {
+    // running 阶段向趋势追加带三联定位字段的蓝色脉冲点
+    energyState.shotCount += 1
+    energyState.lastValue = Math.round((0.0118 + 0.0007 * Math.sin(Date.now() / 1800)) * 1e6) / 1e6
+    energyState.trend.push({
+      index: energyState.shotCount,
+      value: energyState.lastValue,
+      timestamp: new Date().toISOString(),
+      phase: 'stage_moving',
+      one_click: true,
+      spec_run_id: 'fixture-run',
+      spec_frame_index: Math.max(1, energyState.shotCount),
+      stage_x: Number(live.x.toFixed(2)),
+      stage_y: Number(live.y.toFixed(2)),
+    })
+    if (energyState.trend.length > 300) energyState.trend.shift()
+    return oneClickStatus(Object.assign({ phase: 'running', active: true, message: 'fixture：同步采集中（合成数据）' }, base))
+  }
+  energyState.monitoring = false
+  energyState.paused = true
+  return oneClickStatus(Object.assign({ phase: 'completed', active: false, message: 'fixture：联合采集完成（不自动归零）', ended_at: Date.now() }, base))
+}
+
 const STREAMS = {
   '/api/experiment/stream': (signal) => sseStream(() => { live.x = 12.5 + 3.2 * Math.sin(Date.now() / 2600); live.y = 8 + 2.1 * Math.cos(Date.now() / 3100); return stageStatus() }, 1600, signal),
   '/api/experiment/spectrometer/stream': (signal) => sseStream(() => ({ type: 'status', status: specStatus({ frames_acquired: ++live.specFrame }) }), 2400, signal),
@@ -428,7 +459,7 @@ const STREAMS = {
   }, 2000, signal),
   '/api/experiment/watch/stream': (signal) => sseStream(() => ({ type: 'status', status: watchStatus() }), 3000, signal),
   '/api/experiment/andor/stream': (signal) => sseStream(() => ({ type: 'status', status: { connected: false, driver: 'andor', serial_number: null, acquiring: false, phase: 'idle', integration_time_us: 1000, averages: 1, trigger_mode: 'software', trigger_edge: 'rising', delay_us: 0, frame_count: 10, interval_ms: 100, frames_acquired: 0, frame_total: 0, has_dark: false, has_latest_frame: false, wavelength_nm: [], intensities: [], run_id: null, mode: 'single', error: '未连接（fixture）' } }), 3000, signal),
-  '/api/experiment/one-click/stream': (signal) => sseStream(() => ({ type: 'status', status: oneClickStatus({ phase: 'running', active: true, message: 'fixture：联合采集中（合成数据）', spec_frames_delta: live.specFrame, energy_shots_delta: live.frame }) }), 1500, signal),
+  '/api/experiment/one-click/stream': (signal) => sseStream(() => ({ type: 'status', status: oneClickStreamStatus() }), 1500, signal),
 }
 
 // ------------------------------------------------------------------ 挂载前拦截网络
@@ -446,7 +477,28 @@ const GET = {
   '/api/experiment/spectrometer/status': () => specStatus(),
   '/api/experiment/spectrometer/config': () => ({ dll_path: null }),
   '/api/experiment/spectrometer/latest': () => specStatus({ has_latest_frame: true, wavelengths: SPECTRUM.xs, intensities: SPECTRUM.ys }),
-  '/api/experiment/spectrometer/preview-frames': () => ({ run_id: 'fixture-run', wavelengths: SPECTRUM.xs, frames: [{ index: 0, intensities: SPECTRUM.ys, acquired_at: Date.now() }], total: 1 }),
+  '/api/experiment/spectrometer/preview-frames': (query) => {
+    // 根据 after 返回不同峰位/强度的合法光谱帧：一键采集点击脉冲时逐帧变化
+    const after = Number(query && query.after) || 0
+    const peakIndex = 40 + ((after * 7) % 60)
+    const peakIntensity = 6000 + 1800 * (1 + (after % 3))
+    const intensities = SPECTRUM.xs.map((x, i) => Math.round(Math.max(30, peakIntensity * Math.exp(-Math.pow((x - SPECTRUM.xs[peakIndex]) / 45, 2)) + 40 + 16 * Math.sin(i / 4))))
+    return {
+      run_id: 'fixture-run',
+      wavelengths: SPECTRUM.xs,
+      frames: [{
+        index: after + 1,
+        intensities,
+        acquired_at: Date.now(),
+        one_click: true,
+        spec_run_id: 'fixture-run',
+        spec_frame_index: after + 1,
+        stage_x: live.x,
+        stage_y: live.y,
+      }],
+      total: after + 1,
+    }
+  },
   '/api/experiment/andor/status': () => ({ connected: false, driver: 'andor', serial_number: null, acquiring: false, phase: 'idle', integration_time_us: 1000, averages: 1, trigger_mode: 'software', trigger_edge: 'rising', delay_us: 0, frame_count: 10, interval_ms: 100, frames_acquired: 0, frame_total: 0, has_dark: false, has_latest_frame: false, wavelength_nm: [], intensities: [], run_id: null, mode: 'single', error: '未连接（fixture）' }),
   '/api/experiment/andor/latest': () => ({ ready: false, intensities: [] }),
   '/api/experiment/energymeter/status': () => energyStatus(),
@@ -520,7 +572,15 @@ const POST = {
     return energyStatus()
   },
   '/api/experiment/energymeter/params': () => energyStatus(),
-  '/api/experiment/one-click/start': () => oneClickStatus({ phase: 'running', active: true, message: 'fixture：联合采集中（合成数据）' }),
+  '/api/experiment/one-click/start': () => {
+    oneClickFixture.startedAt = Date.now()
+    // 一键采集启动：清空能量历史并开启监测，脉冲点由一键采集 SSE 追加
+    energyState.trend = []
+    energyState.shotCount = 0
+    energyState.monitoring = true
+    energyState.paused = false
+    return oneClickStatus({ phase: 'waiting_spectrum', active: true, message: 'fixture：等待首帧光谱（合成数据）', use_spectrometer: true, use_energymeter: true, spec_frames_delta: live.specFrame })
+  },
   '/api/experiment/one-click/stop': () => oneClickStatus({ phase: 'stopped', active: false }),
   '/api/experiment/watch/start': () => watchStatus({ watching: true }),
   '/api/experiment/watch/stop': () => watchStatus({ watching: false }),
@@ -539,6 +599,9 @@ window.fetch = async function fixtureFetch(input, init) {
   const method = String((init && init.method) || 'GET').toUpperCase()
   let body = init && init.body
   if (typeof body === 'string') { try { body = JSON.parse(body) } catch (error) { body = String(body) } }
+  // GET 路由按查询参数应答（如 preview-frames?after=N）
+  let query = null
+  try { query = Object.fromEntries(new URL(raw).searchParams.entries()) } catch (error) { /* 保持原样 */ }
   const respond = (response) => { recordRequest(method, path, body, response.status); return response }
   if (raw.indexOf(MOCK_ORIGIN) !== 0) {
     // 拦截一切外部 / 设备 / 后端请求：fixture 不做任何真实网络访问
@@ -556,7 +619,7 @@ window.fetch = async function fixtureFetch(input, init) {
     return respond(jsonResponse(diagnosticsReport()))
   }
   const route = method === 'POST' ? POST[path] : GET[path]
-  if (route) return respond(jsonResponse(route(body)))
+  if (route) return respond(jsonResponse(method === 'POST' ? route(body) : route(query)))
   return respond(jsonResponse({ error: { message: 'fixture：未实现的接口 ' + path } }, 404))
 }
 
@@ -719,9 +782,35 @@ async function verifyEnergyTrend() {
   }
 }
 
+// 一键采集：点击后 specDraft 应被强制切到 LIBS（采集模式下拉框与 start 请求同步刷新）
+async function verifyOneClickLibsMode() {
+  const { specDraft } = await import('../../src/lib/experimentSpectrometer')
+  const button = Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').includes('一键采集'))
+  assertEnergy(button, '未找到一键采集按钮')
+  assertEnergy(!button.disabled, '一键采集按钮当前不可用，无法验证 LIBS 切换')
+  clearRequests()
+  button.click()
+  await sleep(300)
+  assertEnergy(specDraft.mode === 'libs', '点击一键采集后 specDraft.mode 未自动切到 libs，实际 ' + specDraft.mode)
+  assertEnergy(specDraft.triggerMode === 'hardware', '点击一键采集后 specDraft.triggerMode 未自动切到 hardware，实际 ' + specDraft.triggerMode)
+  const modeSelect = document.querySelector('[aria-label="采集模式"]')
+  assertEnergy(modeSelect && modeSelect.value === 'libs', '光谱仪面板采集模式下拉框未同步为 LIBS')
+  const badge = document.querySelector('.oneclick-statusbar .oneclick-badge')
+  assertEnergy(badge && badge.textContent.indexOf('等待首帧光谱') === 0, '状态横条未显示等待首帧光谱文案，实际 ' + (badge ? badge.textContent : '无横条'))
+  const started = getRequests('/api/experiment/one-click/start')
+  assertEnergy(started.length === 1, '一键采集未发起 start 请求')
+  const body = started[0].body
+  assertEnergy(Boolean(body && body.spec_params), 'start 请求缺少 spec_params')
+  assertEnergy(body && body.spec_params.mode === 'libs', 'start 请求 spec_params.mode 未为 libs')
+  assertEnergy(body && body.spec_params.trigger_mode === 'hardware', 'start 请求 spec_params.trigger_mode 未为 hardware')
+  assertEnergy(body && body.use_spectrometer === true, 'start 请求 use_spectrometer 未为 true')
+  return { mode: specDraft.mode, triggerMode: specDraft.triggerMode, badge: badge ? badge.textContent : '' }
+}
+
 window.__WORKBENCH_FIXTURE__ = {
   verifyEnergyLayout,
   verifyEnergyTrend,
+  verifyOneClickLibsMode,
   ready: true,
   entered: entered,
   workbenchRendered: Boolean(document.querySelector('.workbench-grid')),
@@ -736,3 +825,9 @@ window.__WORKBENCH_FIXTURE__ = {
 }
 updateBadge()
 console.log('[workbench-fixture] ready', window.__WORKBENCH_FIXTURE__)
+
+// 可选自检：?oneclick=1 时点击一键采集并验证光谱仪草稿被强制切到 LIBS
+if (FIXTURE.oneClickCheck) {
+  const oneClickResult = await verifyOneClickLibsMode()
+  console.log('[workbench-fixture] one-click LIBS switch', JSON.stringify(oneClickResult))
+}

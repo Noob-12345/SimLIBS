@@ -28,6 +28,8 @@ const props = defineProps<{
   showLegacyTrail?: boolean
   legacyLabel?: string
   compact?: boolean
+  highlightPos?: { x: number; y: number; label?: string } | null
+  errorPos?: { x: number; y: number; fromX?: number; fromY?: number; label?: string } | null
 }>()
 
 // Legacy coordinate groups (older epoch) are hidden by default; only rendered when explicitly revealed; never fake-connected.
@@ -41,7 +43,49 @@ const geom = computed(() => computeScreenGeometry(
   props.boundaryCorners,
   renderSegments.value,
   props.fixedFrame,
+  {
+    highlight: props.highlightPos ? [props.highlightPos.x, props.highlightPos.y] : null,
+    errorPoint: props.errorPos ? [props.errorPos.x, props.errorPos.y] : null,
+    errorFrom: props.errorPos && props.errorPos.fromX != null && props.errorPos.fromY != null
+      ? [props.errorPos.fromX, props.errorPos.fromY] : null,
+  },
 ))
+
+const highlightLabelPos = computed(() => {
+  const point = geom.value.highlightPoint
+  if (!point || !props.highlightPos) return { x: 150, y: 20 }
+  const label = props.highlightPos.label ?? ''
+  const approxW = Math.max(30, label.length * 5.2 + 6)
+  let lx = point[0]
+  let ly = point[1] - 15
+  if (ly < 14) ly = point[1] + 18
+  lx = Math.max(approxW / 2 + 2, Math.min(SCREEN_VB_W - approxW / 2 - 2, lx))
+  ly = Math.max(14, Math.min(SCREEN_VB_H - 6, ly))
+  return { x: lx, y: ly }
+})
+
+const errorLabelPos = computed(() => {
+  const point = geom.value.errorPoint
+  if (!point || !props.errorPos) return { x: 150, y: 20 }
+  const label = props.errorPos.label ?? ''
+  const approxW = Math.max(34, label.length * 5.2 + 8)
+  let lx = point[0]
+  let ly = point[1] - 16
+  if (ly < 14) ly = point[1] + 20
+  lx = Math.max(approxW / 2 + 2, Math.min(SCREEN_VB_W - approxW / 2 - 2, lx))
+  ly = Math.max(14, Math.min(SCREEN_VB_H - 6, ly))
+  return { x: lx, y: ly }
+})
+
+const errorCrossPath = computed(() => {
+  const point = geom.value.errorPoint
+  if (!point) return ''
+  const s = 4.5
+  return 'M ' + (point[0] - s).toFixed(2) + ' ' + (point[1] - s).toFixed(2)
+    + ' L ' + (point[0] + s).toFixed(2) + ' ' + (point[1] + s).toFixed(2)
+    + ' M ' + (point[0] + s).toFixed(2) + ' ' + (point[1] - s).toFixed(2)
+    + ' L ' + (point[0] - s).toFixed(2) + ' ' + (point[1] + s).toFixed(2)
+})
 
 
 const screenPath = computed(() => {
@@ -204,6 +248,23 @@ function onMouseDown(event: MouseEvent) {
         <path class="live-cross" :d="liveCross" />
         <circle class="live-core" :cx="livePoint.cx" :cy="livePoint.cy" r="3.4" />
       </g>
+      <!-- 一键采集脉冲高亮：琥珀橙色脉冲定位光标 -->
+      <g v-if="geom.highlightPoint" class="shot-highlight">
+        <circle class="shot-highlight-halo" :cx="geom.highlightPoint[0]" :cy="geom.highlightPoint[1]" r="9.5" />
+        <circle class="shot-highlight-ring" :cx="geom.highlightPoint[0]" :cy="geom.highlightPoint[1]" r="5.2" />
+        <circle class="shot-highlight-core" :cx="geom.highlightPoint[0]" :cy="geom.highlightPoint[1]" r="2.6" />
+        <text class="shot-highlight-label" :x="highlightLabelPos.x" :y="highlightLabelPos.y" text-anchor="middle">{{ highlightPos?.label }}</text>
+      </g>
+      <!-- 超限错误高亮：红色虚线越界段 + 猩红错误光晕 + × 叉号 -->
+      <g v-if="geom.errorPoint" class="bounds-error">
+        <line v-if="geom.errorFromPoint" class="bounds-error-segment"
+          :x1="geom.errorFromPoint[0]" :y1="geom.errorFromPoint[1]"
+          :x2="geom.errorPoint[0]" :y2="geom.errorPoint[1]" />
+        <circle class="bounds-error-halo" :cx="geom.errorPoint[0]" :cy="geom.errorPoint[1]" r="11" />
+        <circle class="bounds-error-ring" :cx="geom.errorPoint[0]" :cy="geom.errorPoint[1]" r="5.2" />
+        <path class="bounds-error-cross" :d="errorCrossPath" />
+        <text class="bounds-error-label" :x="errorLabelPos.x" :y="errorLabelPos.y" text-anchor="middle">{{ errorPos?.label }}</text>
+      </g>
       </g>
     </svg>
     <div class="hud hud-tl" :title="instructionPreview">
@@ -220,6 +281,8 @@ function onMouseDown(event: MouseEvent) {
       <span v-if="hasMockTrail" class="legend-item"><i class="legend-dot legend-mock"></i>{{ TRAIL_LEGEND_MOCK }}</span>
       <span class="legend-item"><i class="legend-dot legend-plan"></i>计划</span>
       <span class="legend-item"><i class="legend-dot legend-traveled"></i>已走</span>
+      <span v-if="geom.highlightPoint" class="legend-item"><i class="legend-dot legend-highlight"></i>脉冲位置</span>
+      <span v-if="geom.errorPoint" class="legend-item"><i class="legend-dot legend-error"></i>超限</span>
     </div>
   </div>
 </template>
@@ -323,6 +386,32 @@ function onMouseDown(event: MouseEvent) {
 .legend-traveled { background: var(--bad) }
 .legend-mock { background: color-mix(in srgb, var(--bad) 40%, transparent); border: 1px dashed var(--bad) }
 .legend-legacy { background: color-mix(in srgb, var(--bad) 25%, transparent); border: 1px dotted var(--bad) }
+
+/* 一键采集脉冲高亮：琥珀橙色脉冲定位光标 */
+.shot-highlight-halo { fill: color-mix(in srgb, #f59e0b 22%, transparent); stroke: color-mix(in srgb, #f59e0b 45%, transparent); stroke-width: 1; transform-box: fill-box; transform-origin: center; animation: shot-pulse 1.6s ease-in-out infinite }
+.shot-highlight-ring { fill: none; stroke: #f59e0b; stroke-width: 1.6 }
+.shot-highlight-core { fill: #f59e0b; stroke: var(--panel); stroke-width: 1 }
+.shot-highlight-label { fill: #b45309; font-size: 9px; font-weight: 600; font-family: var(--font-ui); paint-order: stroke; stroke: var(--panel); stroke-width: 2.5px; dominant-baseline: middle }
+:global(:root[data-theme='dark'] .stage-trajectory-screen .shot-highlight-halo) { fill: color-mix(in srgb, #f59e0b 25%, transparent); stroke: color-mix(in srgb, #f59e0b 50%, transparent) }
+:global(:root[data-theme='dark'] .stage-trajectory-screen .shot-highlight-ring) { stroke: #fbbf24 }
+:global(:root[data-theme='dark'] .stage-trajectory-screen .shot-highlight-core) { fill: #fbbf24 }
+:global(:root[data-theme='dark'] .stage-trajectory-screen .shot-highlight-label) { fill: #fcd34d }
+@keyframes shot-pulse { 0%, 100% { transform: scale(1); opacity: .55 } 50% { transform: scale(1.45); opacity: 1 } }
+@media (prefers-reduced-motion: reduce) { .shot-highlight-halo { animation: none } }
+
+/* 超限错误高亮：红色虚线越界段 + 猩红错误光晕 + × 叉号 */
+.bounds-error-segment { stroke: var(--bad); stroke-width: 1.8; stroke-dasharray: 4 3; opacity: .85 }
+.bounds-error-halo { fill: color-mix(in srgb, var(--bad) 18%, transparent); stroke: color-mix(in srgb, var(--bad) 45%, transparent); stroke-width: 1; transform-box: fill-box; transform-origin: center; animation: err-pulse 2s ease-in-out infinite }
+.bounds-error-ring { fill: none; stroke: var(--bad); stroke-width: 1.8 }
+.bounds-error-cross { stroke: var(--bad); stroke-width: 2; stroke-linecap: round; fill: none }
+.bounds-error-label { fill: var(--bad); font-size: 9px; font-weight: 700; font-family: var(--font-ui); paint-order: stroke; stroke: var(--panel); stroke-width: 2.5px; dominant-baseline: middle }
+@keyframes err-pulse { 0%, 100% { transform: scale(1); opacity: .5 } 50% { transform: scale(1.3); opacity: .9 } }
+@media (prefers-reduced-motion: reduce) { .bounds-error-halo { animation: none } }
+
+/* 图例补充项 */
+.legend-highlight { background: #f59e0b }
+:global(:root[data-theme='dark'] .stage-trajectory-screen .legend-highlight) { background: #fbbf24 }
+.legend-error { background: var(--bad); border: 1px solid var(--bad) }
 
 .trace-traveled.is-legacy { stroke-dasharray: 2 4; opacity: .45 }
 .trail-legacy-label { fill: var(--warn); font-size: 8px; paint-order: stroke; stroke: var(--panel); stroke-width: 2.5px }

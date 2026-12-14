@@ -12,11 +12,13 @@ import {
   ensureExperimentConnected,
   initStage, saveStageParams,
   saveSpectrometerConfig, saveEnergymeterConfig,
+  refreshExperimentStatus,
 } from '../lib/experiment'
 import { checkRuntime, openRuntimeDiagnostics, recheckRuntime, runtime, service, type ExperimentDeviceDiagnostic } from '../lib/backend'
 import { coordinatorState, ensureCoordinatorConnected, startOneClickAcquisition, stopOneClickAcquisition, type OneClickStartPayload } from '../lib/experimentCoordinator'
-import { specMeasurePayload, specRunBlockedForStart, specState } from '../lib/experimentSpectrometer'
+import { specDraft, specMeasurePayload, specRunBlockedForStart, specState } from '../lib/experimentSpectrometer'
 import { probeSpectrometers, selectedDevice, selectedDriver, spectrometerDevices, spectrometerSessionReady } from '../lib/spectrometerDevices'
+import { stageBoundsError, clearStageBoundsError, validateStageScriptBounds } from '../lib/stageTrajectory'
 import { energyState, energyDraft, energyDurationSeconds, energyAvgCountChange } from '../lib/experimentEnergy'
 import { page } from '../lib/workbench'
 import { spectrumBrowserSource } from '../lib/workbench'
@@ -350,6 +352,14 @@ const workbenchNoReport = computed(() => !runtime.checking && !runtime.report)
 // 联合采集按所需设备（位移平台）的实际可用性判断：平台真正不可用时禁止开始。
 const oneClickStartBlocked = computed(() => stageUnavailable.value || specRunBlockedForStart() || spectrometerDevices.switching)
 
+// 一键采集禁用原因按具体来源给出准确提示，不把所有原因都写成位移平台不可用
+const oneClickBlockedReason = computed(() => {
+  if (stageUnavailable.value) return '位移平台不可用：' + (stageDiagnostic.value?.summary || '驱动错误') + '，请先修复'
+  if (specRunBlockedForStart() && !coordinatorState.active) return '光谱仪采集运行中，请先停止后再开始联合采集'
+  if (spectrometerDevices.switching) return '正在切换光谱仪，请稍候再开始联合采集'
+  return ''
+})
+
 // 遮罩关闭：仅本次页面会话有效；设备成功复联后清除，重新断开会再次提示
 const dismissedMasks = reactive(new Set<string>())
 watch([
@@ -440,11 +450,11 @@ const oneClickBannerVisible = computed(() =>
 const oneClickPhaseBadge = computed(() => {
   const phase = coordinatorState.phase
   if (phase === 'pre_roll') return { text: '准备中 · 预采集 1 秒', cls: 'is-prep' }
-  if (phase === 'waiting_spectrum') return { text: '等待光谱仪首帧触发…', cls: 'is-waiting' }
-  if (phase === 'running') return { text: '联合采集中 · 位移台已启动', cls: 'is-running' }
+  if (phase === 'waiting_spectrum') return { text: '等待首帧光谱…', cls: 'is-waiting' }
+  if (phase === 'running') return { text: coordinatorState.useEnergymeter ? '同步采集中 · 能量计与位移台已启动' : '同步采集中 · 位移台已启动', cls: 'is-running' }
   if (phase === 'completed') return { text: '联合采集完成', cls: 'is-done' }
   if (phase === 'stopped') return { text: '已停止', cls: 'is-stopped' }
-  if (phase === 'error') return { text: '异常', cls: 'is-error' }
+  if (phase === 'error') return { text: '采集异常', cls: 'is-error' }
   return { text: '待命', cls: 'is-idle' }
 })
 const oneClickDeltaText = computed(() => {
@@ -457,15 +467,24 @@ const oneClickError = computed(() => coordinatorState.error || coordinatorState.
 
 function dismissOverlay(key: string) { dismissedMasks.add(key) }
 
-function onStartOneClick() {
+async function onStartOneClick() {
   oneClickDismissed.value = false
   if (oneClickStartBlocked.value) {
-    state.error = '位移平台不可用：' + (stageDiagnostic.value?.summary || '驱动错误') + '，请先修复后再开始联合采集'
+    state.error = oneClickBlockedReason.value || '当前无法启动联合采集'
     return
   }
   if (!state.initialized) { state.error = '位移平台尚未初始化，请先初始化平台'; return }
   const script = (state.scriptText || '').trim()
   if (!script) { state.error = '位移台脚本为空，请先填写运动脚本'; return }
+  // 启动前刷新最新硬件实时坐标，再按共享超限校验拦截越界脚本
+  try { await refreshExperimentStatus() } catch { /* 沿用最新 SSE 坐标 */ }
+  const boundsViolation = validateStageScriptBounds(script, state.xPos, state.yPos, state.travelLimits)
+  if (boundsViolation != null) {
+    stageBoundsError.value = boundsViolation
+    state.error = boundsViolation.message
+    return
+  }
+  clearStageBoundsError()
   state.error = ''
   function positiveNumber(raw: string): number | null {
     const trimmed = raw.trim()
@@ -493,6 +512,11 @@ function onStartOneClick() {
     return
   }
   const useSpectrometer = spectrometerSessionReady()
+  // 新逻辑以首帧光谱触发能量计与位移台：不能无光谱仪启动
+  if (!useSpectrometer) {
+    state.error = '一键采集需要 Avantes 光谱仪就绪，请先连接光谱仪后再开始'
+    return
+  }
   const useEnergymeter = energymeterDiagnostic.value?.state === 'ok'
   const thresholdNumber = thresholdCleaned === '' ? null : Number(thresholdCleaned)
   const triggerLower = typeof energyPresets?.trigger_min === 'number' && energyPresets.trigger_min > 0 ? energyPresets.trigger_min : 0
@@ -507,8 +531,9 @@ function onStartOneClick() {
     state.error = '采集时间需为正数（秒）'
     return
   }
-  if (!useSpectrometer && !useEnergymeter) { state.error = '一键采集需要至少一个可用设备（光谱仪或能量计），请先修复后再开始'; return }
-  // 仅实际使用光谱仪时校验 specDraft；其他就绪失败用各自准确提示
+  // 强制把光谱仪面板切到 LIBS：无论当前采集模式，下拉框、摘要文案与 LIBS 参数项立即同步刷新
+  specDraft.mode = 'libs'
+  specDraft.triggerMode = 'hardware'
   let specParams: OneClickStartPayload['spec_params'] | undefined
   if (useSpectrometer) {
     const specBuilt = specMeasurePayload('libs')
@@ -612,7 +637,7 @@ onMounted(() => {
           <div class="workbench-controlbar-row is-primary">
             <button type="button" class="btn sm ghost" title="返回实验总览" @click="openModule('hub')"><AppIcon name="arrow" :size="14" />返回</button>
             <h2>联合实验工作台</h2>
-            <button type="button" class="btn sm" :class="oneClickRunning ? 'danger' : 'primary'" :disabled="(!oneClickRunning && oneClickStartBlocked) || (coordinatorState.busy && !oneClickRunning)" :title="!oneClickRunning && oneClickStartBlocked ? '位移平台不可用：' + (stageDiagnostic?.summary || '驱动错误') + '，请先修复' : ''" @click="oneClickRunning ? onStopOneClick() : onStartOneClick()">{{ oneClickRunning ? '停止一键采集' : '一键采集' }}</button>
+            <button type="button" class="btn sm" :class="oneClickRunning ? 'danger' : 'primary'" :disabled="(!oneClickRunning && oneClickStartBlocked) || (coordinatorState.busy && !oneClickRunning)" :title="!oneClickRunning && oneClickStartBlocked ? oneClickBlockedReason : ''" @click="oneClickRunning ? onStopOneClick() : onStartOneClick()">{{ oneClickRunning ? '停止一键采集' : '一键采集' }}</button>
           </div>
           <div class="workbench-controlbar-row is-secondary">
             <div class="workbench-controlbar-devices" role="group" aria-label="设备连接管理">

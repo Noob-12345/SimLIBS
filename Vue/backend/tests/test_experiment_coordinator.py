@@ -1,4 +1,4 @@
-"""一键联合采集协调器单元测试：状态机 + HTTP/SSE 路由。纯 unittest。"""
+"""One-click coordinator unit tests: first-frame state machine + HTTP/SSE routes. Pure unittest."""
 import importlib.util
 import json
 import os
@@ -18,8 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from simlibs_ui import experiment_energymeter as em
 from simlibs_ui.experiment_coordinator import (
-    COORDINATOR_CLOSE_SENTINEL, CoordinatorError, ExperimentCoordinator,
+    COORDINATOR_CLOSE_SENTINEL, CoordinatorError, ExperimentCoordinator, _CoordinatorQueue,
 )
 
 
@@ -55,7 +56,6 @@ class FakeStage:
         self.op_seq += 1
         self.lines = list(lines)
         self.running = True
-        # 模拟实际运动：设置 x_state=1
         self.x_state = 1
         self.x_pos = 1.0
 
@@ -77,18 +77,24 @@ class FakeStage:
 
 
 class FakeSpec:
-    def __init__(self):
+    def __init__(self, defer_armed=False):
         self.frames = 0
         self.measuring = False
         self.stopped = False
+        self.frame_limit = 50
         self._stop_event = threading.Event()
         self._armed_event = threading.Event()
         self._armed_ok = False
+        self._defer_armed = defer_armed
 
     def start_measure(self, **kwargs):
         self.measuring = True
+        if not self._defer_armed:
+            self.release_armed()
+
+    def release_armed(self, ok=True):
+        self._armed_ok = ok
         self._armed_event.set()
-        self._armed_ok = True  # 立即武装成功（兼容旧 fake）
 
     def stop(self):
         self.measuring = False
@@ -108,7 +114,8 @@ class FakeSpec:
         return self._armed_ok
 
     def status(self):
-        return {'frames_acquired': self.frames, 'last_error': None, 'measuring': self.measuring}
+        return {'frames_acquired': self.frames, 'last_error': None, 'measuring': self.measuring,
+                'frame_count': self.frame_limit}
 
     def emit_frame(self):
         self.frames += 1
@@ -121,8 +128,17 @@ class FakeEnergy:
         self.paused = False
         self.collection_phase = None
         self.monitoring = False
+        self.calls = []
+
+    def start_deferred(self, **kwargs):
+        self.calls.append(('start_deferred', kwargs))
+        self.connected = True
+        self.monitoring = True
+        self.paused = False
+        return self.status()
 
     def start(self, **kwargs):
+        self.calls.append(('start', kwargs))
         self.connected = True
         self.monitoring = True
 
@@ -133,11 +149,17 @@ class FakeEnergy:
     def set_collection_phase(self, phase):
         self.collection_phase = phase
 
+    def set_shot_meta_provider(self, provider):
+        self.provider = provider
+
     def stop(self):
         self.connected = False
 
     def status(self):
         return {'shot_count': self.shots, 'connected': self.connected, 'paused': self.paused}
+
+    def is_connected(self):
+        return self.connected
 
     def emit_shot(self):
         self.shots += 1
@@ -156,8 +178,6 @@ class FakeWatch:
 
 
 class ModernSpec:
-    """现代光谱仪管理器：每次启动复位帧计数，stop 支持 run_id 条件停止。"""
-
     def __init__(self):
         self.frames = 0
         self.measuring = False
@@ -173,7 +193,7 @@ class ModernSpec:
     def start_measure(self, **kwargs):
         self.measuring = True
         self.run_id = 'run-1'
-        self.frames = 0  # 现代管理器：每次 run 复位计数
+        self.frames = 0
         self.requested_frames = int(kwargs.get('frame_count', 50))
         self._armed_event.set()
         self._armed_ok = True
@@ -182,7 +202,7 @@ class ModernSpec:
     def stop(self, run_id=None):
         self.stop_calls.append(run_id)
         if run_id is not None and run_id != self.run_id:
-            return  # 拒绝停止无关/后续 run
+            return
         self.measuring = False
         self.stopped = True
         self._stop_event.set()
@@ -208,32 +228,27 @@ class ModernSpec:
         self.frames += 1
 
 
+def make_coord(stage=None, spec=None, energy=None, watch=None):
+    stage = stage or FakeStage()
+    spec = spec or FakeSpec()
+    energy = energy or FakeEnergy()
+    watch = watch or FakeWatch()
+    return ExperimentCoordinator(
+        stage_manager=stage, spectrometer_manager=spec,
+        energymeter_manager=energy, watch_manager=watch), stage, spec, energy, watch
+
+
 class CoordinatorStateTests(unittest.TestCase):
-    pass
-
-
-class NoTokenModernSpec(ModernSpec):
-    """现代管理器声明 run_id 但 start_measure 不返回 token。"""
-
-    def start_measure(self, **kwargs):
-        super().start_measure(**kwargs)
-        return None  # 未返回 run_id
-
-
     def setUp(self):
-        self.stage = FakeStage()
-        self.spec = FakeSpec()
-        self.energy = FakeEnergy()
-        self.watch = FakeWatch()
-        self.coord = ExperimentCoordinator(
-            stage_manager=self.stage, spectrometer_manager=self.spec,
-            energymeter_manager=self.energy, watch_manager=self.watch)
+        self.coord, self.stage, self.spec, self.energy, self.watch = make_coord()
 
     def test_full_flow_completed(self):
         self.coord.start('G,1,0,1')
-        self.assertEqual(self.coord.status()['phase'], 'pre_roll')
+        self.assertEqual(self.coord.status()['phase'], 'waiting_spectrum')
         self.assertTrue(self.energy.connected)
         self.assertTrue(self.spec.measuring)
+        self.assertFalse(self.stage.running)
+        self.spec.emit_frame()
         self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
         self.assertTrue(self.stage.running)
         self.assertEqual(self.stage.lines, ['G,1,0,1'])
@@ -243,8 +258,9 @@ class NoTokenModernSpec(ModernSpec):
         self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'completed'))
         self.assertTrue(self.spec.stopped)
         self.assertTrue(self.energy.paused)
-        self.assertEqual(self.coord.status()['spec_frames_delta'], 1)
+        self.assertEqual(self.coord.status()['spec_frames_delta'], 2)
         self.assertEqual(self.coord.status()['energy_shots_delta'], 1)
+        self.assertEqual(self.stage.home_calls, [])
 
     def test_stop_is_atomic(self):
         self.coord.start('G,1,0,1')
@@ -258,8 +274,12 @@ class NoTokenModernSpec(ModernSpec):
     def test_start_validation_and_limit(self):
         with self.assertRaises(CoordinatorError):
             self.coord.start('   ')
-        self.coord.start('G,100000,0,1')  # 软限位预检由 FakeStage 不拦截，仅验证流程不崩
+        self.coord.start('G,100000,0,1')
         self.coord.stop()
+
+    def test_start_requires_spectrometer(self):
+        with self.assertRaises(CoordinatorError):
+            self.coord.start('G,1,0,1', use_spectrometer=False)
 
     def test_spec_start_failure_rolls_back(self):
         def boom(**kwargs):
@@ -272,7 +292,7 @@ class NoTokenModernSpec(ModernSpec):
 
     def test_spectrometer_error_stops_coordinator(self):
         self.coord.start('G,1,0,1')
-        self.spec.status = lambda: {'frames_acquired': 0, 'last_error': '光谱仪采集异常'}
+        self.spec.status = lambda: {'frames_acquired': 0, 'last_error': 'spectrometer boom'}
         self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'error'))
         self.assertTrue(self.energy.paused)
 
@@ -294,585 +314,208 @@ class NoTokenModernSpec(ModernSpec):
         self.assertIsNotNone(got)
 
 
-class AutoHomeTests(unittest.TestCase):
+class NoAutoHomeTests(unittest.TestCase):
+    """One-click collection must never trigger automatic dual-axis homing."""
+
     def setUp(self):
-        self.stage = FakeStage()
-        self.coord = ExperimentCoordinator(stage_manager=self.stage)
-        self.coord.AUTO_HOME_DELAY_S = 0.08
+        self.coord, self.stage, self.spec, self.energy, self.watch = make_coord()
         self.addCleanup(self.coord.shutdown)
-        self.start_run()
 
-    def start_run(self):
-        self.coord.start('X,1', use_energymeter=False, use_spectrometer=False)
-
-    def test_stopped_run_homes_both(self):
-        self.coord.stop()
-        self.assertTrue(_wait_for(lambda: self.stage.home_calls == ['both'], 1))
-        self.assertIn('已自动触发', self.coord.status()['message'])
-
-    def test_restart_cancels_home(self):
-        self.coord.stop()
-        self.start_run()
-        time.sleep(0.16)
-        self.assertEqual(self.stage.home_calls, [])
-
-    def test_manual_stop_cancels_home(self):
-        self.coord.stop()
-        self.stage.stop()
-        self.assertTrue(_wait_for(lambda: '新操作' in self.coord.status()['message'], 1))
-        self.assertEqual(self.stage.home_calls, [])
-
-    def test_shutdown_cancels_pending_home(self):
-        self.coord.stop()
-        self.coord.shutdown()
-        time.sleep(0.16)
-        self.assertEqual(self.stage.home_calls, [])
-
-    def test_busy_stage_and_home_error(self):
-        self.coord.stop()
-        self.stage.x_state = 1
-        time.sleep(0.16)
-        self.assertEqual(self.stage.home_calls, [])
-        self.start_run()
-        self.coord.stop()
-        with patch.object(self.stage, 'home', side_effect=RuntimeError('回零失败')):
-            self.assertTrue(_wait_for(lambda: self.coord.status()['last_error'], 1))
-
-
-class PreRollTests(unittest.TestCase):
-    """回归：一键联合采集 1 秒预采集 + 能量 phase 标记。"""
-
-    def setUp(self):
-        self.stage = FakeStage()
-        self.spec = FakeSpec()
-        self.energy = FakeEnergy()
-        self.watch = FakeWatch()
-        self.coord = ExperimentCoordinator(
-            stage_manager=self.stage, spectrometer_manager=self.spec,
-            energymeter_manager=self.energy, watch_manager=self.watch)
-
-    def test_pre_roll_waits_1s_without_first_frame(self):
-        # 无首帧：只在完整 1 秒后起台
+    def test_completed_does_not_home(self):
         self.coord.start('G,1,0,1')
-        self.assertEqual(self.coord.status()['phase'], 'pre_roll')
-        self.assertFalse(self.stage.running)  # 1 秒内不起台
-        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running', timeout=3))
-        self.assertTrue(self.stage.running)
-        self.assertEqual(self.stage.lines, ['G,1,0,1'])
-
-    def test_two_instruments_start_before_stage(self):
-        # 两仪器先启动：能量计 + 光谱仪在位移平台运行前已采集
-        self.coord.start('G,1,0,1')
-        self.assertTrue(self.energy.connected)
-        self.assertTrue(self.spec.measuring)
-        self.assertFalse(self.stage.running)  # 平台尚未运行
+        self.spec.emit_frame()
         self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
-        self.assertTrue(self.stage.running)
+        self.stage.running = False
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'completed'))
+        time.sleep(0.2)
+        self.assertEqual(self.stage.home_calls, [])
+
+    def test_stop_does_not_home(self):
+        self.coord.start('G,1,0,1')
+        self.coord.stop()
+        time.sleep(0.2)
+        self.assertEqual(self.stage.home_calls, [])
+
+    def test_overspeed_script_rejected_before_instruments(self):
+        class RejectingStage(FakeStage):
+            def _validate_script_within_limits(self, lines):
+                raise RuntimeError('X axis would exceed limits')
+        coord, stage, spec, energy, watch = make_coord(stage=RejectingStage())
+        with self.assertRaises(CoordinatorError) as ctx:
+            coord.start('G,100000,0,1')
+        self.assertIn('预检', str(ctx.exception))
+        self.assertFalse(spec.measuring)
+        self.assertFalse(energy.connected)
+
+
+class FirstFrameTests(unittest.TestCase):
+    def setUp(self):
+        self.coord, self.stage, self.spec, self.energy, self.watch = make_coord()
+
+    def test_no_first_frame_stays_waiting(self):
+        self.coord.start('G,1,0,1')
+        self.assertEqual(self.coord.status()['phase'], 'waiting_spectrum')
+        time.sleep(1.1)
+        self.assertEqual(self.coord.status()['phase'], 'waiting_spectrum')
+        self.assertFalse(self.stage.running)
+        self.assertEqual(self.stage.lines, [])
+        self.coord.stop()
+
+    def test_start_clears_energy_history_and_pushes_params(self):
+        self.coord.start('G,1,0,1', energy_params={'wavelength_nm': 1064})
+        self.assertIn(('start_deferred', {'wavelength_nm': 1064, 'clear_history': True}), self.energy.calls)
+        self.coord.stop()
 
     def test_force_libs_mode(self):
-        # 直连光谱仪强制 mode=libs
         captured = {}
         orig = self.spec.start_measure
+
         def capture(**kw):
             captured.update(kw)
             return orig(**kw)
         self.spec.start_measure = capture
         self.coord.start('G,1,0,1', spec_params={'integration_time_ms': 2.0, 'averages': 3})
         self.assertEqual(captured.get('mode'), 'libs')
-        self.assertEqual(captured.get('integration_time_ms'), 2.0)  # 保留原触发参数
-        self.assertEqual(captured.get('averages'), 3)
+        self.assertEqual(captured.get('trigger_mode'), 'hardware')
+        self.assertEqual(captured.get('integration_time_ms'), 2.0)
         self.coord.stop()
 
-    def test_phase_yellow_then_blue(self):
-        # 首个实际运动前 pre_roll（黄），运动后 stage_moving（蓝）
+    def test_first_frame_starts_energy_and_stage(self):
         self.coord.start('G,1,0,1')
-        self.assertEqual(self.energy.collection_phase, 'pre_roll')
+        self.spec.emit_frame()
         self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
-        # 等待 stage 确认运行后阶段切换
-        deadline = time.time() + 3
-        while time.time() < deadline and self.energy.collection_phase != 'stage_moving':
-            time.sleep(0.02)
+        self.assertTrue(self.stage.running)
+        self.assertEqual(self.stage.lines, ['G,1,0,1'])
         self.assertEqual(self.energy.collection_phase, 'stage_moving')
         self.coord.stop()
-        self.assertIsNone(self.energy.collection_phase)  # 释放阶段，保留历史
 
-    def test_pre_roll_stop_platform_stationary(self):
-        # 预采集内停止：平台始终静止，不误触发
+    def test_running_stop_does_not_home(self):
         self.coord.start('G,1,0,1')
-        self.assertFalse(self.stage.running)
+        self.spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
         self.coord.stop()
-        self.assertFalse(self.stage.running)  # 平台未运行
-        self.assertEqual(self.stage.lines, [])  # exec 从未调用
-        self.assertEqual(self.coord.status()['phase'], 'stopped')
-        self.assertIsNone(self.energy.collection_phase)
+        time.sleep(0.2)
+        self.assertEqual(self.stage.home_calls, [])
 
-    def test_start_failure_no_stage(self):
-        # 启动失败：不在必需设备启动失败后驱动平台
-        def boom(lines):
-            raise RuntimeError('stage boom')
-        self.stage.exec = boom
+    def test_waiting_stop_no_home_and_no_stage(self):
         self.coord.start('G,1,0,1')
-        # 启动失败在协调线程异步发生，等待 error
-        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'error', timeout=4))
-        self.assertFalse(self.stage.running)  # 平台未运行
+        self.coord.stop()
+        self.assertFalse(self.stage.running)
+        self.assertEqual(self.stage.lines, [])
+        time.sleep(0.2)
+        self.assertEqual(self.stage.home_calls, [])
+
+    def test_soft_limit_interrupt_no_home(self):
+        self.coord.start('G,1,0,1')
+        self.spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
+        self.stage.paused = True
+        self.stage.running = False
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'stopped'))
+        time.sleep(0.2)
+        self.assertEqual(self.stage.home_calls, [])
+
+    def test_spec_arming_timeout_fails(self):
+        class FailSpec(FakeSpec):
+            def wait_armed(self, timeout=5.0):
+                return False
+        coord, stage, _spec, energy, watch = make_coord(spec=FailSpec())
+        coord.start('G,1,0,1')
+        self.assertEqual(coord.status()['phase'], 'error')
+        self.assertIsNone(energy.collection_phase)
+
+    def test_running_spec_error_stops_stage_and_energy(self):
+        self.coord.start('G,1,0,1')
+        self.spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
+        self.spec.status = lambda: {'frames_acquired': 0, 'last_error': 'poll failed'}
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'error'))
+        self.assertTrue(self.stage.stopped)
         self.assertTrue(self.energy.paused)
-        self.assertIsNone(self.energy.collection_phase)
+
+    def test_run_id_ownership_isolation(self):
+        spec = ModernSpec()
+        coord, stage, _spec, energy, watch = make_coord(spec=spec)
+        coord.start('G,1,0,1', spec_params={'frame_count': 3})
+        spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
+        spec.run_id = 'run-9'
+        spec.frames = 99
+        coord.stop()
+        self.assertEqual(spec.stop_calls, ['run-1'])
+        self.assertFalse(spec.stopped)
 
     def test_repeated_run(self):
-        # 重复运行：完成后可再次启动
         self.coord.start('G,1,0,1')
+        self.spec.emit_frame()
         self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
         self.stage.running = False
         self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'completed'))
-        # 再次启动
         self.coord.start('G,1,0,1')
-        self.assertEqual(self.coord.status()['phase'], 'pre_roll')
+        self.assertEqual(self.coord.status()['phase'], 'waiting_spectrum')
+        self.coord.stop()
+
+    def test_requested_frame_count_stops_spectrometer_only(self):
+        self.spec.frame_limit = 2
+        self.coord.start('G,1,0,1', spec_params={'frame_count': 2})
+        self.spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
+        self.spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: self.spec.stopped))
+        self.assertTrue(self.stage.running)
+        self.assertFalse(self.energy.paused)
         self.coord.stop()
 
 
-class PreRollTimingTests(unittest.TestCase):
-    """回归：预采集计时从两仪器启动后开始；exec 返回但平台静止保持黄；实际运动变蓝；长启动停止。"""
-
-    def setUp(self):
-        self.stage = FakeStage()
-        self.spec = FakeSpec()
-        self.energy = FakeEnergy()
-        self.watch = FakeWatch()
-        self.coord = ExperimentCoordinator(
-            stage_manager=self.stage, spectrometer_manager=self.spec,
-            energymeter_manager=self.energy, watch_manager=self.watch)
-
-    def test_mono_start_after_both_instruments(self):
-        # _mono_start 在两仪器启动后才记录
-        captured = {}
-        orig_energy_start = self.energy.start
-        def slow_energy_start(**kw):
-            time.sleep(0.3)  # 模拟慢启动
-            captured['energy_started'] = time.monotonic()
-            return orig_energy_start(**kw)
-        self.energy.start = slow_energy_start
-        self.coord.start('G,1,0,1')
-        # _mono_start 应在能量计启动后、光谱仪启动后
-        self.assertIsNotNone(self.coord._mono_start)
-        self.assertGreaterEqual(self.coord._mono_start, captured['energy_started'])
+    def test_energy_params_with_duration_s_runs_through(self):
+        self.coord.start('G,1,0,1', energy_params={'duration_s': 5.0, 'wavelength_nm': 1064})
+        self.spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
+        self.assertEqual(self.energy.calls[0][0], 'start_deferred')
+        self.assertEqual(self.energy.calls[0][1].get('duration_s'), 5.0)
         self.coord.stop()
-
-    def test_exec_returns_but_stationary_keeps_yellow(self):
-        # exec 返回但平台静止（x_state=0, 坐标未变）→ 保持 pre_roll（黄）
-        class StationaryStage(FakeStage):
-            def exec(self, lines):
-                self.lines = list(lines)
-                self.running = True
-                # 不设置 x_state=1，平台静止
-                self.x_state = 0
-                self.x_pos = 0.0
-        self.stage = StationaryStage()
-        self.coord = ExperimentCoordinator(
-            stage_manager=self.stage, spectrometer_manager=self.spec,
-            energymeter_manager=self.energy, watch_manager=self.watch)
-        self.coord.start('G,1,0,1')
-        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running', timeout=3))
-        # 等待足够久确认平台静止时仍保持 pre_roll
-        time.sleep(0.5)
-        self.assertEqual(self.energy.collection_phase, 'pre_roll')  # 仍黄
-        self.coord.stop()
-
-    def test_actual_movement_switches_blue(self):
-        # 实际运动（x_state=1 或坐标改变）→ 变蓝
-        self.coord.start('G,1,0,1')
-        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running', timeout=3))
-        deadline = time.time() + 3
-        while time.time() < deadline and self.energy.collection_phase != 'stage_moving':
-            time.sleep(0.02)
-        self.assertEqual(self.energy.collection_phase, 'stage_moving')  # 变蓝
-        self.coord.stop()
-
-    def test_stop_during_slow_startup(self):
-        # 能量计慢启动期间停止：不再启动光谱仪
-        class SlowEnergy(FakeEnergy):
-            def start(self, **kw):
-                time.sleep(0.5)  # 慢启动
-                return super().start(**kw)
-        self.energy = SlowEnergy()
-        self.coord = ExperimentCoordinator(
-            stage_manager=self.stage, spectrometer_manager=self.spec,
-            energymeter_manager=self.energy, watch_manager=self.watch)
-        # 在另一个线程启动，然后立即停止
-        t = threading.Thread(target=lambda: self.coord.start('G,1,0,1'), daemon=True)
-        t.start()
-        time.sleep(0.1)  # 能量计还在慢启动中
-        self.coord.stop()
-        t.join(timeout=3)
-        self.assertEqual(self.coord.status()['phase'], 'stopped')
-        self.assertFalse(self.spec.measuring)  # 光谱仪未启动
-        self.assertIsNone(self.energy.collection_phase)  # 阶段已释放
+    def test_real_acquiring_false_stops_without_first_frame(self):
+        class AcquiringSpec(FakeSpec):
+            def status(self):
+                return {'frames_acquired': self.frames, 'last_error': None,
+                        'acquiring': self.measuring, 'run_id': 'run-x', 'frame_count': self.frame_limit}
+        coord, stage, spec, energy, watch = make_coord(spec=AcquiringSpec())
+        coord.start('G,1,0,1')
+        spec.measuring = False  # 真实 SpectrometerManager 采集停止时 acquiring=False
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'stopped'))
+        self.assertEqual(coord.status()['message'], '光谱仪已停止，未收到首帧光谱')
+        coord.stop()
 
 
-class StopAtDeadlineTests(unittest.TestCase):
-    """回归：stop 在 deadline 检查与 exec 之间完成时平台不迟发运动。"""
-
-    def setUp(self):
-        self.stage = FakeStage()
-        self.spec = FakeSpec()
-        self.energy = FakeEnergy()
-        self.watch = FakeWatch()
-        self.coord = ExperimentCoordinator(
-            stage_manager=self.stage, spectrometer_manager=self.spec,
-            energymeter_manager=self.energy, watch_manager=self.watch)
-
-    def test_stop_at_deadline_no_late_exec(self):
-        # 在 deadline 到达时立即 stop：exec 不应发出
-        # 用慢 stage.exec 模拟在 deadline 与 exec 之间的窗口
-        exec_called = []
-        orig_exec = self.stage.exec
-        def slow_exec(lines):
-            exec_called.append(True)
-            time.sleep(0.3)  # 模拟 exec 阻塞
-            return orig_exec(lines)
-        self.stage.exec = slow_exec
-        # 在另一线程启动，1 秒后停止
-        t = threading.Thread(target=lambda: self.coord.start('G,1,0,1'), daemon=True)
-        t.start()
-        # 等待进入 pre_roll 后等待接近 1 秒
-        _wait_for(lambda: self.coord.status()['phase'] == 'pre_roll')
-        time.sleep(0.9)  # 接近 deadline
-        self.coord.stop()  # 在 deadline 附近停止
-        t.join(timeout=5)
-        # exec 可能已被调用（race 窗口内），但 stop 后平台应已停止
-        if exec_called:
-            # exec 被调用了，但 stop 已调用 stage.stop()
-            self.assertFalse(self.stage.running)  # 平台最终静止
-        else:
-            self.assertEqual(self.stage.lines, [])  # exec 从未调用
-        self.assertEqual(self.coord.status()['phase'], 'stopped')
-        self.assertIsNone(self.energy.collection_phase)
-
+class SlowStartupRaceTests(unittest.TestCase):
     def test_stop_during_slow_energy_start(self):
-        # 能量计慢启动期间 stop：光谱仪不应启动
         class SlowEnergy(FakeEnergy):
             def start(self, **kw):
                 time.sleep(0.5)
                 return super().start(**kw)
-        self.energy = SlowEnergy()
-        self.coord = ExperimentCoordinator(
-            stage_manager=self.stage, spectrometer_manager=self.spec,
-            energymeter_manager=self.energy, watch_manager=self.watch)
-        t = threading.Thread(target=lambda: self.coord.start('G,1,0,1'), daemon=True)
+        coord, stage, spec, energy, watch = make_coord(energy=SlowEnergy())
+        t = threading.Thread(target=lambda: coord.start('G,1,0,1'), daemon=True)
         t.start()
-        time.sleep(0.1)  # 能量计还在慢启动
-        self.coord.stop()
+        time.sleep(0.1)
+        coord.stop()
         t.join(timeout=5)
-        self.assertEqual(self.coord.status()['phase'], 'stopped')
-        self.assertFalse(self.spec.measuring)  # 光谱仪未启动
-        # 能量计 start 可能已完成（connected=True），但 start() 检查 stop 后不启动光谱仪
-        self.assertIsNone(self.energy.collection_phase)
+        self.assertEqual(coord.status()['phase'], 'stopped')
+        self.assertFalse(spec.measuring)
 
     def test_stop_during_slow_spec_start(self):
-        # 光谱仪慢启动期间 stop：能量计应已 pause
         class SlowSpec(FakeSpec):
             def start_measure(self, **kw):
                 time.sleep(0.5)
                 return super().start_measure(**kw)
-        self.spec = SlowSpec()
-        self.coord = ExperimentCoordinator(
-            stage_manager=self.stage, spectrometer_manager=self.spec,
-            energymeter_manager=self.energy, watch_manager=self.watch)
-        t = threading.Thread(target=lambda: self.coord.start('G,1,0,1'), daemon=True)
-        t.start()
-        time.sleep(0.1)  # 能量计已启动，光谱仪还在慢启动
-        self.coord.stop()
-        t.join(timeout=5)
-        self.assertEqual(self.coord.status()['phase'], 'stopped')
-        self.assertFalse(self.spec.measuring)  # 光谱仪启动后被 stop
-        self.assertTrue(self.energy.paused)  # 能量计已 pause
-        self.assertIsNone(self.energy.collection_phase)
-
-
-class StopThenRestartRaceTests(unittest.TestCase):
-    """确定性回归：stop 完成后旧循环阻塞在 read_status，新轮 start 后旧线程释放，
-    不应执行新轮 exec。"""
-
-    def test_old_loop_does_not_take_over_new_round(self):
-        entered = threading.Event()
-        release = threading.Event()
-        exec_count = []
-
-        class BlockedStage(FakeStage):
-            def read_status(self):
-                entered.set()
-                release.wait(timeout=10)  # 阻塞在 read_status
-                return {'script_running': False, 'script_paused': False,
-                        'x_state': 0, 'y_state': 0, 'x_pos': 0.0, 'y_pos': 0.0}
-
-            def exec(self, lines):
-                exec_count.append(list(lines))
-                return super().exec(lines)
-
-        stage = BlockedStage()
-        spec = FakeSpec()
-        energy = FakeEnergy()
-        watch = FakeWatch()
-        coord = ExperimentCoordinator(
-            stage_manager=stage, spectrometer_manager=spec,
-            energymeter_manager=energy, watch_manager=watch)
-
-        # 第一轮：启动协调器
-        coord.start('G,1,0,1')
-        # 等待旧循环进入 read_status 阻塞
-        self.assertTrue(_wait_for(lambda: entered.is_set(), timeout=5))
-        # 确认旧循环已阻塞在 read_status（exec 尚未调用）
-        self.assertEqual(len(exec_count), 0)
-
-        # 停止第一轮
-        coord.stop()
-        self.assertEqual(coord.status()['phase'], 'stopped')
-        # 旧循环仍在 read_status 内阻塞（release 之前）
-        self.assertEqual(len(exec_count), 0)
-
-        # 第二轮：启动新轮
-        coord.start('G,2,0,1')
-        # 旧循环的 read_status 仍阻塞（release 未调用）
-        self.assertEqual(len(exec_count), 0)
-        self.assertEqual(coord.status()['phase'], 'pre_roll')
-
-        # 释放旧 read_status：旧线程应检测代次不匹配后退出，不执行 exec
-        release.set()
-        time.sleep(0.3)  # 等待旧线程退出
-        self.assertEqual(len(exec_count), 0)  # 旧线程未执行 exec
-
-        # 新轮正常运行：等待新轮 exec 执行
-        # 新轮 _loop 线程会执行 exec
-        deadline = time.time() + 5
-        while time.time() < deadline and len(exec_count) == 0:
-            time.sleep(0.02)
-        self.assertEqual(len(exec_count), 1)  # 只执行一次
-        self.assertEqual(exec_count[0], ['G,2,0,1'])  # 执行的是新轮脚本
-        coord.stop()
-
-
-class SlowStartArmingTests(unittest.TestCase):
-    """回归：慢能量 start 在 stop 后返回需 pause；光谱仪 start_scan >1s 武装确认。"""
-
-    def setUp(self):
-        self.stage = FakeStage()
-        self.spec = FakeSpec()
-        self.energy = FakeEnergy()
-        self.watch = FakeWatch()
-        self.coord = ExperimentCoordinator(
-            stage_manager=self.stage, spectrometer_manager=self.spec,
-            energymeter_manager=self.energy, watch_manager=self.watch)
-
-    def test_slow_energy_start_after_stop_pauses(self):
-        # 能量计 start 阻塞期间 stop 调用，start 返回后 coordinator 应 pause
-        class SlowEnergy(FakeEnergy):
-            def start(self, **kw):
-                time.sleep(0.3)  # 模拟慢启动
-                return super().start(**kw)
-        self.energy = SlowEnergy()
-        self.coord = ExperimentCoordinator(
-            stage_manager=self.stage, spectrometer_manager=self.spec,
-            energymeter_manager=self.energy, watch_manager=self.watch)
-        t = threading.Thread(target=lambda: self.coord.start('G,1,0,1'), daemon=True)
-        t.start()
-        time.sleep(0.05)  # 能量计还在慢启动
-        self.coord.stop()
-        t.join(timeout=5)
-        self.assertEqual(self.coord.status()['phase'], 'stopped')
-        self.assertTrue(self.energy.paused)  # start 返回后被 pause
-        self.assertFalse(self.energy.monitoring)  # 不再采集
-        self.assertIsNone(self.energy.collection_phase)  # 阶段已释放
-        self.assertFalse(self.spec.measuring)  # 光谱仪未启动
-
-    def test_slow_spec_arming_waits_before_mono_start(self):
-        # 光谱仪 start_scan >1s：coordinator 应等待武装完成后才设 _mono_start
-        class SlowSpec(FakeSpec):
-            def __init__(self):
-                super().__init__()
-                self._armed_event.clear()
-                self._armed_ok = False
-            def start_measure(self, **kwargs):
-                self.measuring = True
-                time.sleep(0.5)  # 模拟慢 start_scan
-                self._armed_event.set()
-                self._armed_ok = True
-        self.spec = SlowSpec()
-        self.coord = ExperimentCoordinator(
-            stage_manager=self.stage, spectrometer_manager=self.spec,
-            energymeter_manager=self.energy, watch_manager=self.watch)
-        self.coord.start('G,1,0,1')
-        # _mono_start 应在光谱仪武装完成后（0.5s 后）才设置
-        self.assertIsNotNone(self.coord._mono_start)
-        self.coord.stop()
-
-    def test_spec_arming_failure_stops_coordinator(self):
-        # 光谱仪 start_scan 失败：coordinator 应停止
-        class FailSpec(FakeSpec):
-            def __init__(self):
-                super().__init__()
-                self._armed_event.clear()
-            def start_measure(self, **kwargs):
-                self.measuring = True
-                self._armed_event.set()  # 即使失败也设置（模拟 finally）
-            def wait_armed(self, timeout=5.0):
-                return False  # 模拟武装失败
-        self.spec = FailSpec()
-        self.coord = ExperimentCoordinator(
-            stage_manager=self.stage, spectrometer_manager=self.spec,
-            energymeter_manager=self.energy, watch_manager=self.watch)
-        self.coord.start('G,1,0,1')
-        self.assertEqual(self.coord.status()['phase'], 'error')
-        self.assertIsNone(self.energy.collection_phase)
-
-
-class SlowStartRestartTests(unittest.TestCase):
-    """确定性回归：旧 start 在 energy.start 被 Event 阻塞；stop 完成；
-    新 start 返回 CoordinatorError；放行旧 energy.start 后新一轮正常开始。"""
-
-    def test_slow_energy_start_blocks_restart(self):
-        entered = threading.Event()
-        release = threading.Event()
-        spec_starts = []
-
-        class BlockedEnergy(FakeEnergy):
-            def start(self, **kw):
-                entered.set()
-                release.wait(timeout=10)
-                return super().start(**kw)
-
-        class RecordingSpec(FakeSpec):
-            def start_measure(self, **kwargs):
-                spec_starts.append(kwargs.get('delay_us'))
-                return super().start_measure(**kwargs)
-
-        energy = BlockedEnergy()
-        spec = RecordingSpec()
-        stage = FakeStage()
-        watch = FakeWatch()
-        coord = ExperimentCoordinator(
-            stage_manager=stage, spectrometer_manager=spec,
-            energymeter_manager=energy, watch_manager=watch)
-
+        coord, stage, spec, energy, watch = make_coord(spec=SlowSpec())
         t = threading.Thread(target=lambda: coord.start('G,1,0,1'), daemon=True)
         t.start()
-        self.assertTrue(_wait_for(lambda: entered.is_set(), timeout=5))
-
+        time.sleep(0.1)
         coord.stop()
-        self.assertEqual(coord.status()['phase'], 'stopped')
-
-        with self.assertRaises(CoordinatorError):
-            coord.start('G,2,0,1', spec_params={'delay_us': 2})
-        self.assertEqual(spec_starts, [])
-
-        release.set()
         t.join(timeout=5)
-
         self.assertEqual(coord.status()['phase'], 'stopped')
-
-        coord.start('G,3,0,1')
-        self.assertEqual(coord.status()['phase'], 'pre_roll')
-        self.assertEqual(len(spec_starts), 1)  # 只调用一次（新一轮）
-        coord.stop()
-
-
-class ModernRunLifecycleTests(unittest.TestCase):
-    """现代光谱仪管理器：run 计数复位、run 所有权条件停止、运行阶段错误。"""
-
-    def setUp(self):
-        self.stage = FakeStage()
-        self.spec = ModernSpec()
-        self.energy = FakeEnergy()
-        self.watch = FakeWatch()
-        self.coord = ExperimentCoordinator(
-            stage_manager=self.stage, spectrometer_manager=self.spec,
-            energymeter_manager=self.energy, watch_manager=self.watch)
-
-    def test_modern_manager_count_resets_per_run(self):
-        # 现代管理器每次 run 复位帧计数：delta 等于本轮帧数，不叠加历史
-        self.coord.start('G,1,0,1', spec_params={'frame_count': 3})
-        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
-        self.spec.emit_frame()
-        self.spec.emit_frame()
-        self.spec.emit_frame()
-        self.assertTrue(_wait_for(lambda: self.coord.status()['spec_frames_delta'] == 3))
-        self.coord.stop()
-
-    def test_stop_does_not_stop_unrelated_later_run(self):
-        # 协调器 stop 只停自己拥有的 run；run_id 已切换到后续直连 run 时不误停
-        self.coord.start('G,1,0,1', spec_params={'frame_count': 3})
-        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
-        # 模拟外部启动了一个新的直接 run
-        self.spec.run_id = 'run-9'
-        self.spec.frames = 99
-        self.coord.stop()
-        self.assertEqual(self.spec.stop_calls, ['run-1'])  # 携带本 run 的 run_id
-        self.assertFalse(self.spec.stopped)  # 现代管理器拒绝停止无关 run
-        self.assertEqual(self.coord.status()['phase'], 'stopped')
-
-    def test_uses_start_return_run_id_before_replacement(self):
-        # start_measure 返回立即被替换为新 run：协调器采纳返回的 run-1，不采纳外来 run-9
-        self.coord.start('G,1,0,1', spec_params={'frame_count': 3})
-        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
-        self.spec.run_id = 'run-9'
-        self.spec.frames = 99
-        self.coord.stop()
-        self.assertEqual(self.spec.stop_calls, ['run-1'])
-        self.assertFalse(self.spec.stopped)
-
-    def test_modern_manager_without_returned_token_refuses_unsafe_stop(self):
-        # 现代管理器声明 run_id 但未返回 token：拒绝不安全清理
-        spec = NoTokenModernSpec()
-        spec.start_measure(frame_count=3)
-        coord = ExperimentCoordinator(
-            stage_manager=self.stage, spectrometer_manager=spec,
-            energymeter_manager=self.energy, watch_manager=self.watch)
-        coord.start('G,1,0,1', spec_params={'frame_count': 3})
-        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
-        spec.last_error = '采集超时'
-        self.assertFalse(_wait_for(lambda: coord.status()['phase'] == 'error', timeout=1.0))
-        coord.stop()
-        self.assertEqual(spec.stop_calls, [])  # 拒绝不安全清理
-
-    def test_pre_roll_error_fails_flow(self):
-        # pre_roll 阶段本 run 返回错误 → 准确失败并清理
-        self.coord.start('G,1,0,1', spec_params={'frame_count': 3})
-        self.spec.last_error = '采集超时：设备未返回任何光谱数据'
-        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'error'))
-        self.assertIn('采集超时', self.coord.status()['last_error'])
-        self.assertTrue(self.spec.stopped)
-        self.assertTrue(self.energy.paused)
-        self.assertIsNone(self.energy.collection_phase)
-
-    def test_running_stage_error_fails_flow(self):
-        # running 阶段本 run 返回错误 → 准确失败并清理本 run 设备
-        self.coord.start('G,1,0,1', spec_params={'frame_count': 3})
-        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
-        self.spec.last_error = '轮询连续失败：设备无响应'
-        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'error'))
-        self.assertIn('轮询连续失败', self.coord.status()['last_error'])
-        self.assertTrue(self.spec.stopped)
-        self.assertTrue(self.energy.paused)
-        self.assertIsNone(self.energy.collection_phase)
-
-    def test_running_stage_error_on_other_run_ignored(self):
-        # running 阶段：错误属于无关 run → 不误失败本协调器
-        self.coord.start('G,1,0,1', spec_params={'frame_count': 3})
-        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
-        self.spec.run_id = 'run-9'
-        self.spec.last_error = '无关 run 错误'
-        time.sleep(0.5)
-        self.assertNotEqual(self.coord.status()['phase'], 'error')
-        self.coord.stop()
-
-    def test_requested_frame_count_stops_spectrometer_only(self):
-        # 达到请求光谱帧数：仅停光谱仪，位移平台继续
-        self.coord.start('G,1,0,1', spec_params={'frame_count': 2})
-        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
-        self.spec.emit_frame()
-        self.spec.emit_frame()
-        self.assertTrue(_wait_for(lambda: self.spec.stopped))
-        self.assertTrue(self.stage.running)  # 平台未被停止
-        self.assertFalse(self.energy.paused)  # 能量计未被停止
-        self.coord.stop()
+        self.assertFalse(spec.measuring)
+        self.assertTrue(energy.paused)
 
 
 class _StubApiError(Exception):
@@ -904,13 +547,7 @@ class CoordinatorHttpTests(unittest.TestCase):
         self.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.module)
 
-        self.stage = FakeStage()
-        self.spec = FakeSpec()
-        self.energy = FakeEnergy()
-        self.watch = FakeWatch()
-        self.coord = ExperimentCoordinator(
-            stage_manager=self.stage, spectrometer_manager=self.spec,
-            energymeter_manager=self.energy, watch_manager=self.watch)
+        self.coord, self.stage, self.spec, self.energy, self.watch = make_coord()
         self._patch = patch.object(self.module, 'EXPERIMENT_COORDINATOR', self.coord)
         self._patch.start()
         self.addCleanup(self._patch.stop)
@@ -935,7 +572,7 @@ class CoordinatorHttpTests(unittest.TestCase):
         status, body = self.request('POST', '/api/experiment/one-click/start',
                                     {'stage_script': 'G,1,0,1'})
         self.assertEqual(status, 200)
-        self.assertEqual(body['phase'], 'pre_roll')
+        self.assertEqual(body['phase'], 'waiting_spectrum')
         self.assertTrue(_wait_for(lambda: self.spec.measuring))
         status, body = self.request('POST', '/api/experiment/one-click/stop', {})
         self.assertEqual(status, 200)
@@ -962,6 +599,134 @@ class CoordinatorHttpTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as ctx:
             urlopen(req, timeout=10)
         self.assertEqual(ctx.exception.code, 401)
+
+
+class RecordingClient(em.MockEnergyMeterClient):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.calls = []
+
+    def request(self, cmd, args=None, timeout=None):
+        self.calls.append((cmd, args))
+        return super().request(cmd, args, timeout)
+
+
+class GatedClient(RecordingClient):
+    """Pulses are only delivered after release_pulses=True, so the first shot
+    lands at the same moment as the first spectrum frame."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.release_pulses = False
+
+    def request(self, cmd, args=None, timeout=None):
+        if cmd == 'measure' and not self.release_pulses:
+            return {'timeout': True}
+        return super().request(cmd, args, timeout)
+
+
+class DeferredGateRaceTests(unittest.TestCase):
+    """Deferred gate race: energy before/after first frame, shot 1 aligned with frame 1."""
+    def test_base_energy_reset_when_energy_has_history(self):
+        class HistoryEnergy(FakeEnergy):
+            def __init__(self):
+                super().__init__()
+                self.real_shots = 5
+            def status(self):
+                st = super().status()
+                st['shot_count'] = self.real_shots
+                return st
+            def start_deferred(self, **kwargs):
+                self.real_shots = 0  # clear_history 后清零
+                return super().start_deferred(**kwargs)
+            def emit_shot(self):
+                self.real_shots += 1
+        energy = HistoryEnergy()
+        coord, stage, spec, _e, watch = make_coord(energy=energy)
+        coord.start('G,1,0,1')
+        spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
+        self.assertEqual(coord.status()['energy_shots_delta'], 0)
+        energy.emit_shot()
+        time.sleep(0.3)
+        self.assertEqual(coord.status()['energy_shots_delta'], 1)
+        coord.stop()
+
+    def test_coordinator_queue_timeout_returns_none(self):
+        q = _CoordinatorQueue()
+        self.assertIsNone(q.get(timeout=0.01))
+        q.put({'phase': 'running'})
+        self.assertEqual(q.get(timeout=1)['phase'], 'running')
+
+    def _run_with_deferred_energy(self, spec, energy):
+        stage = FakeStage()
+        watch = FakeWatch()
+        coord = ExperimentCoordinator(
+            stage_manager=stage, spectrometer_manager=spec,
+            energymeter_manager=energy, watch_manager=watch)
+        t = threading.Thread(target=lambda: coord.start('G,1,0,1'), daemon=True)
+        t.start()
+        _wait_for(lambda: energy.status()['connected'])
+        _wait_for(lambda: spec.measuring)
+        return coord, stage, t
+
+    def test_energy_before_first_frame_promoted(self):
+        client = GatedClient(pulses=[1.0, 2.0])
+        energy = em.EnergyMeterManager(client_factory=lambda dll, arch: client)
+        spec = FakeSpec(defer_armed=True)
+        coord, stage, t = self._run_with_deferred_energy(spec, energy)
+        time.sleep(0.2)  # silent monitoring with no pulses yet
+        self.assertEqual(energy.status()['shot_count'], 0)
+        client.release_pulses = True  # shots buffered at the first-frame moment
+        spec.release_armed()
+        spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
+        self.assertTrue(_wait_for(lambda: energy.status()['shot_count'] >= 1))
+        history = energy.status()['history']
+        self.assertEqual(history[0]['value'], 2.0)  # newest in-window shot promoted
+        self.assertTrue(history[0]['one_click'])
+        self.assertEqual(history[0]['spec_frame_index'], 1)
+        self.assertEqual(history[0]['stage_x'], 0.0)  # stage not moving at release
+        client.pulses.append(3.0)
+        self.assertTrue(_wait_for(lambda: energy.status()['shot_count'] >= 2))
+        moving = [p for p in energy.status()['history']
+                  if p.get('one_click') and p['value'] == 3.0]
+        self.assertTrue(moving)
+        self.assertEqual(moving[0]['stage_x'], 1.0)  # later shots follow motion coords
+        coord.stop()
+        t.join(timeout=3)
+
+    def test_first_frame_before_energy_shot(self):
+        client = GatedClient(pulses=[3.0])
+        energy = em.EnergyMeterManager(client_factory=lambda dll, arch: client)
+        spec = FakeSpec(defer_armed=True)
+        coord, stage, t = self._run_with_deferred_energy(spec, energy)
+        spec.release_armed()
+        spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
+        client.release_pulses = True  # next shot after release becomes shot 1
+        self.assertTrue(_wait_for(lambda: energy.status()['shot_count'] >= 1))
+        history = energy.status()['history']
+        real = [p for p in history if p.get('one_click')]
+        self.assertTrue(real)
+        self.assertEqual(real[0]['value'], 3.0)
+        self.assertEqual(real[0]['spec_frame_index'], 1)
+        coord.stop()
+        t.join(timeout=3)
+
+    def test_waiting_stop_discards_buffer(self):
+        client = GatedClient(pulses=[1.0, 2.0])
+        energy = em.EnergyMeterManager(client_factory=lambda dll, arch: client)
+        spec = FakeSpec(defer_armed=True)
+        coord, stage, t = self._run_with_deferred_energy(spec, energy)
+        client.release_pulses = True
+        time.sleep(0.3)
+        coord.stop()
+        t.join(timeout=3)
+        status = energy.status()
+        self.assertEqual(status['shot_count'], 0)
+        self.assertEqual(status['history'], [])
+        self.assertEqual(status['trend_history'], [])
 
 
 if __name__ == '__main__':

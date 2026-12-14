@@ -1162,6 +1162,9 @@ class EnergyMeterManager:
         self._collection_phase = None
         self.waiting_pulse = False
         self.last_error = None
+        self._deferred_display = False
+        self._deferred_buffer = []
+        self._shot_meta_provider = None
 
     def _reset_stats(self):
         self._values = []
@@ -1246,7 +1249,8 @@ class EnergyMeterManager:
         return client, info
 
     def start(self, wavelength_nm=None, range_value=None, trigger_threshold=None, mode=None,
-              avg_time_ms=None, avg_count=None, duration_s=None):
+              avg_time_ms=None, avg_count=None, duration_s=None, defer_display=False,
+              clear_history=False):
         if duration_s is not None:
             try:
                 if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)):
@@ -1328,6 +1332,14 @@ class EnergyMeterManager:
                 params['avg_count'] = avg_count
             self._set_params(params, self.mode if mode is None else mode)
             self.last_error = None  # 成功更新/重试清除旧参数错误
+            if defer_display:
+                # 静默门控：立即开启硬件监控，但对外不显示任何数据
+                self._deferred_display = True
+                self._deferred_buffer.clear()
+                duration_s = None
+            if clear_history:
+                self._reset_stats()
+                self.waiting_pulse = False
             if not self.monitoring or duration_s is not None or self._deadline is not None:
                 self._stop_event.set()
                 stop_event = self._stop_event = threading.Event()
@@ -1342,6 +1354,109 @@ class EnergyMeterManager:
                 if deadline is not None:
                     threading.Thread(target=self._wait_for_deadline,
                                      args=(stop_event, deadline), daemon=True).start()
+            self._broadcast()
+
+        return self.status()
+
+    def set_shot_meta_provider(self, provider):
+        """注册一键联合采集脉冲元数据回调（线程安全）；None 解绑。"""
+        with self._lock:
+            self._shot_meta_provider = provider
+
+    def _read_shot_meta(self):
+        """安全读取元数据回调；任何异常都不影响能量采样。"""
+        with self._lock:
+            provider = self._shot_meta_provider
+        if provider is None:
+            return None
+        try:
+            meta = provider()
+        except Exception:
+            return None
+        return meta if isinstance(meta, dict) else None
+
+    def _promote_deferred_shot(self, value, iso_ts, meta):
+        """把静默缓冲中的一条脉冲按正常逻辑提升为可见历史点。"""
+        self._values.append(float(value))
+        self.shot_count = len(self._values)
+        self.last_value = float(value)
+        self.last_timestamp = iso_ts
+        self.min_value = min(self._values)
+        self.max_value = max(self._values)
+        if self._values:
+            self.mean = sum(self._values) / len(self._values)
+            if self.shot_count >= 2 and self.mean != 0:
+                var = sum((v - self.mean) ** 2 for v in self._values) / (len(self._values) - 1)
+                std = math.sqrt(var)
+                self.rsd_percent = abs(std / self.mean) * 100.0
+        point = self._history_point(self.last_value, self.last_timestamp)
+        if meta:
+            for key, item in meta.items():
+                if item is not None:
+                    point[key] = item
+        self.history.append(point)
+        self._trend_history.append(point)
+        if len(self.history) > 500:
+            self.history = self.history[-500:]
+
+    def start_deferred(self, wavelength_nm=None, range_value=None, trigger_threshold=None,
+                       mode=None, avg_time_ms=None, avg_count=None, duration_s=None,
+                       clear_history=True):
+        """一键联合采集：连接并发参数、清空历史，立即开启静默监控（不显示数据）。"""
+        if duration_s is not None:
+            try:
+                if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)):
+                    raise ValueError
+                duration_s = float(duration_s)
+                if not math.isfinite(duration_s) or duration_s <= 0:
+                    raise ValueError
+            except (ValueError, OverflowError):
+                raise EnergyMeterError('duration_s must be a finite positive number (seconds)') from None
+        return self.start(wavelength_nm=wavelength_nm, range_value=range_value,
+                          trigger_threshold=trigger_threshold, mode=mode,
+                          avg_time_ms=avg_time_ms, avg_count=avg_count,
+                          duration_s=duration_s, defer_display=True, clear_history=clear_history)
+
+    def release_deferred_gate(self, trigger_mono=None, shot_meta=None, sync_window_s=0.5,
+                              duration_s=None, phase='stage_moving', shot_meta_provider=None):
+        """首帧光谱到达时放行静默缓冲：窗口内最新一发成为第 1 发并携带元数据。"""
+        with self._lifecycle_lock, self._lock:
+            self._deferred_display = False
+            self._collection_phase = phase
+            if shot_meta_provider is not None:
+                self._shot_meta_provider = shot_meta_provider
+            now_mono = time.monotonic() if trigger_mono is None else float(trigger_mono)
+            window = max(0.0, float(sync_window_s))
+            candidates = [item for item in self._deferred_buffer
+                         if now_mono - item[0] <= window]
+            self._deferred_buffer.clear()
+            if candidates:
+                mono_ts, value, iso_ts = candidates[-1]
+                self._promote_deferred_shot(value, iso_ts, shot_meta)
+            if duration_s is not None:
+                try:
+                    if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)):
+                        raise ValueError
+                    duration_s = float(duration_s)
+                    if not math.isfinite(duration_s) or duration_s <= 0:
+                        raise ValueError
+                except (ValueError, OverflowError):
+                    self.last_error = 'duration_s must be a finite positive number (seconds)'
+                    self._broadcast()
+                    raise EnergyMeterError(self.last_error) from None
+                if self.monitoring and not self._stop_event.is_set():
+                    self._deadline = time.monotonic() + duration_s
+                    stop_event = self._stop_event
+                    threading.Thread(target=self._wait_for_deadline,
+                                     args=(stop_event, self._deadline), daemon=True).start()
+            self._broadcast()
+        return self.status()
+
+    def cancel_deferred_gate(self):
+        """中途取消静默门控：丢弃缓冲，不向 UI 泄漏任何数据。"""
+        with self._lock:
+            self._deferred_display = False
+            self._deferred_buffer.clear()
             self._broadcast()
 
         return self.status()
@@ -1379,11 +1494,17 @@ class EnergyMeterManager:
                         self.monitoring = False
                         self._broadcast()
                 return
+            # 锁外先读元数据，避免持 EnergyMeterManager._lock 回调协调器再拿光谱仪锁
+            meta = None if self._deferred_display else self._read_shot_meta()
             with self._lock:
                 now = time.monotonic()
-                if stop_event.is_set() or (deadline is not None and now >= deadline):
+                effective_deadline = self._deadline if self._deadline is not None else deadline
+                if stop_event.is_set() or (effective_deadline is not None and now >= effective_deadline):
                     return
                 if data.get('timeout'):
+                    if self._deferred_display:
+                        # 静默门控：超时占位不得进入历史或广播
+                        continue
                     waiting_changed = not self.waiting_pulse
                     self.waiting_pulse = True
                     last_no_pulse = self._last_no_pulse_time
@@ -1398,6 +1519,13 @@ class EnergyMeterManager:
                 else:
                     value = data.get('value')
                     if value is not None and isinstance(value, (int, float)) and math.isfinite(value):
+                        if self._deferred_display:
+                            # 静默门控：真实脉冲只进缓冲，不写历史、不广播
+                            if len(self._deferred_buffer) >= 16:
+                                del self._deferred_buffer[0]
+                            self._deferred_buffer.append(
+                                (time.monotonic(), float(value), datetime.now().isoformat()))
+                            continue
                         self.waiting_pulse = False
                         self._values.append(float(value))
                         self.shot_count = len(self._values)
@@ -1412,6 +1540,10 @@ class EnergyMeterManager:
                                 std = math.sqrt(var)
                                 self.rsd_percent = abs(std / self.mean) * 100.0
                         point = self._history_point(self.last_value, self.last_timestamp)
+                        if meta:
+                            for key, item in meta.items():
+                                if item is not None:
+                                    point[key] = item
                         self.history.append(point)
                         self._trend_history.append(point)
                         if len(self.history) > 500:

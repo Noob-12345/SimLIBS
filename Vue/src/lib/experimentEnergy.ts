@@ -8,6 +8,11 @@ export interface EnergyMeterHistoryPoint {
   timestamp: number | string
   phase?: string
   no_pulse?: boolean
+  one_click?: boolean
+  spec_run_id?: string | null
+  spec_frame_index?: number | null
+  stage_x?: number | null
+  stage_y?: number | null
 }
 
 export interface EnergyMeterStatus {

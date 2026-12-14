@@ -1,7 +1,6 @@
 import { reactive } from 'vue'
 import { request, service } from './backend'
 import { ensureEnergyConnected } from './experimentEnergy'
-import { ensureSpecConnected } from './experimentSpectrometer'
 
 export type OneClickPhase = 'idle' | 'pre_roll' | 'waiting_spectrum' | 'running' | 'completed' | 'stopped' | 'error'
 
@@ -101,7 +100,8 @@ export async function startOneClickAcquisition(payload: OneClickStartPayload) {
   try {
     // 同时确保能量计与光谱仪面板的 SSE 流也实时刷新画面
     void ensureEnergyConnected()
-    void ensureSpecConnected()
+    // 动态引入避免与 experimentSpectrometer 的静态循环依赖（其模块级 watch 需要 coordinatorState 已初始化）
+    void import('./experimentSpectrometer').then(({ ensureSpecConnected }) => { void ensureSpecConnected() }).catch(() => { /* 连接失败时静默降级 */ })
     const status = await request<OneClickStatus>('/experiment/one-click/start', payload)
     applyStatus(status)
     startCoordinatorStream()
@@ -129,7 +129,6 @@ let streamActive = false
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 let streamBackoff = 1000
 let coordinatorDisposed = false
-
 function startCoordinatorStream() {
   if (streamActive || coordinatorDisposed) return
   if (!service.connected || !service.endpoint) return
@@ -155,7 +154,7 @@ function scheduleCoordinatorReconnect() {
   streamBackoff = Math.min(streamBackoff * 2, 15000)
   reconnectTimer = setTimeout(() => {
     reconnectTimer = undefined
-    if (!coordinatorDisposed && coordinatorState.active && service.connected) startCoordinatorStream()
+      if (!coordinatorDisposed && coordinatorState.active && service.connected) startCoordinatorStream()
   }, delay)
 }
 

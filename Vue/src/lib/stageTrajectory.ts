@@ -1,6 +1,8 @@
 // 位移平台轨迹屏共用几何模块：轨迹点 → 屏幕视口的纯函数映射。
 // 屏幕坐标系与实验室真机正前方视角一致：起点 (0, 0) 位于右上角，+X 向左递增，+Y 向下递增，(40, 40) 位于左下角。
 
+import { ref, type Ref } from 'vue'
+
 export type PatternId = 'serpentine' | 'line-x' | 'line-y' | 'rect'
 export type LineMode = 'single' | 'round'
 
@@ -11,6 +13,9 @@ export interface TrajectoryScreenGeom {
   livePoint: [number, number]
   boundsMapped: Array<[number, number]> | null
   trailMapped: Array<Array<[number, number]>>
+  highlightPoint: [number, number] | null
+  errorPoint: [number, number] | null
+  errorFromPoint: [number, number] | null
 }
 // 固定屏幕投影：运动/回零期间冻结的世界范围，保证黄色路线、旧轨迹、
 // 边界与已有点在遥测 tick 之间不随实时坐标滑动或缩放。
@@ -128,6 +133,11 @@ export function computeScreenGeometry(
   boundaryCorners: Array<[number, number]> | null,
   trailSegments?: Array<TrailRenderSegment>,
   fixedFrame?: ScreenFrame | null,
+  extra?: {
+    highlight?: [number, number] | null
+    errorPoint?: [number, number] | null
+    errorFrom?: [number, number] | null
+  },
 ): TrajectoryScreenGeom {
   const originX = runOrigin.x
   const originY = runOrigin.y
@@ -135,11 +145,20 @@ export function computeScreenGeometry(
   // 真实工作台安全边界一并纳入取景，保证边界框始终可见。
   const boundsWorld = boundaryCorners ?? []
   const trailWorld = (trailSegments ?? []).flatMap(segment => segment.points)
+  // 固定投影未设置时，将高亮/错误点一并纳入取景边界，保证超限错误点完整可见。
+  const extraWorld: Array<[number, number]> = []
+  const hasFixedFrame = Boolean(fixedFrame && Number.isFinite(fixedFrame.minX) && Number.isFinite(fixedFrame.maxX)
+    && Number.isFinite(fixedFrame.minY) && Number.isFinite(fixedFrame.maxY))
+  if (!hasFixedFrame) {
+    if (extra?.highlight) extraWorld.push(extra.highlight)
+    if (extra?.errorPoint) extraWorld.push(extra.errorPoint)
+    if (extra?.errorFrom) extraWorld.push(extra.errorFrom)
+  }
   let minX = Infinity
   let maxX = -Infinity
   let minY = Infinity
   let maxY = -Infinity
-  for (const point of world.concat([live]).concat(boundsWorld).concat(trailWorld)) {
+  for (const point of world.concat([live]).concat(boundsWorld).concat(trailWorld).concat(extraWorld)) {
     if (point[0] < minX) minX = point[0]
     if (point[0] > maxX) maxX = point[0]
     if (point[1] < minY) minY = point[1]
@@ -175,6 +194,9 @@ export function computeScreenGeometry(
     livePoint: mapPoint(live[0], live[1]),
     boundsMapped: boundsWorld.length ? boundsWorld.map(point => mapPoint(point[0], point[1])) : null,
     trailMapped: (trailSegments ?? []).map(segment => segment.points.map(point => mapPoint(point[0], point[1]))),
+    highlightPoint: extra?.highlight ? mapPoint(extra.highlight[0], extra.highlight[1]) : null,
+    errorPoint: extra?.errorPoint ? mapPoint(extra.errorPoint[0], extra.errorPoint[1]) : null,
+    errorFromPoint: extra?.errorFrom ? mapPoint(extra.errorFrom[0], extra.errorFrom[1]) : null,
   }
 }
 
@@ -193,4 +215,158 @@ export function buildArrowPath(from: [number, number], to: [number, number], siz
   return 'M ' + to[0].toFixed(2) + ' ' + to[1].toFixed(2)
     + ' L ' + (baseX + px).toFixed(2) + ' ' + (baseY + py).toFixed(2)
     + ' L ' + (baseX - px).toFixed(2) + ' ' + (baseY - py).toFixed(2) + ' Z'
+}
+
+// ---- 共享实时脚本超限校验与全局错误高亮状态 ----
+
+export interface ScriptBoundsViolation {
+  message: string
+  axis: 'x' | 'y' | null
+  x: number
+  y: number
+  fromX: number
+  fromY: number
+  stepIndex: number
+}
+
+export interface StageTravelLimitsLike {
+  calibrated: boolean
+  x_min: number
+  x_max: number | null
+  y_min: number
+  y_max: number | null
+}
+
+export const stageBoundsError: Ref<ScriptBoundsViolation | null> = ref(null)
+
+export function clearStageBoundsError(): void {
+  stageBoundsError.value = null
+}
+
+/**
+ * 从 (startX, startY) 出发按行模拟脚本，任一步超界即返回结构化违规信息。
+ * 逻辑对齐后端 _validate_script_within_limits 与原 checkScriptBounds：
+ * 未标定时返回 null；G 完整展开 cycles 次往返；X/Y 绝对坐标；XI/YI 累计增量；HOMEX/HOMEY 归零。
+ */
+export function validateStageScriptBounds(
+  scriptText: string,
+  startX: number,
+  startY: number,
+  travelLimits: StageTravelLimitsLike,
+): ScriptBoundsViolation | null {
+  if (!travelLimits.calibrated) return null
+  const xMin = travelLimits.x_min
+  const xMax = travelLimits.x_max
+  const yMin = travelLimits.y_min
+  const yMax = travelLimits.y_max
+  const xRange: [number, number] | null = xMax != null ? [xMin, xMax] : null
+  const yRange: [number, number] | null = yMax != null ? [yMin, yMax] : null
+
+  const fmt = (value: number): string => String(Number(value.toFixed(3)))
+
+  const rangeText = (axis: 'x' | 'y', value: number): string => {
+    const range = axis === 'x' ? xRange : yRange
+    if (!range) return ''
+    return axis.toUpperCase() + ' ' + fmt(value) + ' mm，超出安全限位 ['
+      + fmt(range[0]) + ', ' + fmt(range[1]) + '] mm'
+  }
+
+  let curX = startX
+  let curY = startY
+
+  const makeViolation = (axis: 'x' | 'y', x: number, y: number, stepIndex: number): ScriptBoundsViolation => ({
+    axis,
+    x,
+    y,
+    fromX: curX,
+    fromY: curY,
+    stepIndex,
+    message: '当前位置 (' + fmt(curX) + ', ' + fmt(curY)
+      + ') mm，继续执行第 ' + stepIndex + ' 步将到达 ' + rangeText(axis, axis === 'x' ? x : y),
+  })
+
+  const makeFormatError = (stepIndex: number, raw: string): ScriptBoundsViolation => ({
+    axis: null,
+    x: curX,
+    y: curY,
+    fromX: curX,
+    fromY: curY,
+    stepIndex,
+    message: '第 ' + stepIndex + ' 步指令格式错误：' + raw,
+  })
+
+  const lines = scriptText.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+
+  for (let i = 0; i < lines.length; i++) {
+    const stepIndex = i + 1
+    const raw = lines[i]
+    const parts = raw.split(',').map(part => part.trim())
+    const cmd = (parts[0] ?? '').toUpperCase()
+    try {
+      if (cmd === 'G') {
+        const xSpan = parseFloat(parts[1])
+        const yStep = parseFloat(parts[2])
+        const cycles = parseInt(parts[3], 10)
+        if (!Number.isFinite(xSpan) || !Number.isFinite(yStep)
+          || !Number.isInteger(cycles) || cycles < 1) {
+          return makeFormatError(stepIndex, raw)
+        }
+        for (let c = 0; c < cycles; c++) {
+          const xTarget = curX + xSpan
+          if (xRange && (xTarget < xRange[0] || xTarget > xRange[1])) {
+            return makeViolation('x', xTarget, curY, stepIndex)
+          }
+          const yTarget1 = curY + yStep
+          if (yRange && (yTarget1 < yRange[0] || yTarget1 > yRange[1])) {
+            return makeViolation('y', curX, yTarget1, stepIndex)
+          }
+          if (xRange && (curX < xRange[0] || curX > xRange[1])) {
+            return makeViolation('x', curX, curY, stepIndex)
+          }
+          const yTarget2 = curY + 2 * yStep
+          if (yRange && (yTarget2 < yRange[0] || yTarget2 > yRange[1])) {
+            return makeViolation('y', curX, yTarget2, stepIndex)
+          }
+          curY = yTarget2
+        }
+      } else if (cmd === 'X' || cmd === 'Y') {
+        const value = parseFloat(parts[1])
+        if (!Number.isFinite(value)) return makeFormatError(stepIndex, raw)
+        if (cmd === 'X') {
+          if (xRange && (value < xRange[0] || value > xRange[1])) {
+            return makeViolation('x', value, curY, stepIndex)
+          }
+          curX = value
+        } else {
+          if (yRange && (value < yRange[0] || value > yRange[1])) {
+            return makeViolation('y', curX, value, stepIndex)
+          }
+          curY = value
+        }
+      } else if (cmd === 'XI' || cmd === 'YI') {
+        const delta = parseFloat(parts[1])
+        if (!Number.isFinite(delta)) return makeFormatError(stepIndex, raw)
+        if (cmd === 'XI') {
+          const next = curX + delta
+          if (xRange && (next < xRange[0] || next > xRange[1])) {
+            return makeViolation('x', next, curY, stepIndex)
+          }
+          curX = next
+        } else {
+          const next = curY + delta
+          if (yRange && (next < yRange[0] || next > yRange[1])) {
+            return makeViolation('y', curX, next, stepIndex)
+          }
+          curY = next
+        }
+      } else if (cmd === 'HOMEX') {
+        curX = 0
+      } else if (cmd === 'HOMEY') {
+        curY = 0
+      }
+    } catch {
+      return makeFormatError(stepIndex, raw)
+    }
+  }
+  return null
 }

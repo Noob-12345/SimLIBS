@@ -46,16 +46,37 @@
 
         <div v-if="activeState.acquiring" class="acquiring-pill">{{ acquiringPillText }}</div>
 
-        <svg v-if="plot" class="spec-svg" :viewBox="'0 0 ' + SVG_WIDTH + ' ' + SVG_HEIGHT" preserveAspectRatio="xMidYMid meet" role="img" aria-label="实时光谱曲线">
-          <line v-for="t in plot.yTicks" :key="'y' + t.y" class="spec-grid" :x1="PAD.left" :y1="t.py" :x2="SVG_WIDTH - PAD.right" :y2="t.py" />
-          <line v-for="t in plot.xTicks" :key="'x' + t.x" class="spec-grid" :x1="t.px" :y1="PAD.top" :x2="t.px" :y2="SVG_HEIGHT - PAD.bottom" />
-          <polygon class="spec-area" :points="plot.area" />
-          <polyline class="spec-curve" :points="plot.polyline" />
-          <line class="spec-peak-line" :x1="plot.peakPx" :y1="PAD.top" :x2="plot.peakPx" :y2="SVG_HEIGHT - PAD.bottom" />
-          <circle class="spec-peak-dot" :cx="plot.peakPx" :cy="plot.peakPy" r="3" />
-          <text class="spec-peak-label" :x="plot.peakPx + 8" :y="plot.peakPy" text-anchor="start" :font-size="tickFontSize">{{ plot.peakY.toFixed(0) }}</text>
-          <text v-for="t in plot.xTicks" :key="'xt' + t.x" class="spec-tick" :x="t.px" :y="SVG_HEIGHT - 8" text-anchor="middle" :font-size="tickFontSize">{{ t.x.toFixed(0) }}</text>
-          <text v-for="t in plot.yTicks" :key="'yt' + t.y" class="spec-tick" :x="PAD.left - 6" :y="t.py + 3" text-anchor="end" :font-size="tickFontSize">{{ t.y.toFixed(0) }}</text>
+        <div v-if="highlightedShot" class="spec-highlight-bar">
+          <span class="spec-highlight-text" :class="{ 'is-error': highlightedShot.error }">{{ highlightBarText }}</span>
+          <button type="button" class="spec-highlight-restore" @click="clearInspectedShot">恢复实时</button>
+        </div>
+
+        <svg v-if="activePlot" class="spec-svg" :viewBox="'0 0 ' + SVG_WIDTH + ' ' + SVG_HEIGHT" preserveAspectRatio="xMidYMid meet" role="img" aria-label="实时光谱曲线">
+          <defs v-if="highlightPlot">
+            <linearGradient id="specHighlightArea" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.35" />
+              <stop offset="100%" stop-color="#f59e0b" stop-opacity="0.02" />
+            </linearGradient>
+          </defs>
+          <line v-for="t in activePlot.yTicks" :key="'y' + t.y" class="spec-grid" :x1="PAD.left" :y1="t.py" :x2="SVG_WIDTH - PAD.right" :y2="t.py" />
+          <line v-for="t in activePlot.xTicks" :key="'x' + t.x" class="spec-grid" :x1="t.px" :y1="PAD.top" :x2="t.px" :y2="SVG_HEIGHT - PAD.bottom" />
+          <polyline v-if="activePlot.dimPolyline" class="spec-curve is-dimmed" :points="activePlot.dimPolyline" />
+          <template v-if="highlightPlot">
+            <polygon class="spec-area-highlight" :points="activePlot.area" />
+            <polyline class="spec-curve-highlight" :points="activePlot.polyline" />
+            <line class="spec-peak-line is-highlight" :x1="activePlot.peakPx" :y1="PAD.top" :x2="activePlot.peakPx" :y2="SVG_HEIGHT - PAD.bottom" />
+            <circle class="spec-peak-dot is-highlight" :cx="activePlot.peakPx" :cy="activePlot.peakPy" r="3.5" />
+            <text class="spec-peak-label is-highlight" :x="activePlot.peakPx + 8" :y="activePlot.peakPy" text-anchor="start" :font-size="tickFontSize">{{ activePlot.peakY.toFixed(0) }}</text>
+          </template>
+          <template v-else>
+            <polygon class="spec-area" :points="activePlot.area" />
+            <polyline class="spec-curve" :points="activePlot.polyline" />
+            <line class="spec-peak-line" :x1="activePlot.peakPx" :y1="PAD.top" :x2="activePlot.peakPx" :y2="SVG_HEIGHT - PAD.bottom" />
+            <circle class="spec-peak-dot" :cx="activePlot.peakPx" :cy="activePlot.peakPy" r="3" />
+            <text class="spec-peak-label" :x="activePlot.peakPx + 8" :y="activePlot.peakPy" text-anchor="start" :font-size="tickFontSize">{{ activePlot.peakY.toFixed(0) }}</text>
+          </template>
+          <text v-for="t in activePlot.xTicks" :key="'xt' + t.x" class="spec-tick" :x="t.px" :y="SVG_HEIGHT - 8" text-anchor="middle" :font-size="tickFontSize">{{ t.x.toFixed(0) }}</text>
+          <text v-for="t in activePlot.yTicks" :key="'yt' + t.y" class="spec-tick" :x="PAD.left - 6" :y="t.py + 3" text-anchor="end" :font-size="tickFontSize">{{ t.y.toFixed(0) }}</text>
         </svg>
 
         <div v-else class="canvas-state" :class="state === 'error' ? 'is-error' : state === 'warning' ? 'is-warning' : state === 'ok' ? 'is-ok' : 'is-idle'">
@@ -210,6 +231,7 @@ import {
   spectrometerDevices, selectedDevice, selectedDriver, probeSpectrometers, selectSpectrometer,
 } from '../lib/spectrometerDevices'
 import { spectrometerSelectionMatchesSession } from '../lib/spectrometerDevices'
+import { inspectedShot, clearInspectedShot } from '../lib/oneClickSelection'
 
 const props = defineProps<{ diagnostic: ExperimentDeviceDiagnostic | null; checking?: boolean; compactWorkbench?: boolean; standalone?: boolean }>()
 const emit = defineEmits<{ (e: 'repair'): void; (e: 'recheck'): void; (e: 'open-browser'): void }>()
@@ -239,6 +261,7 @@ const paramsVisible = computed(() => !props.compactWorkbench || paramsExpanded.v
 
 const driver = computed(() => selectedDriver.value)
 const activeState = computed(() => (driver.value === 'andor' ? andorState : specState))
+const highlightedShot = computed(() => driver.value === 'avantes' ? inspectedShot.value : null)
 const canSendToBrowser = computed(() => {
   const { hasLatestFrame, framesAcquired } = activeState.value
   return hasLatestFrame && framesAcquired > 0 && !specState.exporting && !andorState.exporting
@@ -431,10 +454,82 @@ const plot = computed(() => {
     yTicks.push({ y: yv, py: sy(yv) })
   }
   return {
-    polyline, area, xMin, xMax, yMin, yMax, w, h,
+    polyline, area, dimPolyline: '', xMin, xMax, yMin, yMax, w, h,
     peakIdx, peakX: xs[peakIdx]!, peakY: ys[peakIdx]!, peakPx: sx(xs[peakIdx]!), peakPy: sy(ys[peakIdx]!),
     xTicks, yTicks,
   }
+})
+const highlightData = computed(() => {
+  const shot = highlightedShot.value
+  if (!shot) return null
+  const xs = shot.wavelengths
+  const ys = shot.intensities
+  if (!xs.length || xs.length !== ys.length) return null
+  const stride = Math.max(1, Math.ceil(xs.length / MAX_POINTS))
+  const dx: number[] = []
+  const dy: number[] = []
+  for (let i = 0; i < xs.length; i += stride) {
+    dx.push(xs[i])
+    dy.push(ys[i])
+  }
+  return { xs: dx, ys: dy }
+})
+const highlightPlot = computed(() => {
+  const data = highlightData.value
+  if (!data) return null
+  const { xs, ys } = data
+  const bg = spectrumData.value
+  let xMin = xs[0]!
+  let xMax = xs[xs.length - 1]!
+  let yMin = Infinity
+  let yMax = -Infinity
+  const collect = (ax: number[], ay: number[]) => {
+    for (let i = 0; i < ax.length; i++) {
+      const x = ax[i]!, y = ay[i]!
+      if (x < xMin) xMin = x
+      if (x > xMax) xMax = x
+      if (y < yMin) yMin = y
+      if (y > yMax) yMax = y
+    }
+  }
+  collect(xs, ys)
+  if (bg) collect(bg.xs, bg.ys)
+  if (yMin === yMax) { yMin = 0; yMax = 1 }
+  const w = SVG_WIDTH - PAD.left - PAD.right
+  const h = SVG_HEIGHT - PAD.top - PAD.bottom
+  const sx = (x: number) => PAD.left + ((x - xMin) / (xMax - xMin || 1)) * w
+  const sy = (y: number) => PAD.top + h - ((y - yMin) / (yMax - yMin || 1)) * h
+  const polyline = xs.map((x, i) => sx(x).toFixed(1) + ',' + sy(ys[i]!).toFixed(1)).join(' ')
+  const area = PAD.left + ',' + (PAD.top + h) + ' ' + polyline + ' ' + sx(xMax).toFixed(1) + ',' + (PAD.top + h)
+  let peakIdx = 0
+  for (let i = 1; i < ys.length; i++) if (ys[i]! > ys[peakIdx]!) peakIdx = i
+  const dimPolyline = bg ? bg.xs.map((x, i) => sx(x).toFixed(1) + ',' + sy(bg.ys[i]!).toFixed(1)).join(' ') : ''
+  const xTicks: { x: number; px: number }[] = []
+  for (let i = 0; i <= 4; i++) {
+    const xv = xMin + (xMax - xMin) * (i / 4)
+    xTicks.push({ x: xv, px: sx(xv) })
+  }
+  const yTicks: { y: number; py: number }[] = []
+  for (let i = 0; i <= 3; i++) {
+    const yv = yMin + (yMax - yMin) * (i / 3)
+    yTicks.push({ y: yv, py: sy(yv) })
+  }
+  return {
+    polyline, area, dimPolyline, xMin, xMax, yMin, yMax, w, h,
+    peakIdx, peakX: xs[peakIdx]!, peakY: ys[peakIdx]!, peakPx: sx(xs[peakIdx]!), peakPy: sy(ys[peakIdx]!),
+    xTicks, yTicks,
+  }
+})
+const activePlot = computed(() => highlightPlot.value ?? plot.value)
+const highlightBarText = computed(() => {
+  const shot = highlightedShot.value
+  if (!shot) return ''
+  if (shot.error) return shot.error
+  if (shot.loading) return '正在加载该发光谱…'
+  const parts = ['已高亮第 #' + shot.shotIndex + ' 发 · ' + shot.displayText]
+  if (shot.specFrameIndex != null) parts.push('光谱帧 #' + shot.specFrameIndex)
+  if (shot.stageX != null && shot.stageY != null) parts.push('(' + shot.stageX.toFixed(2) + ', ' + shot.stageY.toFixed(2) + ') mm')
+  return parts.join(' · ')
 })
 
 const statusRange = computed(() => {
@@ -447,6 +542,11 @@ const statusRange = computed(() => {
 })
 const statusPixels = computed(() => activeState.value.numPixels > 0 ? String(activeState.value.numPixels) : (spectrumData.value ? String(spectrumData.value.fullLength) : '2048'))
 const statusPeak = computed(() => {
+  const shot = highlightedShot.value
+  if (shot && shot.wavelengths.length > 0 && shot.wavelengths.length === shot.intensities.length) {
+    const hp = highlightPlot.value
+    if (hp) return hp.peakY.toFixed(0) + ' counts @ ' + hp.peakX.toFixed(1) + ' nm'
+  }
   if (activeState.value.peakIntensity != null && activeState.value.peakWavelengthNm != null) {
     return activeState.value.peakIntensity + ' counts @ ' + activeState.value.peakWavelengthNm.toFixed(1) + ' nm'
   }
@@ -626,6 +726,17 @@ onBeforeUnmount(() => { resizeObserver?.disconnect(); resizeObserver = null })
 .spec-grid { stroke: color-mix(in srgb, var(--border) 70%, transparent); stroke-width: 1; vector-effect: non-scaling-stroke }
 .spec-area { fill: color-mix(in srgb, var(--accent) 14%, transparent); stroke: none }
 .spec-curve { fill: none; stroke: var(--accent-text); stroke-width: 1.6; vector-effect: non-scaling-stroke }
+.spec-curve.is-dimmed { opacity: 0.28; stroke-width: 1.2 }
+.spec-area-highlight { fill: url(#specHighlightArea); stroke: none }
+.spec-curve-highlight { fill: none; stroke: #f59e0b; stroke-width: 2.6; vector-effect: non-scaling-stroke; filter: drop-shadow(0 0 3px rgba(245, 158, 11, 0.5)) }
+.spec-peak-line.is-highlight { stroke: #f59e0b; stroke-width: 1.2; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke }
+.spec-peak-dot.is-highlight { fill: #f59e0b; stroke: #fff; stroke-width: 1 }
+.spec-peak-label.is-highlight { fill: #f59e0b; font-size: 11px; font-family: var(--font-ui); font-weight: 600 }
+.spec-highlight-bar { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 3; display: inline-flex; align-items: center; gap: 8px; padding: 3px 10px; border-radius: 999px; font-size: var(--text-aux); color: var(--accent-text); border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--panel) 88%, transparent); backdrop-filter: blur(2px); max-width: calc(100% - 20px); white-space: nowrap; overflow: hidden }
+.spec-highlight-text { overflow: hidden; text-overflow: ellipsis }
+.spec-highlight-text.is-error { color: var(--bad) }
+.spec-highlight-restore { flex: none; padding: 1px 8px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 14%, var(--panel)); color: var(--accent-text); font-size: var(--text-aux); cursor: pointer; white-space: nowrap }
+.spec-highlight-restore:hover { background: color-mix(in srgb, var(--accent) 22%, var(--panel)) }
 .spec-peak-line { stroke: var(--bad); stroke-width: 1; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke }
 .spec-peak-dot { fill: var(--bad) }
 .spec-peak-label { fill: var(--bad); font-size: 11px; font-family: var(--font-ui) }

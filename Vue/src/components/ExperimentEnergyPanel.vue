@@ -26,6 +26,8 @@ import {
   type StartEnergyMonitorOptions,
 } from '../lib/experimentEnergy'
 import EnergyTrendChart from './EnergyTrendChart.vue'
+import type { EnergyTrendPoint } from './EnergyTrendChart.vue'
+import { inspectedShot, selectOneClickShot, clearInspectedShot } from '../lib/oneClickSelection'
 
 const props = defineProps<{ diagnostic: ExperimentDeviceDiagnostic | null; checking?: boolean; horizontal?: boolean; standalone?: boolean; compactWorkbench?: boolean }>()
 const emit = defineEmits<{ (e: 'repair'): void; (e: 'recheck'): void }>()
@@ -85,8 +87,25 @@ const shotReadout = computed(() => String(energyState.shotCount))
 
 // ---- 趋势图：固定轴域、横轴真实时间、纵轴能量、满刻度取设备应答量程 ----
 const chartPoints = computed(() => energyState.history.map(point => ({
-  index: point.index, value: toDisplayUnit(point.value) ?? 0, timestamp: point.timestamp, phase: point.phase,
+  index: point.index,
+  value: toDisplayUnit(point.value) ?? 0,
+  timestamp: point.timestamp,
+  phase: point.phase,
+  no_pulse: point.no_pulse,
+  one_click: point.one_click,
+  spec_run_id: point.spec_run_id,
+  spec_frame_index: point.spec_frame_index,
+  stage_x: point.stage_x,
+  stage_y: point.stage_y,
 })))
+const hasOneClickPoint = computed(() => energyState.history.some(p => p.one_click && !p.no_pulse))
+function onSelectShot(point: EnergyTrendPoint) {
+  const raw = energyState.history.find(p => p.index === point.index && p.one_click === true && !p.no_pulse) ?? null
+  const displayText = raw
+    ? (() => { const { text, unit } = formatReadout(raw.value); return `${text} ${unit}` })()
+    : `${point.value} ${energyState.displayUnit}`
+  void selectOneClickShot(raw ?? point, displayText)
+}
 const chartFullScale = computed(() => {
   const rawRange = energyState.rangeValue
   if (typeof rawRange === 'number' && rawRange > 0) {
@@ -450,10 +469,14 @@ onBeforeUnmount(() => { suspendEnergyStream() })
         <div class="energy-chart-card">
           <div class="energy-chart-head">
             <strong>{{ chartAxisLabel }}趋势</strong>
-            <span class="energy-chart-unit">{{ energyState.displayUnit }}</span>
+            <div class="energy-chart-head-right">
+              <span class="energy-chart-unit">{{ energyState.displayUnit }}</span>
+              <span v-if="inspectedShot" class="shot-pill">已选 #{{ inspectedShot.shotIndex }}<button type="button" class="shot-pill-close" aria-label="清除选中脉冲" @click="clearInspectedShot">×</button></span>
+              <span v-else-if="hasOneClickPoint" class="shot-hint">点击脉冲联动高亮</span>
+            </div>
           </div>
           <div class="energy-chart-wrap">
-            <EnergyTrendChart :points="chartPoints" :unit-label="energyState.displayUnit" :full-scale="chartFullScale" :axis-label="chartAxisLabel" />
+            <EnergyTrendChart :points="chartPoints" :unit-label="energyState.displayUnit" :full-scale="chartFullScale" :axis-label="chartAxisLabel" :selected-shot-index="inspectedShot?.shotIndex ?? null" @select-shot="onSelectShot" />
           </div>
         </div>
       </div>
@@ -500,10 +523,14 @@ onBeforeUnmount(() => { suspendEnergyStream() })
       <div class="energy-chart-card">
         <div class="energy-chart-head">
           <strong>{{ chartAxisLabel }}趋势</strong>
-          <span class="energy-chart-unit">{{ energyState.displayUnit }}</span>
+          <div class="energy-chart-head-right">
+            <span class="energy-chart-unit">{{ energyState.displayUnit }}</span>
+            <span v-if="inspectedShot" class="shot-pill">已选 #{{ inspectedShot.shotIndex }}<button type="button" class="shot-pill-close" aria-label="清除选中脉冲" @click="clearInspectedShot">×</button></span>
+            <span v-else-if="hasOneClickPoint" class="shot-hint">点击脉冲联动高亮</span>
+          </div>
         </div>
         <div class="energy-chart-wrap">
-          <EnergyTrendChart :points="chartPoints" :unit-label="energyState.displayUnit" :full-scale="chartFullScale" :axis-label="chartAxisLabel" />
+          <EnergyTrendChart :points="chartPoints" :unit-label="energyState.displayUnit" :full-scale="chartFullScale" :axis-label="chartAxisLabel" :selected-shot-index="inspectedShot?.shotIndex ?? null" @select-shot="onSelectShot" />
         </div>
       </div>
 
@@ -576,6 +603,11 @@ onBeforeUnmount(() => { suspendEnergyStream() })
 .energy-chart-card { display: flex; flex-direction: column; gap: 8px; min-height: 0; border: 1px solid var(--border); border-radius: 12px; padding: 10px; background: var(--panel-soft) }
 .energy-chart-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap }
 .energy-chart-head strong { font-size: var(--text-body); font-weight: 600 }
+.energy-chart-head-right { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end }
+.shot-pill { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 999px; font-size: var(--text-aux); border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); color: var(--accent-text); white-space: nowrap }
+.shot-pill-close { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 999px; background: transparent; color: inherit; font-size: 13px; line-height: 1; cursor: pointer }
+.shot-pill-close:hover { background: color-mix(in srgb, var(--accent) 22%, transparent) }
+.shot-hint { font-size: var(--text-aux); color: var(--muted); white-space: nowrap }
 .energy-chart-wrap { flex: 1 1 auto; min-height: 240px; position: relative }
 .energy-side { display: flex; flex-direction: column; gap: 10px; min-width: 0 }
 .energy-readout { display: flex; flex-direction: column; align-items: stretch; gap: 8px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); border-radius: 10px; background: var(--panel-soft) }
