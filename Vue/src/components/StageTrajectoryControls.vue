@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { sanitizeDecimalInput, sanitizeIntegerInput } from '../lib/numericInput'
 
 type PatternId = 'serpentine' | 'line-x' | 'line-y' | 'rect'
 type LineMode = 'single' | 'round'
@@ -104,6 +105,25 @@ onBeforeUnmount(() => {
 function onXTravelInput(event: Event) { emit('update:xTravel', (event.target as HTMLInputElement).value) }
 function onYTravelInput(event: Event) { emit('update:yTravel', (event.target as HTMLInputElement).value) }
 function onCyclesInput(event: Event) { emit('update:cycles', (event.target as HTMLInputElement).value) }
+// 失焦/回车确认时清洗数字输入：去掉中文句号、字母、多余标点，只留合法数字。
+function onXTravelCommit(event: Event) {
+  const el = event.target as HTMLInputElement
+  const cleaned = sanitizeDecimalInput(el.value, { allowEmpty: true })
+  if (el.value !== cleaned) el.value = cleaned
+  emit('update:xTravel', cleaned)
+}
+function onYTravelCommit(event: Event) {
+  const el = event.target as HTMLInputElement
+  const cleaned = sanitizeDecimalInput(el.value, { allowEmpty: true })
+  if (el.value !== cleaned) el.value = cleaned
+  emit('update:yTravel', cleaned)
+}
+function onCyclesCommit(event: Event) {
+  const el = event.target as HTMLInputElement
+  const cleaned = sanitizeIntegerInput(el.value, { min: 1, allowEmpty: true })
+  if (el.value !== cleaned) el.value = cleaned
+  emit('update:cycles', cleaned)
+}
 function onLineMode(mode: LineMode) { emit('set-line-mode', mode) }
 </script>
 
@@ -177,6 +197,8 @@ function onLineMode(mode: LineMode) { emit('set-line-mode', mode) }
         :disabled="xDisabled"
         :aria-label="xLabel"
         @input="onXTravelInput"
+        @blur="onXTravelCommit"
+        @keyup.enter="onXTravelCommit"
       />
     </section>
 
@@ -192,6 +214,8 @@ function onLineMode(mode: LineMode) { emit('set-line-mode', mode) }
         :disabled="yDisabled"
         :aria-label="yLabel"
         @input="onYTravelInput"
+        @blur="onYTravelCommit"
+        @keyup.enter="onYTravelCommit"
       />
     </section>
 
@@ -208,6 +232,8 @@ function onLineMode(mode: LineMode) { emit('set-line-mode', mode) }
           :value="cycles"
           aria-label="往返周期"
           @input="onCyclesInput"
+          @blur="onCyclesCommit"
+          @keyup.enter="onCyclesCommit"
         />
       </template>
       <template v-else-if="selected === 'rect'">

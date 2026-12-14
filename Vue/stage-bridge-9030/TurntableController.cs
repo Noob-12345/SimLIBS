@@ -100,6 +100,11 @@ namespace SimLIBS.StageBridge
         private CancellationTokenSource _homeCts;
         private string _homeError;
         private bool _homeCompleted;
+        /// <summary>回零进行中标志（持锁同步置位，消除线程启动微窗口竞态）。</summary>
+        private volatile bool _homing = false;
+        // ---- 软限位看门狗上次位置（float?，用于漂移判定的基线） ----
+        private float? _guardPrevX;
+        private float? _guardPrevY;
 
         // ================= 换算与读取 =================
 
@@ -207,6 +212,9 @@ namespace SimLIBS.StageBridge
                 _lastXAcc = 30f;
                 _lastYAcc = 30f;
 
+                _guardPrevX = null;
+                _guardPrevY = null;
+
                 StartSoftLimitGuard();
                 return null;
             }
@@ -224,6 +232,9 @@ namespace SimLIBS.StageBridge
                 _scriptSteps.Clear();
                 _resumeIndex = 0;
                 _scriptPaused = false;
+                _homing = false;
+                _guardPrevX = null;
+                _guardPrevY = null;
                 _calibratedLimits = null;
                 _calibrationStage = string.Empty;
                 _calibrationError = null;
@@ -314,7 +325,7 @@ namespace SimLIBS.StageBridge
             {
                 RequireInitialized();
                 ct.ThrowIfCancellationRequested();
-                if (_softLimitsEnabled && !_calibrating && (_homeThread == null || !_homeThread.IsAlive))
+                if (_softLimitsEnabled && !_calibrating && !(_homing || (_homeThread != null && _homeThread.IsAlive)))
                 {
                     if (axis == 0) _targetX = position;
                     else _targetY = position;
@@ -401,6 +412,14 @@ namespace SimLIBS.StageBridge
                 _homeCts = new CancellationTokenSource();
                 _homeCompleted = false;
                 _homeError = null;
+                _homing = true;
+                // 回零抢占脚本后清空旧脚本暂停态与旧软限位标志，避免 UI 残余「已暂停」
+                _scriptSteps.Clear();
+                _resumeIndex = 0;
+                _scriptPaused = false;
+                _scriptError = null;
+                _softLimitTripped = false;
+                _softLimitMessage = null;
                 CancellationToken ct = _homeCts.Token;
                 _homeThread = new Thread(() =>
                 {
@@ -429,6 +448,10 @@ namespace SimLIBS.StageBridge
                         // 回零失败（如找不到负限位）：不标记完成，记录错误供状态查询
                         lock (_lock) { _homeError = ex.Message; }
                     }
+                    finally
+                    {
+                        _homing = false;
+                    }
                 });
                 _homeThread.IsBackground = true;
                 _homeThread.Start();
@@ -448,10 +471,10 @@ namespace SimLIBS.StageBridge
                 {
                     try { Thread.Sleep(20); } catch { break; }
                     if (!_initialized || !_softLimitsEnabled || _calibrating) continue;
-                    if (_homeThread != null && _homeThread.IsAlive) continue;
+                    if (_homing || (_homeThread != null && _homeThread.IsAlive)) continue;
                     lock (_lock)
                     {
-                        if (_initialized && !_calibrating && (_homeThread == null || !_homeThread.IsAlive))
+                        if (_initialized && !_calibrating && !(_homing || (_homeThread != null && _homeThread.IsAlive)))
                             CheckSoftLimits();
                     }
                 }
@@ -474,6 +497,7 @@ namespace SimLIBS.StageBridge
         /// <summary>20ms 看门狗：运动中实时位置到达/超过软限位立刻急停。</summary>
         private void CheckSoftLimits()
         {
+            if (_homing || (_homeThread != null && _homeThread.IsAlive)) return;
             try
             {
                 // X 轴
@@ -483,14 +507,15 @@ namespace SimLIBS.StageBridge
                     if (xState == 1)
                     {
                         float pos = ReadAxisPos(0);
-                        // 超上限：目标也朝超界方向
-                        if (pos >= _softXMax.Value && _targetX >= _softXMax.Value - 0.001f)
+                        bool overMax = (pos > _softXMax.Value + 0.05f && _targetX > _softXMax.Value + 0.001f)
+                            || (pos > _softXMax.Value + 0.25f && (!_guardPrevX.HasValue || pos > _guardPrevX.Value + 0.005f));
+                        _guardPrevX = pos;
+                        if (overMax)
                         {
                             TriggerSoftLimit("X");
                             return;
                         }
-                        // 超下限
-                        if (pos < _softXMin.Value - 0.05f && _targetX < _softXMin.Value)
+                        if (pos < _softXMin.Value - 0.05f && _targetX < _softXMin.Value - 0.001f)
                         {
                             TriggerSoftLimit("X");
                             return;
@@ -504,12 +529,15 @@ namespace SimLIBS.StageBridge
                     if (yState == 1)
                     {
                         float pos = ReadAxisPos(1);
-                        if (pos >= _softYMax.Value && _targetY >= _softYMax.Value - 0.001f)
+                        bool overMax = (pos > _softYMax.Value + 0.05f && _targetY > _softYMax.Value + 0.001f)
+                            || (pos > _softYMax.Value + 0.25f && (!_guardPrevY.HasValue || pos > _guardPrevY.Value + 0.005f));
+                        _guardPrevY = pos;
+                        if (overMax)
                         {
                             TriggerSoftLimit("Y");
                             return;
                         }
-                        if (pos < _softYMin.Value - 0.05f && _targetY < _softYMin.Value)
+                        if (pos < _softYMin.Value - 0.05f && _targetY < _softYMin.Value - 0.001f)
                         {
                             TriggerSoftLimit("Y");
                             return;
@@ -540,6 +568,8 @@ namespace SimLIBS.StageBridge
                 _softYMax = yMax;
                 _softLimitTripped = false;
                 _softLimitMessage = null;
+                _guardPrevX = null;
+                _guardPrevY = null;
             }
         }
 
@@ -570,7 +600,9 @@ namespace SimLIBS.StageBridge
         {
             float userSpeed = axis == 0 ? _lastXSpeed : _lastYSpeed;
             float userAcc = axis == 0 ? _lastXAcc : _lastYAcc;
+            short ioIndex = axis == 0 ? (short)1 : (short)4;
             float hitPos;
+            bool escaped = false;
             try
             {
                 SetAxisAcc(axis, 10);
@@ -578,26 +610,42 @@ namespace SimLIBS.StageBridge
                 SetAxisVel(axis, 5);
                 setAxisLim(axis);
 
-                if (!SeekNegativeLimit(axis, 48f, ct, out hitPos))
+                if (!SeekNegativeLimit(axis, HOME_SEEK_BUDGET_MM, ct, out hitPos))
                 {
                     string name = axis == 0 ? "X" : "Y";
                     throw new InvalidOperationException(
                         "未检测到 " + name + " 轴负限位开关，请检查开关接线");
                 }
 
-                // 取消限位，往正方向走 1 毫米脱离开关，再重新设零
+                // 取消限位，往正方向走以脱离开关，再重新设零
                 CancelAxisLim(axis);
-                SleepWithCancel(ct, 500);
+                SleepWithCancel(ct, 300);
                 ZeroAxis(axis);
-                MoveAxis(axis, 1, ct);
-                WaitAxisStop(axis, ct);
+
+                // 脱离负限位：至少走 +1mm 脱离微动开关边缘，若 IO 仍为 1 最多再追加 2 次（总计 3mm）
+                int escapes = 0;
+                do
+                {
+                    MoveAxis(axis, ReadAxisPos(axis) + 1f, ct);
+                    WaitAxisStop(axis, ct);
+                    escapes++;
+                } while (ReadIOBit(ioIndex) == 1 && escapes < 3);
+                if (ReadIOBit(ioIndex) == 1)
+                {
+                    // 仍未脱离：保留限位关闭状态，避免锁死
+                    AbortAxis(axis);
+                    throw new InvalidOperationException(
+                        (axis == 0 ? "X" : "Y") + " 轴回零后负限位开关仍未脱离（IO=" + ReadIOBit(ioIndex) +
+                        "，state=" + ReadAxisState(axis) + "），已停止");
+                }
                 setAxisLim(axis);
                 ZeroAxis(axis);   // 设当前位置为0
+                escaped = true;
             }
             finally
             {
                 // 无论正常结束还是被取消，都恢复限位保护与用户参数
-                setAxisLim(axis);
+                if (escaped || ct.IsCancellationRequested) setAxisLim(axis);
                 if (userAcc > 0)
                 {
                     SetAxisAcc(axis, userAcc);
@@ -634,14 +682,62 @@ namespace SimLIBS.StageBridge
         private bool SeekNegativeLimit(ushort axis, float maxBudgetMm, CancellationToken ct, out float hitPos)
         {
             short ioIndex = axis == 0 ? (short)1 : (short)4;
+            // 进入探测前先检查是否已在负限位上，若是直接命中
+            if (ReadIOBit(ioIndex) == 1 || ReadAxisState(axis) == -8)
+            {
+                AbortAxis(axis);
+                hitPos = ReadAxisPos(axis);
+                return true;
+            }
             float remaining = maxBudgetMm;
+            int zeroMoveStreak = 0;
             while (remaining > 0.01f)
             {
                 ct.ThrowIfCancellationRequested();
                 float step = Math.Min(20f, remaining);
-                float target = ReadAxisPos(axis) - step;
+                float startPos = ReadAxisPos(axis);
+                float target = startPos - step;
                 MoveAxis(axis, target, ct);
-                SleepWithCancel(ct, 40);
+
+                // 启动等待：最多 200ms，每 20ms 检查；命中限位立即返回；一旦开始运动进入主轮询
+                bool started = false;
+                var startup = Stopwatch.StartNew();
+                while (startup.ElapsedMilliseconds < 200)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    short state = ReadAxisState(axis);
+                    short io = ReadIOBit(ioIndex);
+                    if (io == 1 || state == -8)
+                    {
+                        AbortAxis(axis);
+                        hitPos = ReadAxisPos(axis);
+                        return true;
+                    }
+                    if (state == 1 || Math.Abs(ReadAxisPos(axis) - startPos) >= 0.01f)
+                    {
+                        started = true;
+                        break;
+                    }
+                    SleepWithCancel(ct, 20);
+                }
+                if (!started)
+                {
+                    // 200ms 内未启动：计为零位移段
+                    zeroMoveStreak++;
+                    if (zeroMoveStreak >= 3)
+                    {
+                        string name = axis == 0 ? "X" : "Y";
+                        AbortAxis(axis);
+                        hitPos = ReadAxisPos(axis);
+                        throw new InvalidOperationException(
+                            name + " 轴回零探测连续 3 段零位移（state=" + ReadAxisState(axis) +
+                            ", io=" + ReadIOBit(ioIndex) + "），疑似控制卡未响应");
+                    }
+                    remaining -= step;   // 未运动，按指令步长扣减
+                    continue;
+                }
+
+                // 主运动轮询
                 while (true)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -659,7 +755,25 @@ namespace SimLIBS.StageBridge
                     }
                     SleepWithCancel(ct, 20);
                 }
-                remaining -= step;
+                float moved = Math.Abs(ReadAxisPos(axis) - startPos);
+                if (moved < 0.05f)
+                {
+                    zeroMoveStreak++;
+                    if (zeroMoveStreak >= 3)
+                    {
+                        string name = axis == 0 ? "X" : "Y";
+                        AbortAxis(axis);
+                        hitPos = ReadAxisPos(axis);
+                        throw new InvalidOperationException(
+                            name + " 轴回零探测连续 3 段零位移（state=" + ReadAxisState(axis) +
+                            ", io=" + ReadIOBit(ioIndex) + "），疑似控制卡未响应");
+                    }
+                }
+                else
+                {
+                    zeroMoveStreak = 0;
+                    remaining -= moved;
+                }
             }
             AbortAxis(axis);
             hitPos = ReadAxisPos(axis);
@@ -1190,7 +1304,7 @@ namespace SimLIBS.StageBridge
             int scriptStep, scriptTotal;
             bool calibrating;
             // 回零进行中标志（后台线程存活）：Python 侧据此判断双轴回零是否真正完成
-            bool homing = _homeThread != null && _homeThread.IsAlive;
+            bool homing = _homing || (_homeThread != null && _homeThread.IsAlive);
             string homeError;
             bool homeCompleted;
             string calibrationStage, calibrationError;

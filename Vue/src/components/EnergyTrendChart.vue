@@ -102,6 +102,13 @@ function resetView() {
   render()
 }
 
+// 历史查看态下一键恢复实时滚动，保持当前放大倍数；双击画布仍复位全历史。
+function resumeLive() {
+  endDrag()
+  view.value = { following: true, span: view.value.span }
+  render()
+}
+
 function plotPosition(event: MouseEvent) {
   const geo = getChartGeometry()
   const canvas = canvasRef.value
@@ -116,8 +123,9 @@ function plotPosition(event: MouseEvent) {
 
 function panTo(geo: ChartGeometry, t0: number, span: number) {
   const latestStart = geo.fullT1 - span
-  // 右边界在一个屏幕像素内即吸附，以时间窗宽度换算容差。
-  view.value = t0 >= latestStart - span / geo.plotW
+  // 右边界在约 12 像素内即吸附回最新采样，拖近最新边立刻恢复实时滚动。
+  const snapTolerance = Math.max(span * 0.02, (12 / geo.plotW) * span)
+  view.value = t0 >= latestStart - snapTolerance
     ? { following: true, span }
     : { following: false, span, t0: Math.max(geo.fullT0, t0) }
 }
@@ -137,8 +145,13 @@ function onWheel(event: WheelEvent) {
     return
   }
   endDrag()
-  if (view.value.following) view.value = { following: true, span }
-  else panTo(geo, t0 + fraction * ((t1 - t0) - span), span)
+  // 实时态滚轮缩放始终保持流动；历史定格态但右边界已贴近最新采样时也直接切回实时。
+  const snapTolerance = Math.max(span * 0.02, (12 / geo.plotW) * span)
+  if (view.value.following || t1 >= geo.fullT1 - snapTolerance) {
+    view.value = { following: true, span }
+  } else {
+    panTo(geo, t0 + fraction * ((t1 - t0) - span), span)
+  }
   event.preventDefault()
   render()
 }
@@ -167,10 +180,14 @@ function onPointerMove(event: PointerEvent) {
   }
   const start = drag.value
   if (start && start.pointerId === event.pointerId) {
-    const geo = getChartGeometry()
-    if (!geo) return
-    panTo(geo, start.t0 - (event.clientX - start.x) / geo.plotW * start.span, start.span)
-    render()
+    // 只有水平位移超过点击/拖动消歧阈值才真正开始平移；短按与手抖绝不修改视图。
+    if (Math.abs(event.clientX - start.x) > CLICK_MAX_DRAG_PX) {
+      const geo = getChartGeometry()
+      if (geo) {
+        panTo(geo, start.t0 - (event.clientX - start.x) / geo.plotW * start.span, start.span)
+        render()
+      }
+    }
     return
   }
   updateHover(event)
@@ -556,8 +573,14 @@ function render() {
   requestAnimationFrame(() => { if (token === renderToken) draw() })
 }
 
-// 单位或真实量程变化时复位视图；自动尺度随新峰变化不在此列。
-watch(() => [props.unitLabel, props.fullScale], resetView)
+// 单位真正变化，或固定量程从有值切换到另一个明显不同的固定量程时才复位视图；
+// 自动量程（fullScale === null）随新峰变化不在此列，避免无关重渲染误丢用户放大倍率。
+watch(
+  () => [props.unitLabel, props.fullScale] as [string, number | null],
+  ([unitLabel, fullScale], [prevUnitLabel, prevFullScale]) => {
+    if (unitLabel !== prevUnitLabel || (fullScale != null && prevFullScale != null && fullScale !== prevFullScale)) resetView()
+  },
+)
 onMounted(() => {
   // ResizeObserver / MutationObserver 在 jsdom 等环境可能缺失，安全降级。
   if (typeof ResizeObserver !== 'undefined') {
@@ -585,15 +608,26 @@ watch(() => [props.points, props.fullScale, props.unitLabel, props.selectedShotI
 </script>
 
 <template>
-  <canvas ref="canvasRef" class="energy-trend-canvas" :class="{ zoomed: view.span !== null, dragging: drag !== null }" role="img"
+  <div class="energy-trend-wrap">
+    <canvas ref="canvasRef" class="energy-trend-canvas" :class="{ zoomed: view.span !== null, dragging: drag !== null }" role="img"
     title="滚轮缩放时间轴，放大后继续实时流动。左键拖动平移，拖回最新采样恢复跟随，双击复位。点击一键采集脉冲可高亮对应光谱与位移台坐标。"
     aria-label="能量采样脉冲图，能量轴由零到满量程。滚轮缩放时间轴，放大后继续实时流动。左键拖动平移，双击复位。点击一键采集脉冲可高亮光谱与位置。"
     @pointerdown="onPointerDown" @pointermove="onPointerMove" @pointerup="onPointerUp" @pointercancel="onPointerCancel" @lostpointercapture="endDrag" @pointerleave="clearHover" @dblclick="resetView()" />
+    <button v-if="!view.following && view.span !== null" class="energy-trend-live" type="button"
+      title="回到实时滚动（保持当前放大倍数）" @click="resumeLive">回到实时</button>
+  </div>
 </template>
 
 <style scoped>
+/* 画布占满父容器并相对定位，承载右上角「回到实时」浮层胶囊。 */
+.energy-trend-wrap { position: relative; width: 100%; height: 100%; min-height: 120px }
 /* 图表高度跟随容器自适应：矮面板不再被固定 220px 撑出半张图，ResizeObserver 负责缩小/放大后重绘。 */
 .energy-trend-canvas { display: block; width: 100%; height: 100%; min-height: 120px }
 .energy-trend-canvas.zoomed { cursor: grab }
 .energy-trend-canvas.dragging { cursor: grabbing }
+/* 历史查看态右上角的小巧胶囊按钮，不遮挡坐标轴与脉冲。 */
+.energy-trend-live { position: absolute; top: 6px; right: 8px; z-index: 1; padding: 2px 8px; font-size: 11px; line-height: 1.4;
+  border: 1px solid var(--border, #e5e5e1); border-radius: 999px; background: var(--panel, #ffffff); color: var(--text, #242933);
+  cursor: pointer }
+.energy-trend-live:hover { border-color: var(--accent, #f59e0b); color: var(--accent-text, #94600d) }
 </style>

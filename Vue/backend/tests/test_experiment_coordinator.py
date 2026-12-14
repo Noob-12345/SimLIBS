@@ -313,6 +313,30 @@ class CoordinatorStateTests(unittest.TestCase):
                 break
         self.assertIsNotNone(got)
 
+    def test_running_stage_homing_stops_without_stage_stop(self):
+        """running 阶段平台进入回零（script_running=False, homing=True）：
+        协调器停止光谱仪与能量计并退出，绝不 stage.stop()。"""
+        class HomeStage(FakeStage):
+            def __init__(self):
+                super().__init__()
+                self.homing = False
+            def read_status(self):
+                st = super().read_status()
+                st['homing'] = self.homing
+                return st
+        coord, stage, spec, energy, watch = make_coord(stage=HomeStage())
+        coord.start('G,1,0,1')
+        spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
+        self.assertTrue(stage.running)
+        stage.homing = True
+        stage.running = False
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'stopped'))
+        self.assertEqual(coord.status()['message'], '位移平台正在回零，已停止联合采集')
+        self.assertFalse(stage.stopped)
+        self.assertTrue(spec.stopped)
+        self.assertTrue(energy.paused)
+
 
 class NoAutoHomeTests(unittest.TestCase):
     """One-click collection must never trigger automatic dual-axis homing."""

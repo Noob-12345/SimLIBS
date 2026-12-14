@@ -89,6 +89,169 @@ export const state = reactive({
   homeError: null as string | null,
 })
 
+// ---- 位移平台参数记忆（版本化 localStorage 草稿） ----
+// 轨迹选择、四种轨迹参数、自定义脚本开关与文本、手动定位目标、速度/加速度
+// 全部进入共享草稿，切页或重启软件后自动恢复； ExperimentStagePanel
+// 无论独立页还是联合工作台（或切页重挂载）共用同一份响应式状态。
+export type StagePatternId = 'serpentine' | 'line-x' | 'line-y' | 'rect'
+export type StageLineMode = 'single' | 'round'
+
+export interface StagePatternDraft {
+  xSpan: string
+  yStep: string
+  cycles: string
+  xDist: string
+  xMode: StageLineMode
+  yDist: string
+  yMode: StageLineMode
+  rectW: string
+  rectH: string
+}
+
+export interface StagePlanDraft {
+  version: 1
+  selected: StagePatternId
+  customScript: boolean
+  pattern: StagePatternDraft
+  scriptText: string
+  xTarget: string
+  yTarget: string
+  xSpeed: string
+  ySpeed: string
+  xAcc: string
+  yAcc: string
+}
+
+const STAGE_DRAFT_STORAGE_KEY = 'simlibs.stage.draft.v1'
+
+const DEFAULT_STAGE_PATTERN: StagePatternDraft = {
+  xSpan: '30',
+  yStep: '2',
+  cycles: '5',
+  xDist: '30',
+  xMode: 'round',
+  yDist: '10',
+  yMode: 'round',
+  rectW: '20',
+  rectH: '10',
+}
+
+function isStagePatternId(value: unknown): value is StagePatternId {
+  return value === 'serpentine' || value === 'line-x' || value === 'line-y' || value === 'rect'
+}
+
+function isStageLineMode(value: unknown): value is StageLineMode {
+  return value === 'single' || value === 'round'
+}
+
+function draftText(value: unknown, fallback: string): string {
+  return typeof value === 'string' ? value : fallback
+}
+
+function draftPattern(value: unknown): StagePatternDraft {
+  const fallback = { ...DEFAULT_STAGE_PATTERN }
+  if (!value || typeof value !== 'object') return fallback
+  const raw = value as Record<string, unknown>
+  return {
+    xSpan: draftText(raw.xSpan, fallback.xSpan),
+    yStep: draftText(raw.yStep, fallback.yStep),
+    cycles: draftText(raw.cycles, fallback.cycles),
+    xDist: draftText(raw.xDist, fallback.xDist),
+    xMode: isStageLineMode(raw.xMode) ? raw.xMode : fallback.xMode,
+    yDist: draftText(raw.yDist, fallback.yDist),
+    yMode: isStageLineMode(raw.yMode) ? raw.yMode : fallback.yMode,
+    rectW: draftText(raw.rectW, fallback.rectW),
+    rectH: draftText(raw.rectH, fallback.rectH),
+  }
+}
+
+// 读取并逐字段校验枚举与类型；JSON 损坏或 localStorage 不可用时安全回退默认草稿。
+function loadStagePlanDraft(): { draft: StagePlanDraft; restored: boolean } {
+  const fallback: StagePlanDraft = {
+    version: 1,
+    selected: 'serpentine',
+    customScript: false,
+    pattern: { ...DEFAULT_STAGE_PATTERN },
+    scriptText: 'G,30,2,5',
+    xTarget: '20',
+    yTarget: '10',
+    xSpeed: '2',
+    ySpeed: '1',
+    xAcc: '10',
+    yAcc: '10',
+  }
+  try {
+    if (typeof localStorage === 'undefined' || localStorage === null) return { draft: fallback, restored: false }
+    const raw = localStorage.getItem(STAGE_DRAFT_STORAGE_KEY)
+    if (!raw) return { draft: fallback, restored: false }
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object') return { draft: fallback, restored: false }
+    return {
+      draft: {
+        version: 1,
+        selected: isStagePatternId(parsed.selected) ? parsed.selected : fallback.selected,
+        customScript: typeof parsed.customScript === 'boolean' ? parsed.customScript : fallback.customScript,
+        pattern: draftPattern(parsed.pattern),
+        scriptText: draftText(parsed.scriptText, fallback.scriptText),
+        xTarget: draftText(parsed.xTarget, fallback.xTarget),
+        yTarget: draftText(parsed.yTarget, fallback.yTarget),
+        xSpeed: draftText(parsed.xSpeed, fallback.xSpeed),
+        ySpeed: draftText(parsed.ySpeed, fallback.ySpeed),
+        xAcc: draftText(parsed.xAcc, fallback.xAcc),
+        yAcc: draftText(parsed.yAcc, fallback.yAcc),
+      },
+      restored: true,
+    }
+  } catch {
+    return { draft: fallback, restored: false }
+  }
+}
+
+const loadedStagePlan = loadStagePlanDraft()
+
+// 共享草稿：唯一事实源，面板与旧调用方继续读 state，两处通过下面的 watch 保持同步。
+export const stagePlanDraft = reactive<StagePlanDraft>(loadedStagePlan.draft)
+
+// 是否从记忆恢复过草稿：恢复过则不再用旧脚本反推轨迹，避免覆盖记忆中的其他轨迹参数。
+export const stagePlanDraftRestored = loadedStagePlan.restored
+
+// 启动时先把草稿落到 state（面板绑定 state，旧调用方无需改动）。
+state.xTarget = stagePlanDraft.xTarget
+state.yTarget = stagePlanDraft.yTarget
+state.scriptText = stagePlanDraft.scriptText
+state.xSpeed = stagePlanDraft.xSpeed
+state.ySpeed = stagePlanDraft.ySpeed
+state.xAcc = stagePlanDraft.xAcc
+state.yAcc = stagePlanDraft.yAcc
+
+function persistStagePlanDraft() {
+  try {
+    localStorage.setItem(STAGE_DRAFT_STORAGE_KEY, JSON.stringify(stagePlanDraft))
+  } catch {
+    // localStorage 不可用（隐私模式 / 配额满）时静默放弃，不影响实验功能
+  }
+}
+
+// 任何草稿字段变化即写盘（内容含 version: 1）。
+watch(stagePlanDraft, persistStagePlanDraft, { deep: true })
+
+// state 与草稿双向同步：面板绑定 state；后端 syncDrafts 覆盖 state 时回写草稿，
+// 离线编辑草稿时 state 立即跟上，避免两处状态分叉（值相同不会触发 watch，无回环）。
+watch(() => stagePlanDraft.scriptText, (value) => { state.scriptText = value })
+watch(() => state.scriptText, (value) => { stagePlanDraft.scriptText = value })
+watch(() => stagePlanDraft.xTarget, (value) => { state.xTarget = value })
+watch(() => state.xTarget, (value) => { stagePlanDraft.xTarget = value })
+watch(() => stagePlanDraft.yTarget, (value) => { state.yTarget = value })
+watch(() => state.yTarget, (value) => { stagePlanDraft.yTarget = value })
+watch(() => stagePlanDraft.xSpeed, (value) => { state.xSpeed = value })
+watch(() => state.xSpeed, (value) => { stagePlanDraft.xSpeed = value })
+watch(() => stagePlanDraft.ySpeed, (value) => { state.ySpeed = value })
+watch(() => state.ySpeed, (value) => { stagePlanDraft.ySpeed = value })
+watch(() => stagePlanDraft.xAcc, (value) => { state.xAcc = value })
+watch(() => state.xAcc, (value) => { stagePlanDraft.xAcc = value })
+watch(() => stagePlanDraft.yAcc, (value) => { state.yAcc = value })
+watch(() => state.yAcc, (value) => { stagePlanDraft.yAcc = value })
+
 // Stage trail: segmented, persisted history state machine (segments, local persistence, capacity, mock).
 // Maintained by trailHistory; applyStatus only feeds real status samples.
 export const trailView = trailHistory.view
@@ -133,6 +296,10 @@ function applyStatus(status: StageStatus) {
   state.homing = Boolean(status.homing)
   state.homeCompleted = Boolean(status.home_completed)
   state.homeError = typeof status.home_error === 'string' ? status.home_error : null
+  // 后端回零失败必须显式透传，避免回零错误被静默吞掉。
+  if (typeof status.home_error === 'string' && status.home_error.length > 0) {
+    state.error = String(status.home_error)
+  }
   state.requireHome = status.require_home === true
   state.limitsEnabled = status.limits_enabled
   state.travelLimits = status.travel_limits ?? state.travelLimits

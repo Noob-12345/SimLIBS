@@ -135,6 +135,8 @@ export const andorState = reactive({
   streamRecovering: false,
   completionNotice: '',
   runId: null as string | null,
+  // LIBS multi-frame overlay: one snapshot per acquired frame, newest last (capped at LIBS_FRAME_CAP).
+  libsOverlayFrames: [] as Array<{ frame: number; intensities: number[] }>,
   // Andor detect result
   found: false,
   sdk: null as AndorSdk,
@@ -166,6 +168,90 @@ export const andorDraft = reactive({
   intervalMs: '100',
   subtractDark: false,
 })
+
+// ---- Draft parameter memory (versioned localStorage) ----
+// Restore fields one by one on startup with type/enum/finite-number validation;
+// missing/invalid/corrupt JSON keeps the corresponding default and never throws.
+// localStorage unavailable (private mode, restricted test env) or quota full degrades silently.
+const ANDOR_DRAFT_STORAGE_KEY = 'simlibs.andor.draft.v1'
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+function readAndorDraftStorage(): Record<string, unknown> | null {
+  try {
+    if (typeof localStorage === 'undefined' || localStorage === null) return null
+    const raw = localStorage.getItem(ANDOR_DRAFT_STORAGE_KEY)
+    if (raw == null || raw === '') return null
+    const parsed = JSON.parse(raw)
+    if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    return parsed as Record<string, unknown>
+  } catch {
+    return null
+  }
+}
+
+function restoreAndorDraft() {
+  const data = readAndorDraftStorage()
+  if (!data) return
+  if (data.mode === 'single' || data.mode === 'continuous' || data.mode === 'libs' || data.mode === 'time-series') {
+    andorDraft.mode = data.mode
+  }
+  if (typeof data.integrationTimeUs === 'string' && data.integrationTimeUs.trim() !== '') {
+    andorDraft.integrationTimeUs = data.integrationTimeUs
+  }
+  if (isFiniteNumber(data.averages) && Number.isInteger(data.averages) && data.averages >= 1) {
+    andorDraft.averages = data.averages
+  }
+  if (data.triggerMode === 'software' || data.triggerMode === 'hardware') {
+    andorDraft.triggerMode = data.triggerMode
+  }
+  if (data.triggerEdge === 'rising' || data.triggerEdge === 'falling') {
+    andorDraft.triggerEdge = data.triggerEdge
+  }
+  if (typeof data.delayUs === 'string' && data.delayUs.trim() !== '') {
+    andorDraft.delayUs = data.delayUs
+  }
+  if (typeof data.frameCount === 'string') {
+    andorDraft.frameCount = data.frameCount
+  }
+  if (typeof data.intervalMs === 'string') {
+    andorDraft.intervalMs = data.intervalMs
+  }
+  if (typeof data.subtractDark === 'boolean') {
+    andorDraft.subtractDark = data.subtractDark
+  }
+}
+
+function saveAndorDraft() {
+  try {
+    if (typeof localStorage === 'undefined' || localStorage === null) return
+    const payload = {
+      version: 1,
+      mode: andorDraft.mode,
+      integrationTimeUs: andorDraft.integrationTimeUs,
+      averages: andorDraft.averages,
+      triggerMode: andorDraft.triggerMode,
+      triggerEdge: andorDraft.triggerEdge,
+      delayUs: andorDraft.delayUs,
+      frameCount: andorDraft.frameCount,
+      intervalMs: andorDraft.intervalMs,
+      subtractDark: andorDraft.subtractDark,
+    }
+    localStorage.setItem(ANDOR_DRAFT_STORAGE_KEY, JSON.stringify(payload))
+  } catch {
+    // localStorage unavailable or quota full: silent degradation, acquisition unaffected
+  }
+}
+
+restoreAndorDraft()
+
+// watch auto-save: any editable draft field change writes versioned JSON.
+watch(
+  () => ({ ...andorDraft }),
+  () => saveAndorDraft(),
+)
 
 export function effectiveAndorTriggerMode(mode: AndorMode, triggerMode: AndorTriggerMode): AndorTriggerMode {
   return mode === 'libs' ? 'hardware' : triggerMode
@@ -363,6 +449,27 @@ function applyStatus(status: AndorStatus | null | undefined) {
   andorState.saturated = status.saturated
   andorState.wavelengths = Array.isArray(status.wavelengths) ? status.wavelengths : []
   andorState.intensities = Array.isArray(status.intensities) ? status.intensities : []
+  // LIBS multi-frame overlay accumulation: clear on new run / disconnect / mode switch / zero frames,
+  // then append the latest frame when it advances. Keeps the most recent LIBS_FRAME_CAP frames.
+  if (
+    (status.run_id != null && status.run_id !== andorState.runId)
+    || status.connected === false
+    || status.mode !== 'libs'
+    || status.frames_acquired === 0
+  ) {
+    andorState.libsOverlayFrames = []
+  }
+  if (
+    status.mode === 'libs'
+    && status.frames_acquired > 0
+    && Array.isArray(status.intensities) && status.intensities.length > 0
+  ) {
+    const last = andorState.libsOverlayFrames[andorState.libsOverlayFrames.length - 1]
+    if (!last || last.frame !== status.frames_acquired) {
+      andorState.libsOverlayFrames.push({ frame: status.frames_acquired, intensities: status.intensities.slice() })
+      if (andorState.libsOverlayFrames.length > LIBS_FRAME_CAP) andorState.libsOverlayFrames.shift()
+    }
+  }
   andorState.lastAcquiredAt = status.last_acquired_at
   andorState.lastError = status.last_error
   andorState.hasLatestFrame = status.has_latest_frame ?? (andorState.intensities.length > 0)
@@ -643,6 +750,8 @@ export async function andorStartMeasure() {
     const terminalStatuses = new Map<string, AndorStatus>()
     pendingStartTerminals = terminalStatuses
     const response = await request<AndorStatus>('/experiment/andor/measure', built.payload)
+    // Starting a fresh direct acquisition: drop any leftover overlay frames from a previous run.
+    andorState.libsOverlayFrames = []
     const status = response.run_id != null && !isTerminalStatus(response)
       ? terminalStatuses.get(response.run_id) ?? response
       : response

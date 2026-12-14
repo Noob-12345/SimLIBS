@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, useId, watch } from 'vue'
+import { computed, onMounted, ref, useId, watch } from 'vue'
 import {
   state,
+  stagePlanDraft,
+  stagePlanDraftRestored,
   initStage,
   moveStageXY,
   stopStage,
@@ -21,6 +23,7 @@ import { TRAIL_SHOW_LEGACY_LABEL } from '../lib/stageTrailText'
 
 import { STAGE_PATTERNS, type PatternId, type LineMode, fitFrame, frameFromCorners, unionFrame, type ScreenFrame, stageBoundsError, clearStageBoundsError, validateStageScriptBounds } from '../lib/stageTrajectory'
 import { inspectedShot } from '../lib/oneClickSelection'
+import { sanitizeDecimalInput, sanitizeIntegerInput } from '../lib/numericInput'
 import StageTrajectoryScreen from './StageTrajectoryScreen.vue'
 import StageTrajectoryControls from './StageTrajectoryControls.vue'
 import AppIcon from './AppIcon.vue'
@@ -51,9 +54,13 @@ function axisStateText(axis: 'x' | 'y'): string {
 // homePending：请求已发出但首个 homing 状态尚未到达（桥接旧固件可能不报 homing）。
 const homePending = ref(false)
 const homingActive = ref(Boolean(state.homing)) // detect state.homing on mount
-watch(() => state.homing, (homing) => {
+watch(() => state.homing, (homing, wasHoming) => {
   homingActive.value = homing === true
   if (homing) homePending.value = false
+  // 真正回零完成（homing 落回 false 且无错误）后才提示完成，避免刚发请求就报「双轴已回零」。
+  if (wasHoming && !homing && state.homeCompleted && !state.homeError) {
+    state.notice = '双轴回零完成'
+  }
 })
 const homingBusy = computed(() => homePending.value || homingActive.value)
 const movingOrHoming = computed(() => isMoving.value || homingBusy.value)
@@ -255,18 +262,16 @@ function onResetTravelLimits() {
 // ---- 轨迹示意图：四选一，参数变化时自动生成标准 9030 脚本 ----
 // PatternId / LineMode / patterns 统一来自 ../lib/stageTrajectory，与位移屏共用几何定义。
 
-const selected = ref<PatternId>('serpentine')
-const customScript = ref(false)
-const pattern = reactive({
-  xSpan: '30',
-  yStep: '2',
-  cycles: '5',
-  xDist: '30',
-  xMode: 'round' as LineMode,
-  yDist: '10',
-  yMode: 'round' as LineMode,
-  rectW: '20',
-  rectH: '10',
+// 轨迹选择 / 自定义脚本开关 / 四种轨迹参数统一来自 experiment.ts 的共享草稿，
+// 切页或重启软件后自动恢复，独立页与联合工作台共用同一份状态。
+const pattern = stagePlanDraft.pattern
+const selected = computed<PatternId>({
+  get: () => stagePlanDraft.selected,
+  set: (value) => { stagePlanDraft.selected = value },
+})
+const customScript = computed<boolean>({
+  get: () => stagePlanDraft.customScript,
+  set: (value) => { stagePlanDraft.customScript = value },
 })
 
 // 统一数字格式，避免出现 30.0 这类冗余尾数。
@@ -279,6 +284,54 @@ function parseNumber(raw: string): number | null {
   if (!trimmed) return null
   const value = Number(trimmed)
   return Number.isFinite(value) ? value : null
+}
+
+// 失焦/回车确认时清洗数字输入：去掉中文句号、字母、多余标点，只留合法数字。
+function onXTargetBlur(event: Event) {
+  const el = event.target as HTMLInputElement
+  const cleaned = sanitizeDecimalInput(el.value, { allowNegative: true, allowEmpty: true })
+  if (el.value !== cleaned) el.value = cleaned
+  state.xTarget = cleaned
+}
+function onYTargetBlur(event: Event) {
+  const el = event.target as HTMLInputElement
+  const cleaned = sanitizeDecimalInput(el.value, { allowNegative: true, allowEmpty: true })
+  if (el.value !== cleaned) el.value = cleaned
+  state.yTarget = cleaned
+}
+function onXSpeedCommit(event: Event) {
+  const el = event.target as HTMLInputElement
+  const cleaned = sanitizeDecimalInput(el.value, { allowNegative: false, allowEmpty: true })
+  if (el.value !== cleaned) el.value = cleaned
+  state.xSpeed = cleaned
+}
+function onYSpeedCommit(event: Event) {
+  const el = event.target as HTMLInputElement
+  const cleaned = sanitizeDecimalInput(el.value, { allowNegative: false, allowEmpty: true })
+  if (el.value !== cleaned) el.value = cleaned
+  state.ySpeed = cleaned
+}
+function onXAccCommit(event: Event) {
+  const el = event.target as HTMLInputElement
+  const cleaned = sanitizeDecimalInput(el.value, { allowNegative: false, allowEmpty: true })
+  if (el.value !== cleaned) el.value = cleaned
+  state.xAcc = cleaned
+}
+function onYAccCommit(event: Event) {
+  const el = event.target as HTMLInputElement
+  const cleaned = sanitizeDecimalInput(el.value, { allowNegative: false, allowEmpty: true })
+  if (el.value !== cleaned) el.value = cleaned
+  state.yAcc = cleaned
+}
+// 执行前对当前生效的轨迹草稿数字字段统一清洗，确保直接点「执行程序」前输入已去杂字。
+function sanitizePatternDraftNumbers() {
+  pattern.xSpan = sanitizeDecimalInput(pattern.xSpan, { allowEmpty: true })
+  pattern.yStep = sanitizeDecimalInput(pattern.yStep, { allowEmpty: true })
+  pattern.cycles = sanitizeIntegerInput(pattern.cycles, { min: 1, allowEmpty: true })
+  pattern.xDist = sanitizeDecimalInput(pattern.xDist, { allowEmpty: true })
+  pattern.yDist = sanitizeDecimalInput(pattern.yDist, { allowEmpty: true })
+  pattern.rectW = sanitizeDecimalInput(pattern.rectW, { allowEmpty: true })
+  pattern.rectH = sanitizeDecimalInput(pattern.rectH, { allowEmpty: true })
 }
 
 const patternScript = computed<{ text: string; error: string }>(() => {
@@ -384,7 +437,8 @@ function restoreFromScript(raw: string) {
   customScript.value = true
 }
 
-restoreFromScript(state.scriptText)
+// 仅在未从记忆恢复过草稿时才用旧脚本反推轨迹，避免覆盖记忆中未激活的其他轨迹参数。
+if (!stagePlanDraftRestored) restoreFromScript(state.scriptText)
 
 watch(patternScript, (value) => {
   if (customScript.value || value.error) return
@@ -561,6 +615,8 @@ async function onStop() {
 
 // 双轴定位：一次请求同时下发 X、Y，两个输入都通过校验后才发出。
 function onMoveXY() {
+  state.xTarget = sanitizeDecimalInput(state.xTarget, { allowNegative: true, allowEmpty: true })
+  state.yTarget = sanitizeDecimalInput(state.yTarget, { allowNegative: true, allowEmpty: true })
   if (manualViolation.value) {
     state.error = manualViolation.value
     state.notice = ''
@@ -576,7 +632,7 @@ function onHomeBoth() {
   trailHistory.breakTrail()
   resetHold()
   homePending.value = true
-  void runAction('双轴已回零', async () => {
+  void runAction('正在双轴回零…', async () => {
     await homeStage('both')
   }).finally(() => {
     // 请求已 settle 但首个 homing/运动状态可能尚未到达：宽限后释放，
@@ -598,11 +654,18 @@ function onClearTrail() {
 
 function onSetLimits() { void runAction('限位已设置', () => setStageLimits(true)) }
 function onCancelLimits() { void runAction('限位已取消', () => setStageLimits(false)) }
-function onSaveParams() { void runAction('参数已应用', () => saveStageParams()) }
+function onSaveParams() {
+  state.xSpeed = sanitizeDecimalInput(state.xSpeed, { allowNegative: false, allowEmpty: true })
+  state.ySpeed = sanitizeDecimalInput(state.ySpeed, { allowNegative: false, allowEmpty: true })
+  state.xAcc = sanitizeDecimalInput(state.xAcc, { allowNegative: false, allowEmpty: true })
+  state.yAcc = sanitizeDecimalInput(state.yAcc, { allowNegative: false, allowEmpty: true })
+  void runAction('参数已应用', () => saveStageParams())
+}
 // 执行程序：先拉取硬件最新实时位置，再从当前真实位置校验超限；
 // 超限直接写入 state.error 拒绝下发，通过后锁定 runOrigin 并重置已走红色轨迹。
 async function onExec() {
   if (state.busy || state.scriptRunning) return
+  sanitizePatternDraftNumbers()
   try {
     await refreshExperimentStatus()
   } catch {
@@ -714,7 +777,7 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
           <div class="position-value"><b class="stage-mono">{{ state.xPos.toFixed(1) }}</b><span>mm</span></div>
           <label class="position-target">
             <span class="position-target-label">目标</span>
-            <input v-model="state.xTarget" type="text" inputmode="decimal" aria-label="X 轴目标位置" @keyup.enter="onMoveXY" />
+            <input v-model="state.xTarget" type="text" inputmode="decimal" aria-label="X 轴目标位置" @keyup.enter="onMoveXY" @blur="onXTargetBlur" />
             <span class="position-target-unit">mm</span>
           </label>
         </div>
@@ -726,7 +789,7 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
           <div class="position-value"><b class="stage-mono">{{ state.yPos.toFixed(1) }}</b><span>mm</span></div>
           <label class="position-target">
             <span class="position-target-label">目标</span>
-            <input v-model="state.yTarget" type="text" inputmode="decimal" aria-label="Y 轴目标位置" @keyup.enter="onMoveXY" />
+            <input v-model="state.yTarget" type="text" inputmode="decimal" aria-label="Y 轴目标位置" @keyup.enter="onMoveXY" @blur="onYTargetBlur" />
             <span class="position-target-unit">mm</span>
           </label>
         </div>
@@ -758,10 +821,10 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
           <p v-if="manualViolation" class="limit-violation">{{ manualViolation }}</p>
           <div class="console-jog">
             <span class="jog-label">X</span>
-            <input v-model="state.xTarget" type="text" inputmode="decimal" aria-label="X 轴目标位置" @keyup.enter="onMoveXY" />
+            <input v-model="state.xTarget" type="text" inputmode="decimal" aria-label="X 轴目标位置" @keyup.enter="onMoveXY" @blur="onXTargetBlur" />
             <span class="jog-unit">mm</span>
             <span class="jog-label">Y</span>
-            <input v-model="state.yTarget" type="text" inputmode="decimal" aria-label="Y 轴目标位置" @keyup.enter="onMoveXY" />
+            <input v-model="state.yTarget" type="text" inputmode="decimal" aria-label="Y 轴目标位置" @keyup.enter="onMoveXY" @blur="onYTargetBlur" />
             <span class="jog-unit">mm</span>
             <button type="button" class="console-mini is-primary" :disabled="needsConnection || state.busy || state.calibrating || !!manualViolation" @click="onMoveXY">移动</button>
           </div>
@@ -848,19 +911,19 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
         <div class="params-grid">
           <label class="stage-param">
             <span>X 速度 (mm/s)</span>
-            <input v-model="state.xSpeed" type="text" inputmode="decimal" aria-label="X 速度" />
+            <input v-model="state.xSpeed" type="text" inputmode="decimal" aria-label="X 速度" @blur="onXSpeedCommit" @keyup.enter="onXSpeedCommit" />
           </label>
           <label class="stage-param">
             <span>Y 速度 (mm/s)</span>
-            <input v-model="state.ySpeed" type="text" inputmode="decimal" aria-label="Y 速度" />
+            <input v-model="state.ySpeed" type="text" inputmode="decimal" aria-label="Y 速度" @blur="onYSpeedCommit" @keyup.enter="onYSpeedCommit" />
           </label>
           <label class="stage-param">
             <span>X 加速度 (mm/s²)</span>
-            <input v-model="state.xAcc" type="text" inputmode="decimal" aria-label="X 加速度" />
+            <input v-model="state.xAcc" type="text" inputmode="decimal" aria-label="X 加速度" @blur="onXAccCommit" @keyup.enter="onXAccCommit" />
           </label>
           <label class="stage-param">
             <span>Y 加速度 (mm/s²)</span>
-            <input v-model="state.yAcc" type="text" inputmode="decimal" aria-label="Y 加速度" />
+            <input v-model="state.yAcc" type="text" inputmode="decimal" aria-label="Y 加速度" @blur="onYAccCommit" @keyup.enter="onYAccCommit" />
           </label>
         </div>
         <div class="stage-advanced-actions">

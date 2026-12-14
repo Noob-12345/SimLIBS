@@ -769,6 +769,76 @@ class StageManagerMockTests(unittest.TestCase):
         mgr._check_soft_limit_watchdog(calibrating)
         self.assertIsNone(mgr.last_error)
 
+    def test_watchdog_ignores_homing_and_inward_recovery_and_exact_boundary(self):
+        """看门狗不误伤：回零中 / 合法边界 / 向内退回均不停机；持续向外仍停机。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        limits = {'calibrated': True, 'x_min': 0.0, 'x_max': 40.0,
+                  'y_min': 0.0, 'y_max': 40.0}
+
+        def _feed(**overrides):
+            base = {'calibrating': False, 'homing': False, 'x_state': 0, 'y_state': 0,
+                    'x_pos': 0.0, 'y_pos': 0.0, 'travel_limits': limits}
+            base.update(overrides)
+            with patch.object(mgr._client, 'stop') as mocked_stop:
+                mgr._check_soft_limit_watchdog(base)
+            return mocked_stop
+
+        # 回零中且 Y 在 42 mm：绝不触发
+        _feed(homing=True, y_state=1, y_pos=42.0).assert_not_called()
+        # 合法到达 40.0 mm 边界：绝不触发
+        _feed(y_state=1, y_pos=40.0).assert_not_called()
+        # 建立漂移基线：静止在 41.5（state=0 不触发）
+        _feed(y_state=0, y_pos=41.5).assert_not_called()
+        # 从 41.5 向内退回 40.8：绝不触发
+        _feed(y_state=1, y_pos=40.8).assert_not_called()
+        # 持续向外 41.5 -> 42.0：触发
+        _feed(homing=True, y_pos=41.5)   # 回零态重置基线
+        _feed(y_state=0, y_pos=41.5).assert_not_called()
+        _feed(y_state=1, y_pos=42.0).assert_called_once()
+
+    def test_home_both_from_y_40mm_completes_without_watchdog_abort(self):
+        """双轴回零从 (0, 40) 出发：轮询看门狗不打断，回零完成且两轴归零。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        self._place_mgr_at(mgr, x=0.0, y=40.0)
+        with patch.object(mgr._client, 'stop') as mocked_stop:
+            mgr.home('both')
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                st = mgr.read_status()
+                if st.get('home_completed'):
+                    break
+                time.sleep(0.02)
+        # home() 开头会调用一次 stop() 中断旧任务；回零全程看门狗不得再触发
+        self.assertEqual(mocked_stop.call_count, 1)
+        st = mgr.read_status()
+        self.assertTrue(st['home_completed'])
+        self.assertAlmostEqual(st['x_pos'], 0.0, places=2)
+        self.assertAlmostEqual(st['y_pos'], 0.0, places=2)
+        self.assertIsNone(mgr.last_error)
+
+    def test_home_preempting_script_clears_script_paused(self):
+        """脚本运行中触发双轴回零：清空 script_paused 且回零完成。"""
+        mgr = self._mock_mgr()
+        mgr.init()
+        mgr.set_params(x_speed=200, y_speed=200, x_acc=100, y_acc=100)
+        mgr.exec(['X,5'])
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not mgr.read_status()['script_running']:
+            time.sleep(0.02)
+        self.assertTrue(mgr.read_status()['script_running'])
+        mgr.home('both')
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            st = mgr.read_status()
+            if st.get('home_completed'):
+                break
+            time.sleep(0.02)
+        st = mgr.read_status()
+        self.assertFalse(st['script_paused'])
+        self.assertTrue(st['home_completed'])
+
     def test_reset_clears_limits_and_default_restores_40x40(self):
         """reset 放开调试（无软限位）；default=True 一键恢复 40 × 40 默认安全限位。"""
         mgr = self._mock_mgr()

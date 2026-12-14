@@ -35,6 +35,7 @@ const props = defineProps<{
 // Legacy coordinate groups (older epoch) are hidden by default; only rendered when explicitly revealed; never fake-connected.
 const renderSegments = computed(() => (props.trailSegments ?? [])
   .filter((segment) => !segment.legacy || props.showLegacyTrail === true))
+const hasPastTrail = computed(() => renderSegments.value.some(segment => segment.id !== props.activeTrailId))
 
 const geom = computed(() => computeScreenGeometry(
   props.points,
@@ -281,6 +282,7 @@ function onMouseDown(event: MouseEvent) {
       <span v-if="hasMockTrail" class="legend-item"><i class="legend-dot legend-mock"></i>{{ TRAIL_LEGEND_MOCK }}</span>
       <span class="legend-item"><i class="legend-dot legend-plan"></i>计划</span>
       <span class="legend-item"><i class="legend-dot legend-traveled"></i>已走</span>
+      <span v-if="hasPastTrail" class="legend-item"><i class="legend-dot legend-past"></i>历史</span>
       <span v-if="geom.highlightPoint" class="legend-item"><i class="legend-dot legend-highlight"></i>脉冲位置</span>
       <span v-if="geom.errorPoint" class="legend-item"><i class="legend-dot legend-error"></i>超限</span>
     </div>
@@ -290,6 +292,8 @@ function onMouseDown(event: MouseEvent) {
 <style scoped>
 /* 底部预留 footer 行（图例左 / 屏幕范围右），SVG 绘图区止于该行之上，避免与安全边界文字重叠 */
 .stage-trajectory-screen {
+  --past-trail-color: #0f2240;
+  --past-trail-opacity: .95;
   position: relative;
   height: 210px;
   padding: 8px 8px 24px;
@@ -298,6 +302,10 @@ function onMouseDown(event: MouseEvent) {
   border: 1px solid var(--border);
   box-shadow: var(--shadow);
   overflow: hidden;
+}
+:global(:root[data-theme='dark'] .stage-trajectory-screen) {
+  --past-trail-color: #3b6fd8;
+  --past-trail-opacity: .92;
 }
 .stage-trajectory-screen.is-compact { height: 188px }
 .stage-trajectory-screen::before {
@@ -328,8 +336,16 @@ function onMouseDown(event: MouseEvent) {
   stroke-linejoin: round;
   filter: drop-shadow(0 0 4px color-mix(in srgb, #ef4444 55%, transparent));
 }
-.trace-traveled.is-past { opacity: .55 }
-.trace-traveled.is-mock { stroke-dasharray: 4 3; opacity: .5 }
+.trace-traveled.is-past {
+  stroke: var(--past-trail-color);
+  opacity: var(--past-trail-opacity);
+  filter: none;
+}
+:global(:root[data-theme='dark'] .stage-trajectory-screen .trace-traveled.is-past) {
+  filter: drop-shadow(0 0 3px rgba(59, 111, 216, .35));
+}
+.trace-traveled.is-mock { stroke-dasharray: 4 3 }
+.trace-traveled.is-mock:not(.is-past) { opacity: .5 }
 .trace-arrow { fill: var(--accent); opacity: .9 }
 .trace-start { fill: var(--panel); stroke: var(--accent-text); stroke-width: 1.4 }
 .live-halo { fill: color-mix(in srgb, var(--accent) 18%, transparent); stroke: color-mix(in srgb, var(--accent) 33%, transparent); stroke-width: 1 }
@@ -377,13 +393,13 @@ function onMouseDown(event: MouseEvent) {
 .bounds.is-out-of-range text { fill: var(--bad) }
 .live.is-out-of-range .live-core { fill: var(--bad); stroke: var(--panel); filter: drop-shadow(0 0 5px var(--bad)) }
 .live.is-out-of-range .live-cross { stroke: var(--bad) }
-/* 已走路程图例：黄点计划 / 红点已走 */
 .trail-legend { position: absolute; left: 11px; bottom: 6px; z-index: 2; display: inline-flex; gap: 10px; font-size: var(--text-meta); color: var(--muted); font-family: var(--font-ui) }
 .legend-item { display: inline-flex; align-items: center; gap: 4px }
 .legend-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block }
 .legend-plan { background: #d97706 }
 :global(:root[data-theme='dark'] .stage-trajectory-screen .legend-plan) { background: #facc15 }
 .legend-traveled { background: var(--bad) }
+.legend-past { background: var(--past-trail-color); opacity: var(--past-trail-opacity) }
 .legend-mock { background: color-mix(in srgb, var(--bad) 40%, transparent); border: 1px dashed var(--bad) }
 .legend-legacy { background: color-mix(in srgb, var(--bad) 25%, transparent); border: 1px dotted var(--bad) }
 
@@ -413,7 +429,8 @@ function onMouseDown(event: MouseEvent) {
 :global(:root[data-theme='dark'] .stage-trajectory-screen .legend-highlight) { background: #fbbf24 }
 .legend-error { background: var(--bad); border: 1px solid var(--bad) }
 
-.trace-traveled.is-legacy { stroke-dasharray: 2 4; opacity: .45 }
+.trace-traveled.is-legacy { stroke-dasharray: 2 4 }
+.trace-traveled.is-legacy:not(.is-past) { opacity: .45 }
 .trail-legacy-label { fill: var(--warn); font-size: 8px; paint-order: stroke; stroke: var(--panel); stroke-width: 2.5px }
 .hud-tr.calibrating-hud {
   display: flex;

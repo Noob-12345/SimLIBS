@@ -534,6 +534,28 @@ class Handler(BaseHTTPRequestHandler):
                     SPECTRUM_BROWSER, name=body.get('name'), all_frames=body.get('all_frames', False)))
             except SpectrometerError as exc:
                 raise ApiError(400, str(exc), 'validation')
+        elif parts == ['api', 'experiment', 'spectrometer', 'save-raw8']:
+            directory = body.get('directory')
+            if not isinstance(directory, str) or not directory.strip():
+                raise ApiError(400, 'directory 不能为空', 'validation')
+            try:
+                self._json(SPECTROMETER_MANAGER.save_raw8_files(directory))
+            except SpectrometerError as exc:
+                raise ApiError(400, str(exc), 'validation')
+        elif parts == ['api', 'experiment', 'spectrometer', 'export-raw8']:
+            index = body.get('index')
+            if index is not None and (isinstance(index, bool) or not isinstance(index, int)):
+                raise ApiError(400, 'index 必须为整数', 'validation')
+            try:
+                if index is None:
+                    filename, raw_bytes = SPECTROMETER_MANAGER.export_raw8_single()
+                else:
+                    filename, raw_bytes = SPECTROMETER_MANAGER.export_raw8_frame(index=index)
+            except SpectrometerError as exc:
+                raise ApiError(400, str(exc), 'validation')
+            self._send(200, raw_bytes, 'application/octet-stream',
+                       {'X-Suggested-Filename': filename,
+                        'Content-Disposition': f'attachment; filename="{filename}"'})
         elif parts == ['api', 'experiment', 'andor', 'config']:
             sdk_path = body.get('sdk_path')
             controller_sdk_path = body.get('controller_sdk_path')

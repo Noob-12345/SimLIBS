@@ -1864,14 +1864,16 @@ class RestartRaceRegressionTests(unittest.TestCase):
 
     def test_delayed_stop_during_blocked_rearm_then_clean_restart(self):
         release = threading.Event()
+        blocked = threading.Event()
 
         class _SlowRearmClient(_LifecycleClient):
             def __init__(self, frames=None):
                 super().__init__(frames=frames)
 
             def start_scan(self, **kwargs):
-                # block rearm calls 3+: arming + first rearm complete two frames
+                # block 4th start_scan call (after 3 recorded calls complete):
                 if len([c for c in self.calls if c[0] == 'start_scan']) >= 3:
+                    blocked.set()
                     release.wait(timeout=5)
                 return super().start_scan(**kwargs)
 
@@ -1879,17 +1881,16 @@ class RestartRaceRegressionTests(unittest.TestCase):
         mgr = SpectrometerManager(client_factory=lambda: client)
         mgr.connect()
         mgr.start_measure(mode='continuous', interval_ms=5)
-        deadline = time.time() + 3
-        while time.time() < deadline and mgr.status()['frames_acquired'] < 2:
-            time.sleep(0.02)
+        # 确定性等待第 4 次 start_scan（rearm）真正进入阻塞态后再调用 stop。
+        self.assertTrue(blocked.wait(timeout=3), '4th start_scan (blocked rearm) did not start in time')
         self.assertGreaterEqual(mgr.status()['frames_acquired'], 2)
-        # the manager's next rearm start_scan now blocks
+        self.assertEqual(len([c for c in client.calls if c[0] == 'start_scan']), 3,
+                         'arming + rearm(2) + rearm(3) recorded before 4th blocks')
+        # the manager's 4th start_scan is now deterministically blocked inside release.wait
         with patch.object(es, 'SPECTROMETER_RUN_CLEANUP_TIMEOUT_S', 0.2):
             status = mgr.stop()
         # delayed stop: cleanup cannot finish while rearm is blocked
         self.assertEqual(status['phase'], 'stopping')
-        start_calls = [c for c in client.calls if c[0] == 'start_scan']
-        self.assertEqual(len(start_calls), 3)  # arming + rearm(2) + blocked rearm(3)
         release.set()
         self.assertTrue(self._wait_idle(mgr))
         # the in-flight rearm completes and is recorded (4 total); the
@@ -2042,3 +2043,356 @@ class RestartRaceRegressionTests(unittest.TestCase):
         self.assertTrue(seen_error, 'no-data failure must broadcast an error phase promptly')
         mgr.stop()
         self.assertTrue(self._wait_idle(mgr))
+
+
+class _HardwareShotClient(MockSpectrometerClient):
+    """可控激光触发客户端：只有 fire() 投放一发原始光谱后才交付该发。"""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._pending = queue.Queue()
+        self.start_calls = []
+        self.shots_fired = 0
+
+    def fire(self, intensities):
+        self.shots_fired += 1
+        self._pending.put(list(intensities))
+
+    def start_scan(self, **kwargs):
+        self.start_calls.append(kwargs)
+        return {'armed': True, 'applied_settings': {
+            'integration_time_ms': kwargs['integration_time_ms'],
+            'averages': kwargs['averages'],
+            'trigger_mode': kwargs['trigger_mode'],
+            'trigger_edge': kwargs['trigger_edge'],
+            'delay_us': kwargs['delay_us'],
+        }}
+
+    def poll_scan(self):
+        try:
+            shot = self._pending.get_nowait()
+        except queue.Empty:
+            return {'ready': False}
+        return {'ready': True, 'intensities': shot, 'timestamp_label': self.shots_fired}
+
+
+class Raw8EncoderTests(unittest.TestCase):
+    """原生 AVS84 .RAW8 编码往返：encode_avs84 写出的字节必须被 decode 无损读回。"""
+
+    def test_encode_avs84_roundtrip(self):
+        from simlibs_ui.spectrum_avantes import decode, encode_avs84
+        import numpy as np
+
+        wavelengths = [200.0 + 0.5 * i for i in range(16)]
+        scope = [float(i * 7 + 3) for i in range(16)]
+        dark = [1.5] * 16
+        reference = [0.0] * 16
+        raw = encode_avs84(
+            wavelengths, scope, dark=dark, reference=reference,
+            serial='SN-RAW8-01', user_friendly_name='AvaSpec Roundtrip',
+            integration_ms=2.5, integration_delay_ticks=48, averages=4,
+            trigger_mode=1, trigger_source=1, trigger_source_type=2)
+        parsed = decode(raw)
+        self.assertEqual(parsed['format'], 'AVS84')
+        frame = parsed['frames'][0]
+        metadata = frame['metadata']
+        self.assertEqual(metadata['integration_ms'], 2.5)
+        self.assertEqual(metadata['integration_delay'], 48)
+        self.assertEqual(metadata['averages'], 4)
+        self.assertEqual(metadata['serial'], 'SN-RAW8-01')
+        self.assertTrue(np.allclose(frame['x'], wavelengths))
+        for key, values in (('scope', scope), ('dark', dark), ('reference', reference)):
+            self.assertTrue(np.allclose(frame['curves'][key], values))
+
+    def test_encode_avs84_rejects_bad_shapes(self):
+        from simlibs_ui.spectrum_avantes import encode_avs84
+
+        with self.assertRaises(ValueError):
+            encode_avs84([200.0, 300.0], [1.0])
+        with self.assertRaises(ValueError):
+            encode_avs84([200.0], [1.0, 2.0])
+        with self.assertRaises(ValueError):
+            encode_avs84([200.0, 300.0], [1.0, 2.0], dark=[1.0, 2.0, 3.0])
+
+
+class Raw8SaveTests(unittest.TestCase):
+    """.RAW8 保存回归：纯暗谱单独保存、多帧独立文件（绝不打包 ZIP）。"""
+
+    def _wait_acquired(self, mgr, count, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline and mgr.status()['frames_acquired'] < count:
+            time.sleep(0.02)
+        return mgr.status()
+
+    def test_dark_only_save(self):
+        from simlibs_ui.spectrum_avantes import decode
+        import numpy as np
+
+        client = _LifecycleClient()
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.capture_dark(integration_time_ms=2.5, averages=4)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = mgr.save_raw8_files(tmp)
+            self.assertEqual(result['count'], 1)
+            self.assertTrue(result['is_dark_only'])
+            self.assertEqual(len(result['files']), 1)
+            self.assertTrue(result['files'][0].endswith('_dark.RAW8'))
+            self.assertFalse(any(name.endswith('.zip') for name in result['files']))
+            with open(result['paths'][0], 'rb') as handle:
+                frame = decode(handle.read())['frames'][0]
+            metadata = frame['metadata']
+            self.assertEqual(metadata['integration_ms'], 2.5)
+            self.assertEqual(metadata['averages'], 4)
+            dark = [10.0, 20.0, 30.0, 40.0]
+            self.assertTrue(np.allclose(frame['curves']['scope'], dark))
+            self.assertTrue(np.allclose(frame['curves']['dark'], dark))
+
+    def test_multi_frame_independent_raw8_files(self):
+        from simlibs_ui.spectrum_avantes import decode
+        import numpy as np
+        import re
+
+        raw_frames = [
+            [100.0, 200.0, 300.0, 400.0],
+            [150.0, 250.0, 350.0, 450.0],
+            [120.0, 220.0, 320.0, 420.0],
+        ]
+        client = _LifecycleClient(frames=list(raw_frames))
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.capture_dark()
+        mgr.start_measure(mode='libs', frame_count=3, interval_ms=5,
+                          subtract_dark=True, integration_time_ms=3.0, delay_us=1.0)
+        self.assertEqual(self._wait_acquired(mgr, 3)['frames_acquired'], 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = mgr.save_raw8_files(tmp)
+            self.assertEqual(result['count'], 3)
+            self.assertFalse(any(name.endswith('.zip') for name in result['files']))
+            pattern = re.compile(r'^\d{8}_\d{6}_\d{3}(_\d{2})?\.RAW8$')
+            for name in result['files']:
+                self.assertRegex(name, pattern)
+            for name, raw in zip(result['files'], raw_frames):
+                path = Path(tmp) / name
+                self.assertTrue(path.is_file())
+                frame = decode(path.read_bytes())['frames'][0]
+                metadata = frame['metadata']
+                self.assertEqual(metadata['integration_ms'], 3.0)
+                self.assertEqual(metadata['integration_delay'], 48)
+                self.assertEqual(metadata['averages'], 1)
+                # scope 必须是未扣暗谱的原始计数，dark 必须是原始暗谱向量。
+                self.assertTrue(np.allclose(frame['curves']['scope'], raw))
+                self.assertTrue(np.allclose(frame['curves']['dark'], [10.0, 20.0, 30.0, 40.0]))
+
+    def test_save_rejected_while_acquiring(self):
+        client = _LifecycleClient(frames=[[1.0, 2.0, 3.0, 4.0]])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='libs', frame_count=2, interval_ms=5)
+        self.assertTrue(mgr.wait_armed(timeout=2))
+        with self.assertRaises(SpectrometerError):
+            mgr.save_raw8_files('.')
+        mgr.stop()
+
+    def test_save_requires_data(self):
+        mgr = SpectrometerManager(client_factory=lambda: _LifecycleClient())
+        mgr.connect()
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SpectrometerError):
+                mgr.save_raw8_files(tmp)
+
+
+class HardwarePerShotAveragingTests(unittest.TestCase):
+    """"硬件外触发按发平均回归：每发激光平均 1 次曝光，N 发激光才输出 1 帧。"""
+
+    def _wait(self, mgr, predicate, timeout=5.0):
+        deadline = time.time() + timeout
+        last = mgr.status()
+        while time.time() < deadline and not predicate(last):
+            time.sleep(0.005)
+            last = mgr.status()
+        return last
+
+    def _wait_idle(self, mgr, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline and mgr.acquiring:
+            time.sleep(0.02)
+        return not mgr.acquiring
+
+    def _client(self):
+        return _HardwareShotClient(num_pixels=4, wavelength_min=200.0, wavelength_max=500.0)
+
+    def test_single_mode_four_shots_one_averaged_frame(self):
+        client = self._client()
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        shots = [
+            [10.0, 20.0, 30.0, 40.0],
+            [1.0, 2.0, 3.0, 4.0],
+            [100.0, 200.0, 300.0, 400.0],
+            [7.0, 8.0, 9.0, 10.0],
+        ]
+        mgr.start_measure(mode='single', trigger_mode='hardware', averages=4,
+                          integration_time_ms=2.0)
+        for shot_index, shot in enumerate(shots):
+            client.fire(shot)
+            status = self._wait(mgr, lambda s, i=shot_index: s['averages_progress'] >= i + 1)
+            if shot_index < 3:
+                self.assertEqual(status['averages_progress'], shot_index + 1)
+                self.assertEqual(status['frames_acquired'], 0)
+        status = self._wait(mgr, lambda s: s['frames_acquired'] >= 1)
+        self.assertEqual(status['frames_acquired'], 1)
+        expected = [sum(values) / 4 for values in zip(*shots)]
+        for got, want in zip(status['intensities'], expected):
+            self.assertAlmostEqual(got, want, places=9)
+        self.assertEqual(status['applied_settings']['averages'], 4)
+        self.assertEqual(status['applied_settings']['averaging_mode'], 'per-trigger-shot')
+        self.assertTrue(client.start_calls)
+        for kwargs in client.start_calls:
+            self.assertEqual(kwargs['averages'], 1)
+
+    def test_libs_two_frames_need_six_shots(self):
+        client = self._client()
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        group_a = [[10.0, 20.0, 30.0, 40.0], [1.0, 2.0, 3.0, 4.0], [100.0, 200.0, 300.0, 400.0]]
+        group_b = [[5.0, 6.0, 7.0, 8.0], [50.0, 60.0, 70.0, 80.0], [500.0, 600.0, 700.0, 800.0]]
+        mgr.start_measure(mode='libs', frame_count=2, trigger_mode='hardware',
+                          averages=3, integration_time_ms=1.5)
+        for shot in group_a:
+            client.fire(shot)
+        self._wait(mgr, lambda s: s['frames_acquired'] >= 1)
+        for shot in group_b:
+            client.fire(shot)
+        status = self._wait(mgr, lambda s: s['frames_acquired'] >= 2)
+        self.assertEqual(status['frames_acquired'], 2)
+        # 初始武装 + 每一发激光各自 rearm：2 帧 x 3 发共 6 次 start_scan，全部 averages=1。
+        self.assertEqual(len(client.start_calls), 6)
+        for kwargs in client.start_calls:
+            self.assertEqual(kwargs['averages'], 1)
+        # status['intensities'] 是最新一帧（第二组平均结果）。
+        expected = [sum(values) / 3 for values in zip(*group_b)]
+        for got, want in zip(status['intensities'], expected):
+            self.assertAlmostEqual(got, want, places=9)
+
+    def test_stop_mid_accumulation_emits_no_partial_frame(self):
+        client = self._client()
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='libs', frame_count=5, trigger_mode='hardware',
+                          averages=5, integration_time_ms=1.5)
+        client.fire([1.0, 2.0, 3.0, 4.0])
+        client.fire([5.0, 6.0, 7.0, 8.0])
+        status = self._wait(mgr, lambda s: s['averages_progress'] >= 2)
+        self.assertEqual(status['averages_progress'], 2)
+        mgr.stop()
+        self.assertTrue(self._wait_idle(mgr))
+        status = mgr.status()
+        self.assertEqual(status['frames_acquired'], 0)
+        self.assertEqual(status['preview_frame_count'], 0)
+        self.assertFalse(status['acquiring'])
+
+    def test_software_trigger_keeps_hardware_internal_averaging(self):
+        client = _LifecycleClient(frames=[[1.0, 2.0, 3.0, 4.0]])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='single', trigger_mode='software', averages=5,
+                          integration_time_ms=2.0)
+        self.assertTrue(self._wait_idle(mgr))
+        start_calls = [call for call in client.calls if call[0] == 'start_scan']
+        self.assertEqual(start_calls[0][1]['averages'], 5)
+        status = mgr.status()
+        self.assertEqual(status['applied_settings']['averages'], 5)
+        self.assertEqual(status['applied_settings']['averaging_mode'], 'hardware-internal')
+
+
+class Raw8HttpRouteTests(unittest.TestCase):
+    """.RAW8 HTTP 路由：save-raw8 真实落盘、缺 directory 返回 400、export-raw8 二进制兜底。"""
+
+    def setUp(self):
+        os.environ['SIMLIBS_SESSION_TOKEN'] = 'spectrometer-raw8-route-test-token'
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        backend = MagicMock()
+        backend.engine_status.return_value = {'local': {'ready': True, 'elements': [],
+                                                         'csv_count': 0, 'root': 'x',
+                                                         'issues': {}, 'error': None}}
+        backend.get_settings.return_value = {'python': ''}
+        stub_api = MagicMock()
+        stub_real = MagicMock()
+        stub_real.RealBackend.return_value = backend
+        sys.modules['backend_api'] = stub_api
+        sys.modules['real_backend'] = stub_real
+        stub_api.ApiError = _StubApiError
+        self.addCleanup(lambda: sys.modules.pop('backend_api', None))
+        self.addCleanup(lambda: sys.modules.pop('real_backend', None))
+        spec = importlib.util.spec_from_file_location('spectrometer_raw8_server', ROOT / 'web' / 'server.py')
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.client = MockSpectrometerClient(num_pixels=8)
+        self.mgr = SpectrometerManager(client_factory=lambda: self.client)
+        self._mgr_patch = patch.object(self.module, 'SPECTROMETER_MANAGER', self.mgr)
+        self._mgr_patch.start()
+        self.addCleanup(self._mgr_patch.stop)
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), self.module.Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = f'http://127.0.0.1:{self.server.server_port}'
+
+    def _request(self, method, path, payload=None):
+        data = json.dumps(payload).encode('utf-8') if payload is not None else b'{}'
+        request = Request(self.url + path, data=data, method=method,
+                          headers={'X-SimLIBS-Token': 'spectrometer-raw8-route-test-token'})
+        with urlopen(request, timeout=15) as response:
+            return response.status, response.read()
+
+    def test_save_raw8_writes_real_files(self):
+        status, _ = self._request('POST', '/api/experiment/spectrometer/measure',
+                                  {'mode': 'single', 'integration_time_ms': 1.5})
+        self.assertEqual(status, 200)
+        deadline = time.time() + 5
+        while time.time() < deadline and not self.mgr.status()['has_latest_frame']:
+            time.sleep(0.02)
+        directory = os.path.join(self._tmp.name, 'raw8-out')
+        status, raw = self._request('POST', '/api/experiment/spectrometer/save-raw8',
+                                    {'directory': directory})
+        self.assertEqual(status, 200)
+        payload = json.loads(raw.decode('utf-8'))
+        self.assertEqual(payload['count'], 1)
+        self.assertFalse(payload['is_dark_only'])
+        for name in payload['files']:
+            self.assertFalse(name.endswith('.zip'))
+        for path in payload['paths']:
+            self.assertTrue(os.path.isfile(path))
+            self.assertGreater(os.path.getsize(path), 0)
+
+    def test_save_raw8_missing_directory_returns_400(self):
+        request = Request(self.url + '/api/experiment/spectrometer/save-raw8',
+                          data=json.dumps({}).encode('utf-8'), method='POST',
+                          headers={'X-SimLIBS-Token': 'spectrometer-raw8-route-test-token'})
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(request, timeout=15)
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_export_raw8_returns_binary(self):
+        status, _ = self._request('POST', '/api/experiment/spectrometer/measure',
+                                  {'mode': 'single', 'integration_time_ms': 1.5})
+        self.assertEqual(status, 200)
+        deadline = time.time() + 5
+        while time.time() < deadline and not self.mgr.status()['has_latest_frame']:
+            time.sleep(0.02)
+        request = Request(self.url + '/api/experiment/spectrometer/export-raw8',
+                          data=b'{}', method='POST',
+                          headers={'X-SimLIBS-Token': 'spectrometer-raw8-route-test-token'})
+        with urlopen(request, timeout=15) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get('Content-Type'), 'application/octet-stream')
+            suggested = response.headers.get('X-Suggested-Filename') or ''
+            self.assertTrue(suggested.endswith('.RAW8'))
+            payload = response.read()
+        self.assertGreater(len(payload), 0)
+        from simlibs_ui.spectrum_avantes import decode
+        parsed = decode(payload)
+        self.assertEqual(parsed['format'], 'AVS84')

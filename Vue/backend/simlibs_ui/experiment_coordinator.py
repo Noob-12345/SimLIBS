@@ -660,6 +660,19 @@ class ExperimentCoordinator:
                     if st is not None:
                         self._update_stage_cache(st)
                         if not st.get('script_running'):
+                            if st.get('homing'):
+                                # 平台进入回零：停止光谱仪与能量计并退出，绝不 stage.stop()
+                                # （避免把刚触发的双轴回零直接急停）
+                                self._stop_spec_if_owned()
+                                self._safe_stop_energy()
+                                with self._lock:
+                                    if my_epoch == self._epoch and self._active:
+                                        self._phase = 'stopped'
+                                        self._active = False
+                                        self._ended_at = time.time()
+                                self._message = '位移平台正在回零，已停止联合采集'
+                                self._broadcast()
+                                return
                             if st.get('script_paused'):
                                 self._stop_spec_if_owned()
                                 self._safe_stop_energy()

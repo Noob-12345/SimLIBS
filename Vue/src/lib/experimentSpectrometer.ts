@@ -1,5 +1,8 @@
 import { reactive, ref, watch } from 'vue'
-import { request, service } from './backend'
+import { request, service, connectBackend } from './backend'
+import { isTauri } from '@tauri-apps/api/core'
+import { open } from '@tauri-apps/plugin-dialog'
+import { savedPreferences } from './preferences'
 import { ingestWatchedSpectrum, type ImportInfo, type Measurement, type Selection } from './spectrumBrowser'
 import { coordinatorState } from './experimentCoordinator'
 
@@ -58,6 +61,8 @@ export interface SpectrometerStatus {
   phase?: SpecPhase | null
   applied_settings?: AppliedSettings | null
   stream_recovering?: boolean | null
+  averages_progress?: number | null
+  averages_target?: number | null
 }
 
 export type SpectrometerMode = 'single' | 'continuous' | 'libs' | 'time-series'
@@ -118,6 +123,14 @@ export const specState = reactive({
   streamRecovering: false,
   completionNotice: '',
   runId: null as string | null,
+  // 硬件外触发平均累计进度：averages_progress 为当前已累计发数，averages_target 为目标平均次数
+  averagesProgress: 0,
+  averagesTarget: 1,
+  savingRaw8: false,
+  // 可导出的预览帧数（浏览器兜底按帧下载时循环用）；取最近一次已采集帧数，供 export-raw8 逐帧下载
+  previewFrameCount: 0,
+  // LIBS multi-frame overlay: one snapshot per acquired frame, newest last (capped at LIBS_FRAME_CAP).
+  libsOverlayFrames: [] as Array<{ frame: number; intensities: number[] }>,
 })
 
 // 单一可编辑草稿：直接采集与联合采集（强制 LIBS 硬件触发）共用同一份最新输入。
@@ -132,6 +145,89 @@ export const specDraft = reactive({
   intervalMs: '100',
   subtractDark: false,
 })
+
+// ---- 草稿参数记忆（版本化 localStorage）----
+// 启动时逐字段校验恢复；缺失/非法/JSON 损坏时保留对应默认值，绝不抛错。
+// localStorage 不可用（隐私模式、受限测试环境）或配额满时静默降级。
+const SPEC_DRAFT_STORAGE_KEY = 'simlibs.spectrometer.draft.v1'
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+function readSpecDraftStorage(): Record<string, unknown> | null {
+  try {
+    if (typeof localStorage === 'undefined' || localStorage === null) return null
+    const raw = localStorage.getItem(SPEC_DRAFT_STORAGE_KEY)
+    if (raw == null || raw === '') return null
+    const parsed = JSON.parse(raw)
+    if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    return parsed as Record<string, unknown>
+  } catch {
+    return null
+  }
+}
+
+function restoreSpecDraft() {
+  const data = readSpecDraftStorage()
+  if (!data) return
+  if (data.mode === 'single' || data.mode === 'continuous' || data.mode === 'libs' || data.mode === 'time-series') {
+    specDraft.mode = data.mode
+  }
+  if (typeof data.integrationTimeUs === 'string' && data.integrationTimeUs.trim() !== '') {
+    specDraft.integrationTimeUs = data.integrationTimeUs
+  }
+  if (isFiniteNumber(data.averages) && Number.isInteger(data.averages) && data.averages >= 1) {
+    specDraft.averages = data.averages
+  }
+  if (data.triggerMode === 'software' || data.triggerMode === 'hardware') {
+    specDraft.triggerMode = data.triggerMode
+  }
+  if (data.triggerEdge === 'rising' || data.triggerEdge === 'falling') {
+    specDraft.triggerEdge = data.triggerEdge
+  }
+  if (typeof data.delayUs === 'string' && data.delayUs.trim() !== '') {
+    specDraft.delayUs = data.delayUs
+  }
+  if (typeof data.frameCount === 'string') {
+    specDraft.frameCount = data.frameCount
+  }
+  if (typeof data.intervalMs === 'string') {
+    specDraft.intervalMs = data.intervalMs
+  }
+  if (typeof data.subtractDark === 'boolean') {
+    specDraft.subtractDark = data.subtractDark
+  }
+}
+
+function saveSpecDraft() {
+  try {
+    if (typeof localStorage === 'undefined' || localStorage === null) return
+    const payload = {
+      version: 1,
+      mode: specDraft.mode,
+      integrationTimeUs: specDraft.integrationTimeUs,
+      averages: specDraft.averages,
+      triggerMode: specDraft.triggerMode,
+      triggerEdge: specDraft.triggerEdge,
+      delayUs: specDraft.delayUs,
+      frameCount: specDraft.frameCount,
+      intervalMs: specDraft.intervalMs,
+      subtractDark: specDraft.subtractDark,
+    }
+    localStorage.setItem(SPEC_DRAFT_STORAGE_KEY, JSON.stringify(payload))
+  } catch {
+    // localStorage 不可用或配额满：静默降级，不影响采集流程
+  }
+}
+
+restoreSpecDraft()
+
+// watch 自动保存：草稿任一可编辑字段变化即写入版本化 JSON。
+watch(
+  () => ({ ...specDraft }),
+  () => saveSpecDraft(),
+)
 
 export function effectiveSpecTriggerMode(mode: SpecMode, triggerMode: SpecTriggerMode): SpecTriggerMode {
   return mode === 'libs' ? 'hardware' : triggerMode
@@ -315,8 +411,33 @@ function applyStatus(status: SpectrometerStatus | null | undefined) {
   specState.saturated = status.saturated
   specState.wavelengths = Array.isArray(status.wavelengths) ? status.wavelengths : []
   specState.intensities = Array.isArray(status.intensities) ? status.intensities : []
+  // LIBS multi-frame overlay accumulation: clear on new run / disconnect / mode switch / zero frames,
+  // then append the latest frame when it advances. Keeps the most recent LIBS_FRAME_CAP frames.
+  if (
+    (status.run_id != null && status.run_id !== specState.runId)
+    || status.connected === false
+    || status.mode !== 'libs'
+    || status.frames_acquired === 0
+  ) {
+    specState.libsOverlayFrames = []
+  }
+  if (
+    status.mode === 'libs'
+    && status.frames_acquired > 0
+    && Array.isArray(status.intensities) && status.intensities.length > 0
+  ) {
+    const last = specState.libsOverlayFrames[specState.libsOverlayFrames.length - 1]
+    if (!last || last.frame !== status.frames_acquired) {
+      specState.libsOverlayFrames.push({ frame: status.frames_acquired, intensities: status.intensities.slice() })
+      if (specState.libsOverlayFrames.length > LIBS_FRAME_CAP) specState.libsOverlayFrames.shift()
+    }
+  }
   specState.lastAcquiredAt = status.last_acquired_at
   specState.lastError = status.last_error
+  // 硬件外触发平均累计进度：缺失时安全默认 0 / 当前平均次数
+  specState.averagesProgress = typeof status.averages_progress === 'number' ? status.averages_progress : 0
+  specState.averagesTarget = typeof status.averages_target === 'number' ? status.averages_target : specState.averages
+  if (status.frames_acquired != null) specState.previewFrameCount = status.frames_acquired
   specState.hasLatestFrame = status.has_latest_frame ?? (specState.intensities.length > 0)
   specState.runId = status.run_id ?? specState.runId
   const completed = phase === 'idle' && !status.acquiring && !status.last_error
@@ -641,6 +762,8 @@ export async function startSpecMeasure() {
     // 收窄：ok 且 payload 存在时才提交，避免对可选字段做不安全断言。
     if (!built.ok || !built.payload) { specState.error = built.message ?? '采集参数无效'; return }
     const payload = built.payload
+    // Starting a fresh direct acquisition: drop any leftover overlay frames from a previous run.
+    specState.libsOverlayFrames = []
     const terminalStatuses = new Map<string, SpectrometerStatus>()
     pendingStartTerminals = terminalStatuses
     const response = await request<SpectrometerStatus>('/experiment/spectrometer/measure', payload)
@@ -743,4 +866,102 @@ export function disposeSpecStream() {
   specDisposed = true
   stopSpecStream()
   clearSpecReconcile()
+}
+
+// ---- 原生 AvaSoft 8 .RAW8 导出（桌面端目录选择逐帧保存；浏览器开发态兜底下载）----
+
+export interface SaveRaw8Result {
+  directory: string
+  count: number
+  files: string[]
+  paths: string[]
+  total_bytes: number
+  is_dark_only: boolean
+}
+
+const RAW8_DIR_STORAGE_KEY = 'simlibs.spectrometer.raw8Dir.v1'
+
+function readRaw8Dir(): string | null {
+  try {
+    if (typeof localStorage === 'undefined' || localStorage === null) return null
+    const raw = localStorage.getItem(RAW8_DIR_STORAGE_KEY)
+    return raw == null || raw === '' ? null : raw
+  } catch {
+    return null
+  }
+}
+
+function writeRaw8Dir(directory: string) {
+  try {
+    if (typeof localStorage === 'undefined' || localStorage === null) return
+    localStorage.setItem(RAW8_DIR_STORAGE_KEY, directory)
+  } catch {
+    // localStorage 不可用或配额满：静默降级，不影响保存流程
+  }
+}
+
+// 非桌面浏览器开发态兜底：export-raw8 返回原始二进制，按响应头建议文件名触发浏览器下载。
+async function downloadRaw8Blob(index?: number): Promise<void> {
+  if (!service.connected) await connectBackend()
+  const response = await fetch(service.endpoint + '/api/experiment/spectrometer/export-raw8', {
+    method: 'POST',
+    headers: { 'X-SimLIBS-Token': service.token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(index === undefined ? {} : { index }),
+    signal: AbortSignal.timeout(120000),
+  })
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}))
+    throw new Error((data as { error?: { message?: string } })?.error?.message || '导出 RAW8 HTTP ' + response.status)
+  }
+  const filename = response.headers.get('X-Suggested-Filename') || 'spectrum.raw8'
+  const blob = await response.blob()
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = filename
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500)
+}
+
+// 保存原生 AvaSoft 8 .RAW8 文件：
+// - 桌面端：选择目录后调用 save-raw8，一次性逐帧生成多个时间戳命名的独立 .RAW8 文件（绝不打包 ZIP）；
+// - 浏览器开发态：按帧数循环调用 export-raw8 触发浏览器下载（单帧/纯暗谱仅下载一个）。
+export async function saveSpecRaw8Files() {
+  if (specState.savingRaw8) return
+  specState.savingRaw8 = true
+  specState.error = ''
+  try {
+    if (isTauri()) {
+      const lastDir = readRaw8Dir()
+      const defaultPath = lastDir || savedPreferences.value.outputDirectory || undefined
+      const directory = await open({ directory: true, multiple: false, title: '选择 .RAW8 保存目录', defaultPath })
+      if (directory === null) return
+      writeRaw8Dir(directory)
+      const res = await request<SaveRaw8Result>('/experiment/spectrometer/save-raw8', { directory })
+      if (res.is_dark_only) {
+        specState.notice = '已保存暗谱 RAW8：' + res.files[0] + '（' + res.directory + '）'
+      } else if (res.count === 1) {
+        specState.notice = '已保存 RAW8：' + res.files[0] + '（' + res.directory + '）'
+      } else {
+        specState.notice = '已保存 ' + res.count + ' 个独立 .RAW8 文件至 ' + res.directory
+      }
+    } else {
+      const frameCount = Math.min(Math.max(1, specState.previewFrameCount), LIBS_FRAME_CAP)
+      if (frameCount > 1) {
+        for (let index = 0; index < frameCount; index += 1) {
+          await downloadRaw8Blob(index)
+        }
+        specState.notice = '已请求浏览器下载 ' + frameCount + ' 个独立 .RAW8 文件（开发兜底模式）'
+      } else {
+        await downloadRaw8Blob()
+        specState.notice = '已请求浏览器下载 .RAW8 文件（开发兜底模式）'
+      }
+    }
+  } catch (e) {
+    specState.error = String(e instanceof Error ? e.message : e)
+  } finally {
+    specState.savingRaw8 = false
+  }
 }

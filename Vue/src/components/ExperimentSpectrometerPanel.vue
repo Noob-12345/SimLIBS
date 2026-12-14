@@ -30,13 +30,13 @@
 
     <div class="spec-viewport">
       <div class="spec-readout-band">
-        <span class="rb-item">波段范围 <b>{{ statusRange }}</b></span>
-        <span class="rb-item">像素数 <b>{{ statusPixels }}</b></span>
-        <span class="rb-item">峰值 <b>{{ statusPeak }}</b></span>
-        <span class="rb-item" :class="statusSaturated ? 'is-saturated' : 'is-normal'">{{ statusSaturated ? '饱和：已饱和' : '饱和：正常' }}</span>
-        <span class="rb-item is-phase">
+        <span class="rb-item rb-range"><span>波段范围</span><b>{{ statusRange }}</b></span>
+        <span class="rb-item rb-pixels"><span>像素数</span><b>{{ statusPixels }}</b></span>
+        <span class="rb-item rb-peak"><span>峰值</span><b>{{ statusPeak }}</b></span>
+        <span class="rb-item rb-sat" :class="statusSaturated ? 'is-saturated' : 'is-normal'"><span>{{ statusSaturated ? '饱和：已饱和' : '饱和：正常' }}</span></span>
+        <span class="rb-item is-phase" :title="phaseText + (showProgress ? ' ' + progressText : '')">
           <span class="spec-phase" :class="'is-' + activeState.phase">{{ phaseText }}</span>
-          <span v-if="showProgress" class="spec-progress">{{ activeState.framesAcquired }} / {{ activeState.frameCount }} 帧</span>
+          <span v-if="showProgress" class="spec-progress">{{ progressText }}</span>
         </span>
       </div>
 
@@ -44,7 +44,10 @@
         <span class="axis-y" title="强度 Intensity (counts)">计数</span>
         <span class="axis-x" title="波长 λ (nm)">λ (nm)</span>
 
-        <div v-if="activeState.acquiring" class="acquiring-pill">{{ acquiringPillText }}</div>
+        <div v-if="activeState.acquiring || libsOverlayPlot" class="spec-canvas-badges">
+          <div v-if="activeState.acquiring" class="acquiring-pill">{{ acquiringPillText }}</div>
+          <div v-if="libsOverlayPlot" class="spec-overlay-badge">LIBS 叠加 {{ libsOverlayPlot.frameCount }} 帧</div>
+        </div>
 
         <div v-if="highlightedShot" class="spec-highlight-bar">
           <span class="spec-highlight-text" :class="{ 'is-error': highlightedShot.error }">{{ highlightBarText }}</span>
@@ -69,7 +72,10 @@
             <text class="spec-peak-label is-highlight" :x="activePlot.peakPx + 8" :y="activePlot.peakPy" text-anchor="start" :font-size="tickFontSize">{{ activePlot.peakY.toFixed(0) }}</text>
           </template>
           <template v-else>
-            <polygon class="spec-area" :points="activePlot.area" />
+            <template v-if="libsOverlayPlot">
+              <polyline v-for="o in libsOverlayPlot.overlayPolylines" :key="'ovl' + o.index" class="spec-curve-overlay" :stroke-opacity="o.opacity" :points="o.points" />
+            </template>
+            <polygon v-else class="spec-area" :points="activePlot.area" />
             <polyline class="spec-curve" :points="activePlot.polyline" />
             <line class="spec-peak-line" :x1="activePlot.peakPx" :y1="PAD.top" :x2="activePlot.peakPx" :y2="SVG_HEIGHT - PAD.bottom" />
             <circle class="spec-peak-dot" :cx="activePlot.peakPx" :cy="activePlot.peakPy" r="3" />
@@ -104,7 +110,8 @@
       </div>
 
     <div v-if="standalone" class="spec-save-row">
-      <button type="button" class="btn" :disabled="!canSendToBrowser" @click="onSendToBrowser">{{ activeState.exporting ? '正在保存…' : '保存/送入光谱浏览' }}</button>
+      <button v-if="driver === 'avantes'" type="button" class="btn" :disabled="!canSaveRaw8" :title="raw8SaveTitle" @click="onSaveRaw8">{{ specState.savingRaw8 ? '正在保存…' : '保存文件 (.RAW8)' }}</button>
+      <button type="button" class="btn" :disabled="!canSendToBrowser" @click="onSendToBrowser">{{ activeState.exporting ? '正在送入…' : '送入光谱浏览' }}</button>
     </div>
     </div>
 
@@ -113,7 +120,8 @@
       <button type="button" class="btn" :disabled="darkDisabled" :title="darkDisabledTitle" @click="onCaptureDark">{{ darkButtonText }}</button>
       <button type="button" class="btn primary" :disabled="startDisabled" :title="startDisabledTitle" @click="onCommonStart">{{ startButtonText }}</button>
       <button type="button" class="btn" :disabled="!activeState.acquiring" :title="activeState.acquiring ? '停止采集' : '未采集中'" @click="onCommonStop">{{ stopButtonText }}</button>
-      <button v-if="!standalone" type="button" class="btn" :disabled="!canSendToBrowser" @click="onSendToBrowser">{{ activeState.exporting ? '正在保存…' : '保存/送入光谱浏览' }}</button>
+      <button v-if="driver === 'avantes' && !standalone" type="button" class="btn" :disabled="!canSaveRaw8" :title="raw8SaveTitle" @click="onSaveRaw8">{{ specState.savingRaw8 ? '正在保存…' : '保存文件 (.RAW8)' }}</button>
+      <button v-if="!standalone" type="button" class="btn" :disabled="!canSendToBrowser" @click="onSendToBrowser">{{ activeState.exporting ? '正在送入…' : '送入光谱浏览' }}</button>
       <button v-if="compactWorkbench" type="button" class="btn ghost spec-params-toggle" :aria-expanded="paramsVisible" @click="paramsExpanded = !paramsExpanded">采集参数 {{ paramsExpanded ? '▾' : '▸' }}</button>
     </div>
 
@@ -142,13 +150,13 @@
     <div v-if="paramsVisible" class="spec-params-bar" :class="{ 'is-andor': driver === 'andor' }">
       <div v-if="driver === 'andor'" class="spec-params-fields">
         <label class="param">积分时间（μs）
-          <input v-model="andorDraft.integrationTimeUs" type="text" inputmode="decimal" aria-label="积分时间（微秒）" />
+          <input v-model="andorDraft.integrationTimeUs" type="text" inputmode="decimal" aria-label="积分时间（微秒）"  @blur="andorCommit.integrationTimeUs" @keyup.enter="andorCommit.integrationTimeUs" />
           <span class="param-hint">{{ andorIntegrationRangeHint }}</span>
         </label>
-        <label class="param">平均次数<input v-model.number="andorDraft.averages" type="number" min="1" step="1" aria-label="平均次数" /></label>
+        <label class="param">平均次数<input v-model.number="andorDraft.averages" type="number" min="1" step="1" aria-label="平均次数"  @blur="andorCommit.averages" @keyup.enter="andorCommit.averages" /></label>
         <label v-if="andorTriggerSupported" class="param">触发模式<select v-model="andorDraft.triggerMode" aria-label="触发模式"><option value="software">软件内部触发</option><option value="hardware">硬件外部触发</option></select></label>
-        <label class="param">采集次数（帧）<input v-model="andorDraft.frameCount" type="number" min="1" step="1" aria-label="采集次数（帧）" /></label>
-        <label class="param">采集间隔（ms）<input v-model="andorDraft.intervalMs" type="text" inputmode="decimal" aria-label="采集间隔（毫秒）" /></label>
+        <label class="param">采集次数（帧）<input v-model="andorDraft.frameCount" type="number" min="1" step="1" aria-label="采集次数（帧）"  @blur="andorCommit.frameCount" @keyup.enter="andorCommit.frameCount" /></label>
+        <label class="param">采集间隔（ms）<input v-model="andorDraft.intervalMs" type="text" inputmode="decimal" aria-label="采集间隔（毫秒）"  @blur="andorCommit.intervalMs" @keyup.enter="andorCommit.intervalMs" /></label>
       </div>
           <div v-else class="spec-params-fields">
         <label class="param">采集模式
@@ -159,12 +167,12 @@
             <option value="time-series">Time Series（时序连采）</option>
           </select>
         </label>
-        <label class="param">积分时间（µs）<input v-model="specDraft.integrationTimeUs" type="text" inputmode="decimal" aria-label="积分时间（微秒）" /></label>
-        <label class="param">平均次数<input v-model.number="specDraft.averages" type="number" min="1" step="1" aria-label="平均次数" /></label>
+        <label class="param">积分时间（µs）<input v-model="specDraft.integrationTimeUs" type="text" inputmode="decimal" aria-label="积分时间（微秒）"  @blur="specCommit.integrationTimeUs" @keyup.enter="specCommit.integrationTimeUs" /></label>
+        <label class="param">平均次数<input v-model.number="specDraft.averages" type="number" min="1" step="1" aria-label="平均次数"  @blur="specCommit.averages" @keyup.enter="specCommit.averages" /></label>
         <label v-if="visibleParams.includes('triggerMode')" class="param">触发模式<select v-model="specDraft.triggerMode" aria-label="触发模式" title="外触发 · 上升沿"><option value="software">软件内触发</option><option value="hardware">硬件外触发</option></select></label>
-        <label v-if="visibleParams.includes('delayUs')" class="param" title="积分延时独立于积分时间与采样间隔">积分延时（µs）<input v-model="specDraft.delayUs" type="text" inputmode="decimal" aria-label="积分延时（微秒）" /></label>
-        <label v-if="visibleParams.includes('frameCount')" class="param">采集次数（帧）<input v-model="specDraft.frameCount" type="number" min="1" max="256" step="1" title="LIBS 模式上限 256 帧（后端会拒绝更多）" aria-label="采集次数（帧）" /></label>
-        <label v-if="visibleParams.includes('intervalMs')" class="param">采集间隔（ms）<input v-model="specDraft.intervalMs" type="text" inputmode="decimal" aria-label="采集间隔" /></label>
+        <label v-if="visibleParams.includes('delayUs')" class="param" title="积分延时独立于积分时间与采样间隔">积分延时（µs）<input v-model="specDraft.delayUs" type="text" inputmode="decimal" aria-label="积分延时（微秒）"  @blur="specCommit.delayUs" @keyup.enter="specCommit.delayUs" /></label>
+        <label v-if="visibleParams.includes('frameCount')" class="param">采集次数（帧）<input v-model="specDraft.frameCount" type="number" min="1" max="256" step="1" title="LIBS 模式上限 256 帧（后端会拒绝更多）" aria-label="采集次数（帧）"  @blur="specCommit.frameCount" @keyup.enter="specCommit.frameCount" /></label>
+        <label v-if="visibleParams.includes('intervalMs')" class="param">采集间隔（ms）<input v-model="specDraft.intervalMs" type="text" inputmode="decimal" aria-label="采集间隔"  @blur="specCommit.intervalMs" @keyup.enter="specCommit.intervalMs" /></label>
       </div>
       <div class="spec-params-controls">
         <label class="param check"><input v-model="darkSubtract" type="checkbox" />扣暗背景</label>
@@ -220,7 +228,7 @@ import {
   watchState, ensureWatchConnected, chooseWatchDirectory, openWatchDirectory, startWatch, stopWatch, importLatestFromWatch,
 } from '../lib/experimentWatch'
 import {
-  specDraft, specState, ensureSpecConnected,
+  specDraft, specState, ensureSpecConnected, saveSpecRaw8Files,
   captureSpecDark, startSpecMeasure, stopSpecMeasure, disconnectSpec, sendSpecToBrowser, loadLatestSpecFrame,
 } from '../lib/experimentSpectrometer'
 import {
@@ -232,6 +240,7 @@ import {
 } from '../lib/spectrometerDevices'
 import { spectrometerSelectionMatchesSession } from '../lib/spectrometerDevices'
 import { inspectedShot, clearInspectedShot } from '../lib/oneClickSelection'
+import { sanitizeDecimalInput, sanitizeIntegerInput } from '../lib/numericInput'
 
 const props = defineProps<{ diagnostic: ExperimentDeviceDiagnostic | null; checking?: boolean; compactWorkbench?: boolean; standalone?: boolean }>()
 const emit = defineEmits<{ (e: 'repair'): void; (e: 'recheck'): void; (e: 'open-browser'): void }>()
@@ -266,6 +275,13 @@ const canSendToBrowser = computed(() => {
   const { hasLatestFrame, framesAcquired } = activeState.value
   return hasLatestFrame && framesAcquired > 0 && !specState.exporting && !andorState.exporting
 })
+// 保存文件 (.RAW8)：仅 Avantes 驱动可见；不在采集中、未处于保存中，且已有谱图/帧/暗谱即可保存（仅采暗谱亦可保存）
+const canSaveRaw8 = computed(() => {
+  if (driver.value !== 'avantes') return false
+  if (specState.acquiring || specState.savingRaw8) return false
+  return specState.intensities.length > 0 || specState.previewFrameCount > 0 || specState.hasDark
+})
+const raw8SaveTitle = computed(() => '导出原生 AvaSoft 8 .RAW8 文件（多帧逐帧按时间戳保存为独立文件；仅采暗谱亦可保存）')
 
 // 共用上方型号显示：0 台未检测到/检测中，1 台纯文本，2+ 台可键盘操作的型号菜单
 const showModelSelector = computed(() => !spectrometerDevices.probing && spectrometerDevices.devices.length >= 2)
@@ -313,6 +329,20 @@ const compactSettingsSummary = computed(() => {
 const showProgress = computed(() => {
   if (activeState.value.acquiring || activeState.value.framesAcquired > 0) return activeState.value.mode !== 'single'
   return (driver.value === 'andor' ? andorDraft.mode : specDraft.mode) !== 'single'
+})
+
+// 连续采集没有目标帧数上限，进度按已采帧数展示；LIBS / 时序模式才显示 帧数/总帧数
+// 硬件外触发平均累计进度：仅 Avantes 采集且目标平均次数 > 1 时附带“平均 x/y 发”
+const averagesProgressText = computed(() => {
+  if (driver.value !== 'avantes' || !specState.acquiring || specState.averagesTarget <= 1) return ''
+  return ' · 平均 ' + specState.averagesProgress + '/' + specState.averagesTarget + ' 发'
+})
+const progressText = computed(() => {
+  const mode = activeState.value.acquiring || activeState.value.framesAcquired > 0
+    ? activeState.value.mode
+    : (driver.value === 'andor' ? andorDraft.mode : specDraft.mode)
+  if (mode === 'continuous') return '已采 ' + activeState.value.framesAcquired + ' 帧'
+  return activeState.value.framesAcquired + ' / ' + activeState.value.frameCount + ' 帧' + averagesProgressText.value
 })
 
 // 一键联合采集将使用这些 LIBS 设置：让用户一键前就能看清并修改
@@ -392,6 +422,10 @@ async function onSendToBrowser() {
   if (!canSendToBrowser.value) return
   const result = await (driver.value === 'andor' ? andorSendToBrowser() : sendSpecToBrowser())
   if (result) emit('open-browser')
+}
+function onSaveRaw8() {
+  if (!canSaveRaw8.value) return
+  void saveSpecRaw8Files()
 }
 // ---- 真实实时光谱画布（SVG 矢量，回退热目录最新）----
 const MAX_POINTS = 1024
@@ -520,7 +554,67 @@ const highlightPlot = computed(() => {
     xTicks, yTicks,
   }
 })
-const activePlot = computed(() => highlightPlot.value ?? plot.value)
+const LIBS_OVERLAY_MAX_LINES = 64
+const LIBS_OVERLAY_MAX_POINTS = 512
+// LIBS multi-frame overlay: common y-range across all frames, historical frames downsampled
+// (max 64 lines, max 512 points each) rendered under the latest main curve + peak marker.
+const libsOverlayPlot = computed(() => {
+  if (activeState.value.mode !== 'libs') return null
+  if (highlightedShot.value) return null
+  const frames = activeState.value.libsOverlayFrames
+  if (!frames || frames.length < 2) return null
+  const data = spectrumData.value
+  if (!data) return null
+  const { xs, ys } = data
+  let yMin = Infinity
+  let yMax = -Infinity
+  for (const y of ys) { if (y < yMin) yMin = y; if (y > yMax) yMax = y }
+  const historical = frames.slice(0, -1)
+  for (const f of historical) {
+    for (const y of f.intensities) { if (y < yMin) yMin = y; if (y > yMax) yMax = y }
+  }
+  if (yMin === yMax) { yMin = 0; yMax = 1 }
+  const xMin = xs[0]!
+  const xMax = xs[xs.length - 1]!
+  const w = SVG_WIDTH - PAD.left - PAD.right
+  const h = SVG_HEIGHT - PAD.top - PAD.bottom
+  const sx = (x: number) => PAD.left + ((x - xMin) / (xMax - xMin || 1)) * w
+  const sy = (y: number) => PAD.top + h - ((y - yMin) / (yMax - yMin || 1)) * h
+  const overlayPolylines: Array<{ index: number; points: string; opacity: number }> = []
+  const step = Math.max(1, Math.ceil(historical.length / LIBS_OVERLAY_MAX_LINES))
+  const denom = Math.max(1, historical.length - 1)
+  for (let i = 0; i < historical.length; i += step) {
+    const f = historical[i]!
+    const stride = Math.max(1, Math.ceil(f.intensities.length / LIBS_OVERLAY_MAX_POINTS))
+    const pts: string[] = []
+    for (let j = 0; j < f.intensities.length; j += stride) {
+      const xj = Math.min(j, xs.length - 1)
+      pts.push(sx(xs[xj]!).toFixed(1) + ',' + sy(f.intensities[j]!).toFixed(1))
+    }
+    overlayPolylines.push({ index: i, points: pts.join(' '), opacity: 0.24 + 0.21 * (i / denom) })
+  }
+  let peakIdx = 0
+  for (let i = 1; i < ys.length; i++) if (ys[i]! > ys[peakIdx]!) peakIdx = i
+  const polyline = xs.map((x, i) => sx(x).toFixed(1) + ',' + sy(ys[i]!).toFixed(1)).join(' ')
+  const area = PAD.left + ',' + (PAD.top + h) + ' ' + polyline + ' ' + sx(xMax).toFixed(1) + ',' + (PAD.top + h)
+  const xTicks: { x: number; px: number }[] = []
+  for (let i = 0; i <= 4; i++) {
+    const xv = xMin + (xMax - xMin) * (i / 4)
+    xTicks.push({ x: xv, px: sx(xv) })
+  }
+  const yTicks: { y: number; py: number }[] = []
+  for (let i = 0; i <= 3; i++) {
+    const yv = yMin + (yMax - yMin) * (i / 3)
+    yTicks.push({ y: yv, py: sy(yv) })
+  }
+  return {
+    polyline, area, dimPolyline: '', xMin, xMax, yMin, yMax, w, h,
+    peakIdx, peakX: xs[peakIdx]!, peakY: ys[peakIdx]!, peakPx: sx(xs[peakIdx]!), peakPy: sy(ys[peakIdx]!),
+    xTicks, yTicks,
+    overlayPolylines, frameCount: frames.length,
+  }
+})
+const activePlot = computed(() => highlightPlot.value ?? libsOverlayPlot.value ?? plot.value)
 const highlightBarText = computed(() => {
   const shot = highlightedShot.value
   if (!shot) return ''
@@ -557,9 +651,10 @@ const statusPeak = computed(() => {
 const statusSaturated = computed(() => activeState.value.saturated)
 
 const acquiringPillText = computed(() => {
-  if (activeState.value.triggerMode === 'hardware') return '等待外触发…'
-  if (activeState.value.framesAcquired <= 0) return '等待首帧…'
-  return '采集中…（第 ' + activeState.value.framesAcquired + ' 帧）'
+  const avg = averagesProgressText.value
+  if (activeState.value.triggerMode === 'hardware') return '等待外触发…' + avg
+  if (activeState.value.framesAcquired <= 0) return '等待首帧…' + avg
+  return '采集中…（第 ' + activeState.value.framesAcquired + ' 帧）' + avg
 })
 
 const darkButtonLabel = computed(() => activeState.value.hasDark ? '采暗谱 ✓' : '采暗谱')
@@ -628,6 +723,64 @@ function onAndorStart() {
   if (!v.ok) { andorValidationError.value = v.message ?? ''; return }
   andorValidationError.value = ''
   void andorStartMeasure()
+}
+// ---- Numeric input sanitization (Avantes + Andor parameter fields) ----
+// On blur / enter, strip stray characters and write a clean value back to the draft.
+// Required fields fall back to the last valid default when nothing numeric remains.
+const SPEC_NUMERIC_DEFAULTS = {
+  integrationTimeUs: '1050',
+  averages: 1,
+  delayUs: '0',
+  frameCount: '50',
+  intervalMs: '100',
+}
+const ANDOR_NUMERIC_DEFAULTS = {
+  integrationTimeUs: '1000',
+  averages: 1,
+  delayUs: '0',
+  frameCount: '50',
+  intervalMs: '100',
+}
+type NumericDraft = { integrationTimeUs: string; averages: number; delayUs: string; frameCount: string; intervalMs: string }
+type NumericField = keyof NumericDraft
+
+function commitNumeric(
+  draft: NumericDraft,
+  field: NumericField,
+  raw: string,
+  defaults: NumericDraft,
+  onRevalidate: () => void,
+): void {
+  if (field === 'averages') {
+    const cleaned = sanitizeIntegerInput(raw, { min: 1, allowEmpty: false, fallback: String(defaults.averages) })
+    draft.averages = Number(cleaned)
+  } else {
+    const fallback = String(defaults[field])
+    const cleaned = field === 'frameCount'
+      ? sanitizeIntegerInput(raw, { min: 1, allowEmpty: false, fallback })
+      : sanitizeDecimalInput(raw, { allowEmpty: false, fallback })
+    draft[field] = cleaned
+  }
+  onRevalidate()
+}
+function validateAndorDraftOnly(): void {
+  andorValidationError.value = ''
+  const v = validateAndorDraft(andorDraft.mode)
+  if (!v.ok) andorValidationError.value = v.message ?? ''
+}
+const specCommit = {
+  integrationTimeUs: () => commitNumeric(specDraft, 'integrationTimeUs', specDraft.integrationTimeUs, SPEC_NUMERIC_DEFAULTS, validateDraft),
+  averages: () => commitNumeric(specDraft, 'averages', String(specDraft.averages), SPEC_NUMERIC_DEFAULTS, validateDraft),
+  delayUs: () => commitNumeric(specDraft, 'delayUs', specDraft.delayUs, SPEC_NUMERIC_DEFAULTS, validateDraft),
+  frameCount: () => commitNumeric(specDraft, 'frameCount', specDraft.frameCount, SPEC_NUMERIC_DEFAULTS, validateDraft),
+  intervalMs: () => commitNumeric(specDraft, 'intervalMs', specDraft.intervalMs, SPEC_NUMERIC_DEFAULTS, validateDraft),
+}
+const andorCommit = {
+  integrationTimeUs: () => commitNumeric(andorDraft, 'integrationTimeUs', andorDraft.integrationTimeUs, ANDOR_NUMERIC_DEFAULTS, validateAndorDraftOnly),
+  averages: () => commitNumeric(andorDraft, 'averages', String(andorDraft.averages), ANDOR_NUMERIC_DEFAULTS, validateAndorDraftOnly),
+  delayUs: () => commitNumeric(andorDraft, 'delayUs', andorDraft.delayUs, ANDOR_NUMERIC_DEFAULTS, validateAndorDraftOnly),
+  frameCount: () => commitNumeric(andorDraft, 'frameCount', andorDraft.frameCount, ANDOR_NUMERIC_DEFAULTS, validateAndorDraftOnly),
+  intervalMs: () => commitNumeric(andorDraft, 'intervalMs', andorDraft.intervalMs, ANDOR_NUMERIC_DEFAULTS, validateAndorDraftOnly),
 }
 let resizeObserver: ResizeObserver | null = null
 onMounted(async () => {
@@ -717,7 +870,8 @@ onBeforeUnmount(() => { resizeObserver?.disconnect(); resizeObserver = null })
 .spec-progress { color: var(--muted) }
 .spec-alert { padding: 7px 12px; border-radius: 8px; font-size: var(--text-aux); overflow-wrap: anywhere }
 .spec-alert.is-error { color: var(--bad); border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--border)); background: color-mix(in srgb, var(--bad) 10%, var(--panel)) }
-.spec-alert.is-notice { color: var(--good); border: 1px solid color-mix(in srgb, var(--good) 45%, var(--border)); background: color-mix(in srgb, var(--good) 10%, var(--panel)) }.spec-viewport { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 260px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); overflow: hidden }
+.spec-alert.is-notice { color: var(--good); border: 1px solid color-mix(in srgb, var(--good) 45%, var(--border)); background: color-mix(in srgb, var(--good) 10%, var(--panel)) }
+.spec-viewport { container-type: inline-size; container-name: spec-viewport; display: flex; flex-direction: column; flex: 1 1 auto; min-height: 260px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); overflow: hidden }
 .spec-statusbar { display: flex; gap: 16px; flex-wrap: wrap; padding: 8px 14px; border-bottom: 1px solid var(--border); background: var(--panel-soft); font-size: var(--text-aux); color: var(--muted); font-variant-numeric: tabular-nums }
 .spec-statusbar .is-saturated { color: var(--bad); font-weight: 600 }
 .spec-statusbar .is-normal { color: var(--good) }
@@ -727,6 +881,7 @@ onBeforeUnmount(() => { resizeObserver?.disconnect(); resizeObserver = null })
 .spec-area { fill: color-mix(in srgb, var(--accent) 14%, transparent); stroke: none }
 .spec-curve { fill: none; stroke: var(--accent-text); stroke-width: 1.6; vector-effect: non-scaling-stroke }
 .spec-curve.is-dimmed { opacity: 0.28; stroke-width: 1.2 }
+.spec-curve-overlay { fill: none; stroke: var(--accent-text); stroke-width: 1.1; vector-effect: non-scaling-stroke }
 .spec-area-highlight { fill: url(#specHighlightArea); stroke: none }
 .spec-curve-highlight { fill: none; stroke: #f59e0b; stroke-width: 2.6; vector-effect: non-scaling-stroke; filter: drop-shadow(0 0 3px rgba(245, 158, 11, 0.5)) }
 .spec-peak-line.is-highlight { stroke: #f59e0b; stroke-width: 1.2; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke }
@@ -741,7 +896,9 @@ onBeforeUnmount(() => { resizeObserver?.disconnect(); resizeObserver = null })
 .spec-peak-dot { fill: var(--bad) }
 .spec-peak-label { fill: var(--bad); font-size: 11px; font-family: var(--font-ui) }
 .spec-tick { fill: var(--muted); font-family: var(--font-ui) }
-.acquiring-pill { position: absolute; top: 8px; right: 10px; z-index: 2; padding: 3px 10px; border-radius: 999px; font-size: var(--text-aux); color: var(--accent-text); border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--panel) 82%, transparent); backdrop-filter: blur(2px) }
+.spec-canvas-badges { position: absolute; top: 8px; right: 10px; z-index: 2; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; pointer-events: none }
+.acquiring-pill { padding: 3px 10px; border-radius: 999px; font-size: var(--text-aux); color: var(--accent-text); border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--panel) 84%, transparent); backdrop-filter: blur(2px); white-space: nowrap }
+.spec-overlay-badge { padding: 2px 8px; border-radius: 6px; font-size: var(--text-aux); color: var(--accent-text); border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--panel) 84%, transparent); backdrop-filter: blur(2px); white-space: nowrap }
 .axis-y { position: absolute; top: 8px; left: 10px; font-size: var(--text-aux); color: var(--faint); z-index: 2 }
 .axis-x { position: absolute; bottom: 8px; right: 10px; font-size: var(--text-aux); color: var(--faint); z-index: 2 }
 .canvas-state { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 16px; text-align: center; background: color-mix(in srgb, var(--panel) 82%, transparent) }
@@ -783,17 +940,24 @@ onBeforeUnmount(() => { resizeObserver?.disconnect(); resizeObserver = null })
 .spec-params-toggle { margin-left: auto }
 .spec-summary { margin: 0; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere }
 
-.spec-readout-band { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--panel-soft); font-size: 12px; color: var(--muted) }
-.rb-item { display: inline-flex; align-items: baseline; gap: 4px; min-width: 0 }
-.rb-item b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere }
+.spec-readout-band { display: grid; grid-template-columns: max-content max-content minmax(210px, max-content) max-content minmax(96px, 1fr); align-items: center; gap: 4px 12px; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--panel-soft); font-size: 12px; color: var(--muted) }
+.rb-item { display: flex; align-items: baseline; gap: 4px; min-width: 0; white-space: nowrap; font-variant-numeric: tabular-nums }
+.rb-item > * { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.rb-item b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums }
 .rb-item.is-saturated { color: var(--bad); font-weight: 600 }
 .rb-item.is-saturated b { color: var(--bad) }
 .rb-item.is-normal { color: var(--good) }
-.rb-item.is-phase { gap: 6px }
+.rb-item.is-phase { gap: 6px; justify-content: flex-end }
+@container spec-viewport (max-width: 679px) {
+  .spec-readout-band { grid-template-columns: minmax(165px, 1.35fr) minmax(80px, 0.65fr) minmax(150px, 1.2fr); gap: 3px 10px }
+  .rb-sat { justify-content: flex-end }
+  .rb-peak { grid-column: 1 / 3; grid-row: 2 }
+  .rb-item.is-phase { grid-column: 3; grid-row: 2; justify-content: flex-end }
+}
 
 .spec-params-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 8px 10px; align-items: end }
 .spec-panel.is-compact { gap: 8px }
-.spec-save-row { display: flex; justify-content: flex-end; padding: 8px 10px; border-top: 1px solid var(--border); background: var(--panel-soft) }
+.spec-save-row { display: flex; justify-content: flex-end; gap: 8px; padding: 8px 10px; border-top: 1px solid var(--border); background: var(--panel-soft) }
 .spec-save-row .btn { height: 30px }
 
 :global(.detail-shell.is-device) { container-type: inline-size }

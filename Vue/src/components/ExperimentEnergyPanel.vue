@@ -23,10 +23,12 @@ import {
   setEnergySensorKey,
   getEnergyWavelengthMode,
   setEnergyWavelengthMode,
+  hasSavedEnergyDraft,
   type StartEnergyMonitorOptions,
 } from '../lib/experimentEnergy'
 import EnergyTrendChart from './EnergyTrendChart.vue'
 import type { EnergyTrendPoint } from './EnergyTrendChart.vue'
+import { sanitizeDecimalInput, sanitizeIntegerInput, sanitizePercentOrDecimalInput } from '../lib/numericInput'
 import { inspectedShot, selectOneClickShot, clearInspectedShot } from '../lib/oneClickSelection'
 
 const props = defineProps<{ diagnostic: ExperimentDeviceDiagnostic | null; checking?: boolean; horizontal?: boolean; standalone?: boolean; compactWorkbench?: boolean }>()
@@ -145,11 +147,13 @@ const wavelengthSelect = computed<string>({
   set: (value) => {
     if (value === 'edit') {
       wavelengthMode.value = 'edit'
+      setEnergyWavelengthMode('edit')
       const raw = energyState.wavelength
       if (raw != null && Number.isFinite(raw)) energyDraft.wavelength = String(raw)
       return
     }
     wavelengthMode.value = 'preset'
+    setEnergyWavelengthMode('preset')
     energyDraft.wavelength = value
     if (canPushParams.value) void pushWavelength()
   },
@@ -158,8 +162,17 @@ const wavelengthSelect = computed<string>({
 watch(() => presets.value, (p) => {
   if (!p) return
   const sensorKey = `${device.value?.model_name ?? ''}-${device.value?.sensor_name ?? ''}-${device.value?.serial_number ?? ''}`
-  // 探头身份存在共享状态中：切页再进不重置草稿，传感器变化才回填。
-  if (getEnergySensorKey() === sensorKey) return
+  const prevKey = getEnergySensorKey()
+  // 同一探头：保留记忆/当前草稿
+  if (prevKey === sensorKey) return
+  // 用户此前已保存过离线参数且尚未绑定探头：绑定当前探头并保留用户记忆的参数
+  if (hasSavedEnergyDraft() && prevKey === undefined) {
+    setEnergySensorKey(sensorKey)
+    // 仅补空字段默认值，绝不覆盖用户明确设的参数
+    if (energyDraft.threshold === '') energyDraft.threshold = '10%'
+    return
+  }
+  // 之前绑定了不同探头或全新首次使用：按新探头 presets 填充默认值（保留 resolution / durationSeconds / avgCount）
   setEnergySensorKey(sensorKey)
   energyDraft.wavelength = p.wavelength_nm != null ? String(p.wavelength_nm) : ''
   setEnergyWavelengthMode('preset')
@@ -306,6 +319,7 @@ async function pushThreshold() {
   await applyEnergyParams({ trigger_threshold: tl })
 }
 function onWavelengthBlur() {
+  energyDraft.wavelength = sanitizeDecimalInput(energyDraft.wavelength, { allowEmpty: true })
   const wl = parseNumber(energyDraft.wavelength)
   const min = presets.value?.wavelength_min_nm
   const max = presets.value?.wavelength_max_nm
@@ -329,15 +343,26 @@ function normalizeThresholdInput() {
   if (n != null && n >= lower && n <= upper) energyDraft.threshold = n + '%'
 }
 function onThresholdBlur() {
+  energyDraft.threshold = sanitizePercentOrDecimalInput(energyDraft.threshold, { allowEmpty: true })
   normalizeThresholdInput()
   if (canPushParams.value) void pushThreshold()
 }
+function onDurationBlur() {
+  energyDraft.durationSeconds = sanitizeDecimalInput(energyDraft.durationSeconds, { allowEmpty: true })
+}
 function onAvgCountBlur() {
+  energyDraft.avgCount = sanitizeIntegerInput(energyDraft.avgCount, { min: 1, allowEmpty: true })
   const count = energyAvgCountChange()
   if (canPushParams.value && count != null) void applyEnergyParams({ avg_count: count })
 }
 
 async function onStart() {
+  if (wavelengthMode.value === 'edit') {
+    energyDraft.wavelength = sanitizeDecimalInput(energyDraft.wavelength, { allowEmpty: true })
+  }
+  energyDraft.threshold = sanitizePercentOrDecimalInput(energyDraft.threshold, { allowEmpty: true })
+  energyDraft.durationSeconds = sanitizeDecimalInput(energyDraft.durationSeconds, { allowEmpty: true })
+  energyDraft.avgCount = sanitizeIntegerInput(energyDraft.avgCount, { min: 1, allowEmpty: true })
   const resuming = isPaused.value
   const invalid = resuming ? validateEnergyDuration() : validateEnergyDraft()
   if (invalid) { wavelengthError.value = invalid; return }
@@ -430,7 +455,7 @@ onBeforeUnmount(() => { suspendEnergyStream() })
             <input v-model="energyDraft.threshold" type="text" aria-label="触发阈值" :disabled="!triggerSupported" @blur="onThresholdBlur" @keyup.enter="onThresholdBlur" />
           </label>
           <label class="ctl">采集时间 (s)
-            <input v-model="energyDraft.durationSeconds" type="text" inputmode="decimal" list="energy-duration-options" aria-label="采集时间（秒）" placeholder="留空持续采集" />
+            <input v-model="energyDraft.durationSeconds" type="text" inputmode="decimal" list="energy-duration-options" aria-label="采集时间（秒）" placeholder="留空持续采集" @blur="onDurationBlur" @keyup.enter="onDurationBlur" />
             <datalist id="energy-duration-options">
               <option v-for="v in [10, 30, 60]" :key="v" :value="v">{{ v }} s</option>
             </datalist>
@@ -509,7 +534,7 @@ onBeforeUnmount(() => { suspendEnergyStream() })
             <input v-model="energyDraft.threshold" type="text" aria-label="触发阈值" :disabled="!triggerSupported" @blur="onThresholdBlur" @keyup.enter="onThresholdBlur" />
           </label>
           <label class="ctl">采集时间 (s)
-            <input v-model="energyDraft.durationSeconds" type="text" inputmode="decimal" list="energy-duration-options" aria-label="采集时间（秒）" placeholder="留空持续采集" />
+            <input v-model="energyDraft.durationSeconds" type="text" inputmode="decimal" list="energy-duration-options" aria-label="采集时间（秒）" placeholder="留空持续采集" @blur="onDurationBlur" @keyup.enter="onDurationBlur" />
             <datalist id="energy-duration-options">
               <option v-for="v in [10, 30, 60]" :key="v" :value="v">{{ v }} s</option>
             </datalist>

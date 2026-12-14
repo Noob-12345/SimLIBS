@@ -25,6 +25,8 @@ samples used for verification only (GPL implementation not included).
 import struct
 import numpy as np
 
+import math
+
 MAX_VALUES = 4_000_000
 
 
@@ -39,6 +41,70 @@ def _array(data, offset, count):
 
 def _axis(x):
     return bool(np.isfinite(x).all() and (np.diff(x) > 0).all() and x.min() > 0)
+
+
+def encode_avs84(
+    wavelengths,
+    scope,
+    *,
+    dark=None,
+    reference=None,
+    serial='',
+    user_friendly_name='',
+    integration_ms=1.05,
+    integration_delay_ticks=0,
+    averages=1,
+    trigger_mode=0,
+    trigger_source=0,
+    trigger_source_type=0,
+    measurement_mode=0,
+    channel=0,
+) -> bytes:
+    """按 decode() 验证过的 AVS84 布局直接写出原生二进制（绝不经 CSV 转换）。
+
+    布局与本模块 decode() 严格互逆：6 字节文件头（AVS84 + 1 通道），
+    通道块 = 322 字节通道头/MeasConfigType + 4 组 <f4 向量（wavelength/scope/dark/reference）
+    + 10 字节尾部，block_length = 312 + count*16，总长 328 + count*16。
+    """
+    count = len(wavelengths)
+    if not 2 <= count <= 65535:
+        raise ValueError('AVS84 波长轴长度必须在 2..65535')
+    if len(scope) != count:
+        raise ValueError('AVS84 scope 长度与波长轴不一致')
+    dark_values = [0.0] * count if dark is None else list(dark)
+    reference_values = [0.0] * count if reference is None else list(reference)
+    if len(dark_values) != count or len(reference_values) != count:
+        raise ValueError('AVS84 dark/reference 长度与波长轴不一致')
+    for name, values in (('wavelength', wavelengths), ('scope', scope),
+                         ('dark', dark_values), ('reference', reference_values)):
+        for value in values:
+            if not math.isfinite(float(value)):
+                raise ValueError(f'AVS84 {name} 包含 NaN/Inf')
+    integration_ms = float(integration_ms)
+    if not math.isfinite(integration_ms):
+        raise ValueError('AVS84 integration_ms 必须为有限数')
+
+    block_length = 312 + count * 16
+    buffer = bytearray(6 + block_length + 10)
+    buffer[0:5] = b'AVS84'
+    buffer[5] = 1  # 1 通道
+    offset = 6
+    struct.pack_into('<I', buffer, offset, block_length)
+    struct.pack_into('<BB', buffer, offset + 4, channel & 0xFF, measurement_mode & 0xFF)
+    serial_field = str(serial).encode('ascii', 'replace')[:10].ljust(10, b'\x00')
+    buffer[offset + 8:offset + 18] = serial_field
+    name_field = str(user_friendly_name).encode('utf-8')[:64].ljust(64, b'\x00')
+    buffer[offset + 18:offset + 82] = name_field
+    # MeasConfigType (Pack=1)：start/stop/积分/延时/平均 + 触发与暗场校正字段
+    struct.pack_into('<HHfII', buffer, offset + 83, 0, count - 1, integration_ms,
+                     int(integration_delay_ticks) & 0xFFFFFFFF, max(1, int(averages)))
+    struct.pack_into('<BBHBBBBB', buffer, offset + 99, 0, 100, 0, 0, 1,
+                     trigger_mode & 0xFF, trigger_source & 0xFF, trigger_source_type & 0xFF)
+    struct.pack_into('<HIIfH', buffer, offset + 108, 0, 0, 0, 0.0, 0)
+    for part, values in enumerate((wavelengths, scope, dark_values, reference_values)):
+        struct.pack_into(f'<{count}f', buffer, offset + 322 + part * count * 4,
+                         *[float(v) for v in values])
+    return bytes(buffer)
 
 
 def decode(data):

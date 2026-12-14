@@ -101,21 +101,111 @@ export function energyAvgCountChange(): number | undefined {
   return count
 }
 
-// 显示位数持久化（有效数字位数 3 / 4 / 5）
-const DIGITS_KEY = 'simlibs.energymeter.digits.v1'
-function loadDisplayDigits(): 3 | 4 | 5 {
-  try {
-    const raw = localStorage.getItem(DIGITS_KEY)
-    const n = Number(raw)
-    if (n === 3 || n === 4 || n === 5) return n
-  } catch { /* ignore */ }
-  return 4
-}
+// ---- 能量计草稿参数持久化 ----
+const ENERGY_DRAFT_STORAGE_KEY = 'simlibs.energymeter.draft.v1'
+const LEGACY_DIGITS_KEY = 'simlibs.energymeter.digits.v1'
+
 export function persistDisplayDigits(digits: 3 | 4 | 5) {
-  try { localStorage.setItem(DIGITS_KEY, String(digits)) } catch { /* ignore */ }
+  try { localStorage.setItem(LEGACY_DIGITS_KEY, String(digits)) } catch { /* ignore */ }
 }
-energyState.displayDigits = loadDisplayDigits()
-energyDraft.resolution = ({ 3: 1, 4: 2, 5: 3 } as Record<3 | 4 | 5, 1 | 2 | 3>)[energyState.displayDigits] ?? 2
+
+interface EnergyDraftSnapshot {
+  wavelength: string
+  wavelengthMode: 'preset' | 'edit'
+  range: string
+  threshold: string
+  durationSeconds: string
+  avgCount: string
+  resolution: 1 | 2 | 3
+  sensorKey: string | undefined
+  hasSaved: boolean
+}
+
+function loadEnergyDraftSnapshot(): EnergyDraftSnapshot | null {
+  try {
+    const raw = localStorage.getItem(ENERGY_DRAFT_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<EnergyDraftSnapshot>
+      return {
+        wavelength: typeof parsed.wavelength === 'string' ? parsed.wavelength : '',
+        wavelengthMode: parsed.wavelengthMode === 'edit' ? 'edit' : 'preset',
+        range: typeof parsed.range === 'string' ? parsed.range : 'auto',
+        threshold: typeof parsed.threshold === 'string' ? parsed.threshold : '',
+        durationSeconds: typeof parsed.durationSeconds === 'string' ? parsed.durationSeconds : '',
+        avgCount: typeof parsed.avgCount === 'string' ? parsed.avgCount : '',
+        resolution: (parsed.resolution === 1 || parsed.resolution === 2 || parsed.resolution === 3) ? parsed.resolution : 2,
+        sensorKey: typeof parsed.sensorKey === 'string' ? parsed.sensorKey : undefined,
+        hasSaved: typeof parsed.hasSaved === 'boolean' ? parsed.hasSaved : false,
+      }
+    }
+    // 迁移旧键 digits -> resolution
+    try {
+      const legacyRaw = localStorage.getItem(LEGACY_DIGITS_KEY)
+      if (legacyRaw != null) {
+        const n = Number(legacyRaw)
+        if (n === 3 || n === 4 || n === 5) {
+          const resolution = ({ 3: 1, 4: 2, 5: 3 } as Record<3 | 4 | 5, 1 | 2 | 3>)[n] ?? 2
+          return {
+            wavelength: '', wavelengthMode: 'preset', range: 'auto', threshold: '',
+            durationSeconds: '', avgCount: '', resolution, sensorKey: undefined, hasSaved: false,
+          }
+        }
+      }
+    } catch { /* ignore */ }
+    return null
+  } catch { /* ignore */ }
+  return null
+}
+
+// 同一探头身份跨挂载保留（声明在加载之前）
+let lastSensorKey: string | undefined
+export function getEnergySensorKey(): string | undefined { return lastSensorKey }
+export function setEnergySensorKey(key: string) { lastSensorKey = key; saveEnergyDraftSnapshot() }
+
+// 自定义波长编辑模式同样跨挂载保留（声明在加载之前）
+let energyWavelengthMode: 'preset' | 'edit' = 'preset'
+export function getEnergyWavelengthMode(): 'preset' | 'edit' { return energyWavelengthMode }
+export function setEnergyWavelengthMode(mode: 'preset' | 'edit') { energyWavelengthMode = mode; saveEnergyDraftSnapshot() }
+
+let hasSavedDraft = false
+
+function saveEnergyDraftSnapshot() {
+  hasSavedDraft = true
+  try {
+    const snapshot: EnergyDraftSnapshot = {
+      wavelength: energyDraft.wavelength,
+      wavelengthMode: energyWavelengthMode,
+      range: energyDraft.range,
+      threshold: energyDraft.threshold,
+      durationSeconds: energyDraft.durationSeconds,
+      avgCount: energyDraft.avgCount,
+      resolution: energyDraft.resolution,
+      sensorKey: lastSensorKey,
+      hasSaved: hasSavedDraft,
+    }
+    localStorage.setItem(ENERGY_DRAFT_STORAGE_KEY, JSON.stringify(snapshot))
+  } catch { /* ignore */ }
+}
+
+// 启动时从 localStorage 安全加载并逐字段校验，损坏或无权限时安全回退默认值
+const loaded = loadEnergyDraftSnapshot()
+if (loaded) {
+  energyDraft.wavelength = loaded.wavelength
+  energyDraft.range = loaded.range
+  energyDraft.threshold = loaded.threshold
+  energyDraft.durationSeconds = loaded.durationSeconds
+  energyDraft.avgCount = loaded.avgCount
+  energyDraft.resolution = loaded.resolution
+  energyWavelengthMode = loaded.wavelengthMode
+  lastSensorKey = loaded.sensorKey
+  hasSavedDraft = loaded.hasSaved
+  energyState.displayDigits = ({ 1: 3, 2: 4, 3: 5 } as Record<1 | 2 | 3, 3 | 4 | 5>)[loaded.resolution] ?? 4
+}
+
+export function hasSavedEnergyDraft(): boolean { return hasSavedDraft }
+
+// 自动持久化：energyDraft 任一字段、energyWavelengthMode 或 sensorKey 变化时写入 localStorage
+watch(energyDraft, () => { saveEnergyDraftSnapshot() })
 
 function applyStatus(status: EnergyMeterStatus | null | undefined) {
   if (!status || typeof status !== 'object') return
@@ -168,16 +258,6 @@ export function formatEnergyTick(value: number): string {
   if (abs >= 0.001) return value.toFixed(4)
   return value.toExponential(1)
 }
-
-// 同一探头身份跨挂载保留：避免组件重建时 watch immediate 重置共享草稿。
-let lastSensorKey: string | undefined
-export function getEnergySensorKey(): string | undefined { return lastSensorKey }
-export function setEnergySensorKey(key: string) { lastSensorKey = key }
-
-// 自定义波长编辑模式同样跨挂载保留（同一探头）。
-let energyWavelengthMode: 'preset' | 'edit' = 'preset'
-export function getEnergyWavelengthMode(): 'preset' | 'edit' { return energyWavelengthMode }
-export function setEnergyWavelengthMode(mode: 'preset' | 'edit') { energyWavelengthMode = mode }
 
 const RESOLUTION_DIGITS: Record<1 | 2 | 3, 3 | 4 | 5> = { 1: 3, 2: 4, 3: 5 }
 export function digitsForResolution(resolution: 1 | 2 | 3): 3 | 4 | 5 {
