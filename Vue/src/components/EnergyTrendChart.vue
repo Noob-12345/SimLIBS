@@ -70,8 +70,11 @@ function getChartGeometry(): ChartGeometry | null {
     .sort((a, b) => a.seconds - b.seconds)
     .slice(-MAX_POINTS) as ChartPoint[]
   const values = points.map(point => point.value)
-  const fallbackScale = values.length ? Math.max(...values) : 1
-  const scale = niceScale(props.fullScale ?? fallbackScale)
+  // 自动量程下留出 20% 顶部余量，避免最高脉冲与顶部圆点/选中光晕贴边被裁。
+  const peak = values.length ? Math.max(...values) : 0
+  const scale = props.fullScale != null
+    ? niceScale(props.fullScale)
+    : niceAutoCeiling(peak > 0 ? peak * 1.2 : 1)
   const firstTs = points.length ? points[0].seconds : 0
   const lastTs = points.length ? points[points.length - 1].seconds : 1
   const fullT0 = lastTs > firstTs ? firstTs : lastTs - 1
@@ -269,6 +272,17 @@ function formatSubSecondTimestamp(ts: number): string {
 function niceScale(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 1
   return value
+}
+
+// 自动量程：把带顶部余量的目标值向上取整到适合 4 等分网格的整洁刻度。
+function niceAutoCeiling(target: number): number {
+  if (!Number.isFinite(target) || target <= 0) return 1
+  const exp = Math.floor(Math.log10(target))
+  const base = 10 ** exp
+  const norm = target / base
+  const steps = [1, 1.2, 1.6, 2, 2.4, 3, 4, 5, 6, 8, 10]
+  const step = steps.find(s => s >= norm - 1e-12) ?? 10
+  return step * base
 }
 
 interface ThemeColors { accent: string; accentText: string; text: string; muted: string; panel: string; border: string }
