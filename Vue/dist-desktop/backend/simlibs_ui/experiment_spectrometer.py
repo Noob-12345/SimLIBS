@@ -629,6 +629,19 @@ def _supports_single_scan_trigger(client):
     return 'single_scan_trigger' in params
 
 
+def _supports_continuous_stream(client):
+    """True when client.start_scan declares the continuous_stream keyword.
+
+    Capability is detected from the signature so custom test stubs that only
+    accept **kwargs are not forced to accept the new keyword.
+    """
+    try:
+        params = inspect.signature(client.start_scan).parameters
+    except (TypeError, ValueError):
+        return False
+    return 'continuous_stream' in params
+
+
 _AVS84_EXTRA_PARAMS = None
 
 
@@ -828,13 +841,15 @@ class SpectrometerSessionClient:
 
     def start_scan(self, integration_time_ms=1.05, averages=1, trigger_mode='software',
                    trigger_edge='rising', delay_us=0.0, timeout_ms=15000,
-                   single_scan_trigger=False):
+                   single_scan_trigger=False, continuous_stream=False):
         args = {
             'integration_time_ms': integration_time_ms, 'averages': averages,
             'trigger_mode': trigger_mode, 'trigger_edge': trigger_edge, 'delay_us': delay_us,
         }
         if single_scan_trigger:
             args['single_scan_trigger'] = True
+        if continuous_stream:
+            args['continuous_stream'] = True
         data = self._request('start_scan', args)
         # keep the bridge native ACK (armed) and the real nested
         # applied_settings (including SDK echo delay_ticks); never
@@ -946,9 +961,10 @@ class MockSpectrometerClient:
 
     def start_scan(self, integration_time_ms=1.05, averages=1, trigger_mode='software',
                    trigger_edge='rising', delay_us=0.0, timeout_ms=15000,
-                   single_scan_trigger=False):
+                   single_scan_trigger=False, continuous_stream=False):
         self._started = True
         self._stopped = False
+        self._continuous = bool(continuous_stream)
         delay_ticks = math.floor(delay_us * 48 + 0.5)
         self._integration_ms = integration_time_ms
         period_ms = integration_time_ms + delay_ticks / 48000.0
@@ -963,7 +979,12 @@ class MockSpectrometerClient:
     def poll_scan(self):
         if not self._started or self._stopped or time.monotonic() < self._ready_at:
             return {'ready': False}
-        self._ready_at = math.inf  # 单帧完成，等待 rearm
+        if self._continuous:
+            # continuous stream: re-arm the next shot after one period so a
+            # single armed measure keeps yielding successive laser pulses.
+            self._ready_at = time.monotonic() + self._integration_ms / 1000.0
+        else:
+            self._ready_at = math.inf  # single frame done, wait for rearm
         self._frames += 1
         self._timestamp_label = (self._timestamp_label + self._period_ticks) & 0xffffffff
         peak = 100.0 * self._integration_ms
@@ -1288,10 +1309,12 @@ class SpectrometerManager:
         acc_count = 0
         last_timestamp_label_seen = None
         client_supports_ss = _supports_single_scan_trigger(client)
+        client_supports_cs = _supports_continuous_stream(client)
         hw_per_shot = run.hw_per_shot_averaging
+        is_continuous_stream = False
         # 重复 timestamp_label 防重只在 SS 回退路径启用：旧款/不支持 SS 的客户端
         # （如 _HardwareShotClient）timestamp_label 不随子发递增，不能误伤。
-        dedup_labels = hw_per_shot and client_supports_ss
+        dedup_labels = False  # recomputed after start_scan (needs continuous_stream)
         try:
             with _sdk_lock():
                 start_kwargs = dict(
@@ -1300,12 +1323,16 @@ class SpectrometerManager:
                     trigger_edge=run.submitted_settings['trigger_edge'],
                     delay_us=run.submitted_settings['delay_us'])
                 if run.trigger_mode == 'hardware':
-                    if client_supports_ss:
-                        # EVO 原生 SS_TRIGGER_MODE：让硬件等待 N 个独立外触发上升沿并片上平均。
-                        start_kwargs['averages'] = run.averages_target
+                    if hw_per_shot:
+                        start_kwargs['averages'] = 1
+                        if client_supports_ss:
+                            start_kwargs['single_scan_trigger'] = True
+                        if client_supports_cs and run.interval_ms <= 0:
+                            start_kwargs['continuous_stream'] = True
+                    elif client_supports_ss:
+                        start_kwargs['averages'] = 1
                         start_kwargs['single_scan_trigger'] = True
                     else:
-                        # 旧客户端不支持 single_scan_trigger：退回按发累加，averages=1。
                         start_kwargs['averages'] = 1
                 else:
                     start_kwargs['averages'] = run.submitted_settings['averages']
@@ -1313,36 +1340,30 @@ class SpectrometerManager:
                 frame_start = time.monotonic()
                 data = client.start_scan(**start_kwargs)
             applied = _extract_applied_settings(data)
-            if run.trigger_mode == 'hardware' and client_supports_ss:
-                sdk_trigger_mode = data.get('sdk_trigger_mode')
+            is_continuous_stream = data.get('continuous_stream') is True
+            sdk_trigger_mode = data.get('sdk_trigger_mode')
+            if run.trigger_mode == 'hardware' and hw_per_shot:
+                # hardware external trigger with averages > 1: always average in
+                # software per laser pulse. The SDK must never receive averages=N.
+                if applied is not None:
+                    applied['averaging_mode'] = 'per-trigger-shot'
+                    applied['averages'] = run.averages_target
+                    if sdk_trigger_mode is not None:
+                        applied['sdk_trigger_mode'] = sdk_trigger_mode
+            elif run.trigger_mode == 'hardware' and client_supports_ss:
+                # averages == 1: hardware-native single scan per trigger.
                 applied_averages = (applied or {}).get('averages')
                 ss_fallback = bool(data.get('ss_trigger_fallback'))
                 if not ss_fallback and sdk_trigger_mode == 2 \
                         and applied_averages == run.averages_target:
-                    # 硬件单扫逐发平均：单次 poll_scan 就绪即代表已完成 N 发独立脉冲平均。
-                    hw_per_shot = False
                     if applied is not None:
                         applied['averaging_mode'] = 'hardware-ss-trigger'
                         applied['sdk_trigger_mode'] = 2
                 else:
-                    # 回退（HW_TRIGGER_MODE 或旧固件拒绝 SS 模式）：按发累加平均。
                     hw_per_shot = True
                     if applied is not None:
                         applied['averaging_mode'] = 'per-trigger-shot'
                         applied['sdk_trigger_mode'] = sdk_trigger_mode
-                    # 首轮传入了 averages>1 但 SDK 未接受为 1：立即以 averages=1 重武装。
-                    if run.averages_target > 1 and applied_averages != 1:
-                        with _sdk_lock():
-                            if run.stop_event.is_set() or self.run is not run:
-                                return
-                            rearm_kwargs = self._rearm_kwargs(run, client_supports_ss, True)
-                            frame_start = time.monotonic()
-                            rearm_data = client.start_scan(**rearm_kwargs)
-                        rearm_applied = _extract_applied_settings(rearm_data)
-                        if rearm_applied is not None:
-                            applied = rearm_applied
-                            applied['averaging_mode'] = 'per-trigger-shot'
-                            applied['sdk_trigger_mode'] = rearm_data.get('sdk_trigger_mode')
             elif run.trigger_mode == 'hardware':
                 if applied is not None:
                     applied['averaging_mode'] = 'per-trigger-shot'
@@ -1350,6 +1371,9 @@ class SpectrometerManager:
             else:
                 if applied is not None:
                     applied['averaging_mode'] = 'hardware-internal'
+            # duplicate timestamp_label protection applies to both the continuous
+            # stream path and the per-trigger-shot fallback path.
+            dedup_labels = (hw_per_shot or is_continuous_stream) and client_supports_ss
             with self._lock:
                 if self.run is not run or run.stop_event.is_set():
                     return
@@ -1420,6 +1444,9 @@ class SpectrometerManager:
                         run.averages_progress = acc_count
                     self._broadcast()
                     if acc_count < run.averages_target:
+                        if is_continuous_stream:
+                            # continuous stream: no re-arm between shots; keep polling.
+                            continue
                         # 子发之间：立即重新武装等待下一发激光，绝不 sleep(interval_ms)。
                         if run.stop_event.is_set() or self.run is not run:
                             break
@@ -1464,7 +1491,7 @@ class SpectrometerManager:
                 # 不会在新 run 启动后继续 rearm（ghost armed）。
                 if run.stop_event.is_set() or self.run is not run:
                     break
-                if run.mode in ('continuous', 'libs', 'time-series'):
+                if not is_continuous_stream and run.mode in ('continuous', 'libs', 'time-series'):
                     # rearm must complete inside _sdk_lock with an
                     # ownership re-check under the lock: calling start_scan
                     # outside the lock let a stale run fire a ghost rearm
@@ -1596,6 +1623,35 @@ class SpectrometerManager:
             run.armed_event.set()
         if not run.cleanup_event.wait(timeout=SPECTROMETER_RUN_CLEANUP_TIMEOUT_S):
             self._broadcast()
+        return self.status()
+
+    def clear_preview(self):
+        """清除当前预览光谱与缓存帧。
+
+        保留连接状态、已采集暗谱与用户参数设置；采集中拒绝清除，
+        避免与采集线程竞争预览帧与计数状态。
+        """
+        if self.acquiring or (self.run is not None and not self.run.cleanup_event.is_set()):
+            raise SpectrometerError('正在采集中，请先停止采集再清除光谱')
+        with self._lock:
+            self.intensities = []
+            self._latest_frame = None
+            self._preview_frames = []
+            self.frames_acquired = 0
+            self.peak_intensity = None
+            self.peak_wavelength_nm = None
+            self.saturated = False
+            self.last_acquired_at = None
+            self.last_error = None
+            run = self.run
+            if run is not None:
+                # 已结束的旧 run 一并清空，避免残留计数与最近帧被后续读取。
+                run.frames_acquired = 0
+                run.latest_frame = None
+                run.last_acquired_at = None
+                run.last_error = None
+                run.stop_error = None
+        self._broadcast()
         return self.status()
 
     def wait_armed(self, timeout=5.0):
@@ -1819,6 +1875,10 @@ class SpectrometerManager:
 
     def read_latest(self):
         """返回最近一次采集的原始帧（无需等待新帧）；无帧返回 None。"""
+        # 清除光谱后 _latest_frame 为 None：不得再从底层桥接的 LastScopeData
+        # 把已清除的旧帧重新读出来。
+        if self._latest_frame is None:
+            return None
         client = self._client
         if client is None or not self.connected:
             return None
