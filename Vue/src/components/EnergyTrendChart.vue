@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { formatEnergyTick } from '../lib/experimentEnergy'
+import { frameGroupColor } from '../lib/spectrumBrowser'
 
 export type EnergyTrendTimestamp = number | string
 
@@ -325,6 +326,11 @@ function withAlpha(color: string, alpha: number): string {
     const blue = parseInt(expanded.slice(4, 6), 16)
     if ([red, green, blue].every(Number.isFinite)) return `rgba(${red}, ${green}, ${blue}, ${alpha})`
   }
+  const hslMatch = /^hsl\(\s*([-\d.]+)\s+([-\d.]+)%\s+([-\d.]+)%\s*\)$/.exec(hex)
+  if (hslMatch) {
+    const h = hslMatch[1]!, s = hslMatch[2]!, l = hslMatch[3]!
+    return `hsl(${h} ${s}% ${l}% / ${alpha})`
+  }
   return color
 }
 
@@ -370,6 +376,7 @@ function draw() {
   const { t0, t1, v0, v1 } = visibleWindow(geo)
   const scales = plotScales(geo)
   const colors = themeColors()
+  const isDark = document.documentElement.getAttribute('data-theme') === 'dark'
 
   // fixed axes are always visible
   ctx.font = '11px sans-serif'
@@ -441,16 +448,24 @@ function draw() {
     return
   }
 
-  const pointColor = (point: { phase?: string }) => point.phase === 'pre_roll' ? '#d4a017' : point.phase === 'stage_moving' ? '#3b82f6' : '#3fbf7f'
+  const pointColor = (point: ChartPoint) => {
+    if (point.source.one_click === true && !point.source.no_pulse && typeof point.source.spec_frame_index === 'number' && point.source.spec_frame_index >= 1) {
+      return frameGroupColor(point.source.spec_frame_index, isDark)
+    }
+    return point.phase === 'pre_roll' ? '#d4a017' : point.phase === 'stage_moving' ? '#3b82f6' : '#3fbf7f'
+  }
   const selectedShot = props.selectedShotIndex != null
     ? points.find(point => point.source.index === props.selectedShotIndex) ?? null
     : null
+  const selectedShotColor = selectedShot != null && selectedShot.source.one_click === true && !selectedShot.source.no_pulse && typeof selectedShot.source.spec_frame_index === 'number' && selectedShot.source.spec_frame_index >= 1
+    ? frameGroupColor(selectedShot.source.spec_frame_index, isDark)
+    : colors.accent
   const selectedVisible = selectedShot != null && selectedShot.seconds >= t0 && selectedShot.seconds <= t1
   if (selectedVisible) {
     // 选中脉冲：贯通绘图区高度的淡琥珀垂直定位参考线。
     const sx = scales.xAt(selectedShot.seconds)
     ctx.save()
-    ctx.strokeStyle = withAlpha(colors.accent, 0.35)
+    ctx.strokeStyle = withAlpha(selectedShotColor, 0.35)
     ctx.lineWidth = 1
     ctx.setLineDash([4, 4])
     ctx.beginPath(); ctx.moveTo(sx, padTop); ctx.lineTo(sx, padTop + plotH); ctx.stroke()
@@ -479,16 +494,30 @@ function draw() {
       ctx.beginPath(); ctx.arc(x, scales.yAt(point.value), 2.4, 0, Math.PI * 2); ctx.fill()
     }
   })
+  // 连续脉冲连接折线：同一一键采集组用组色轻柔连线，跨组用淡中性过渡线体现脉冲组边界。
+  for (let i = 1; i < points.length; i++) {
+    const prev = points[i - 1], curr = points[i]
+    if (prev.seconds < t0 || prev.seconds > t1 || curr.seconds < t0 || curr.seconds > t1) continue
+    const sameGroup = prev.source.one_click === true && curr.source.one_click === true && !prev.source.no_pulse && !curr.source.no_pulse
+      && typeof prev.source.spec_frame_index === 'number' && typeof curr.source.spec_frame_index === 'number'
+      && prev.source.spec_frame_index >= 1 && curr.source.spec_frame_index >= 1
+      && prev.source.spec_frame_index === curr.source.spec_frame_index
+    ctx.strokeStyle = sameGroup
+      ? withAlpha(frameGroupColor(curr.source.spec_frame_index as number, isDark), 0.38)
+      : withAlpha(colors.muted, 0.22)
+    ctx.lineWidth = 1.2
+    ctx.beginPath(); ctx.moveTo(scales.xAt(prev.seconds), scales.yAt(prev.value)); ctx.lineTo(scales.xAt(curr.seconds), scales.yAt(curr.value)); ctx.stroke()
+  }
   if (selectedVisible) {
     // 选中脉冲：竖线加粗至 3px 并采用醒目高亮色，顶端双层高亮圆点（外光晕 + 主圆点 + 内白描边）。
     const sx = scales.xAt(selectedShot.seconds)
     const sy = scales.yAt(selectedShot.value)
-    ctx.strokeStyle = colors.accent
+    ctx.strokeStyle = selectedShotColor
     ctx.lineWidth = 3
     ctx.beginPath(); ctx.moveTo(sx, scales.yAt(0)); ctx.lineTo(sx, sy); ctx.stroke()
-    ctx.fillStyle = withAlpha(colors.accent, 0.22)
+    ctx.fillStyle = withAlpha(selectedShotColor, 0.22)
     ctx.beginPath(); ctx.arc(sx, sy, 9, 0, Math.PI * 2); ctx.fill()
-    ctx.fillStyle = colors.accent
+    ctx.fillStyle = selectedShotColor
     ctx.beginPath(); ctx.arc(sx, sy, 4.6, 0, Math.PI * 2); ctx.fill()
     ctx.strokeStyle = 'rgba(255,255,255,.92)'
     ctx.lineWidth = 1.6
@@ -500,12 +529,15 @@ function draw() {
     // 悬停脉冲：柔和聚焦圆环 + 紧凑不越界浮标。
     const hx = scales.xAt(hoveredPoint.seconds)
     const hy = scales.yAt(hoveredPoint.value)
-    ctx.strokeStyle = withAlpha(colors.accent, 0.2)
+    const hoveredColor = hoveredPoint.source.one_click === true && !hoveredPoint.source.no_pulse && typeof hoveredPoint.source.spec_frame_index === 'number' && hoveredPoint.source.spec_frame_index >= 1
+      ? frameGroupColor(hoveredPoint.source.spec_frame_index, isDark)
+      : colors.accent
+    ctx.strokeStyle = withAlpha(hoveredColor, 0.2)
     ctx.lineWidth = 1.5
     ctx.beginPath(); ctx.arc(hx, hy, 11, 0, Math.PI * 2); ctx.stroke()
-    ctx.strokeStyle = withAlpha(colors.accent, 0.6)
+    ctx.strokeStyle = withAlpha(hoveredColor, 0.6)
     ctx.beginPath(); ctx.arc(hx, hy, 7.5, 0, Math.PI * 2); ctx.stroke()
-    drawHoverTooltip(ctx, geo, scales, hoveredPoint, colors)
+    drawHoverTooltip(ctx, geo, scales, hoveredPoint, colors, isDark)
   }
   ctx.restore()
 }
@@ -516,6 +548,7 @@ function drawHoverTooltip(
   scales: ReturnType<typeof plotScales>,
   point: ChartPoint,
   colors: ThemeColors,
+  isDark: boolean,
 ) {
   const lines: Array<{ text: string; color: string }> = [
     { text: `#${point.source.index} · ${formatEnergyTick(point.value)} ${props.unitLabel}`, color: colors.text },
@@ -524,6 +557,10 @@ function drawHoverTooltip(
   const stageY = point.source.stage_y ?? null
   if (stageX != null && stageY != null && Number.isFinite(stageX) && Number.isFinite(stageY)) {
     lines.push({ text: `位置 (${formatStageValue(stageX)}, ${formatStageValue(stageY)})`, color: colors.muted })
+  }
+  const specFrameIndex = point.source.spec_frame_index
+  if (point.source.one_click === true && !point.source.no_pulse && typeof specFrameIndex === 'number' && specFrameIndex >= 1) {
+    lines.push({ text: `对应光谱 帧 #${specFrameIndex}`, color: frameGroupColor(specFrameIndex, isDark) })
   }
   lines.push({ text: '点击高亮光谱与位置', color: colors.accentText })
   const lineHeight = 15

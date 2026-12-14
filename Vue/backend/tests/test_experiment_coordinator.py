@@ -41,6 +41,8 @@ class FakeStage:
         self.op_seq = 0
         self.home_calls = []
         self.stopped = False
+        self.stop_seq = None
+        self.home_seq = None
         self.x_pos = 0.0
         self.y_pos = 0.0
         self.x_state = 0
@@ -62,6 +64,7 @@ class FakeStage:
     def home(self, axis):
         self.op_seq += 1
         self.home_calls.append(axis)
+        self.home_seq = self.op_seq
 
     def stop(self):
         self.op_seq += 1
@@ -69,6 +72,7 @@ class FakeStage:
         self.stopped = True
         self.x_state = 0
         self.y_state = 0
+        self.stop_seq = self.op_seq
 
     def read_status(self):
         return {'initialized': True, 'script_running': self.running, 'script_paused': self.paused,
@@ -479,16 +483,61 @@ class FirstFrameTests(unittest.TestCase):
         self.assertEqual(self.coord.status()['phase'], 'waiting_spectrum')
         self.coord.stop()
 
-    def test_requested_frame_count_stops_spectrometer_only(self):
+    def test_requested_frame_count_completes_stops_all_and_homes(self):
         self.spec.frame_limit = 2
         self.coord.start('G,1,0,1', spec_params={'frame_count': 2})
         self.spec.emit_frame()
         self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
-        self.spec.emit_frame()
-        self.assertTrue(_wait_for(lambda: self.spec.stopped))
         self.assertTrue(self.stage.running)
         self.assertFalse(self.energy.paused)
-        self.coord.stop()
+        self.spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'completed'))
+        status = self.coord.status()
+        self.assertFalse(status['active'])
+        self.assertTrue(self.spec.stopped)
+        self.assertTrue(self.energy.paused)
+        self.assertTrue(self.stage.stopped)
+        self.assertFalse(self.stage.running)
+        self.assertEqual(self.stage.home_calls, ['both'])
+        self.assertLess(self.stage.stop_seq, self.stage.home_seq)
+        self.assertEqual(status['spec_frames_delta'], 2)
+
+    def test_requested_frame_count_home_failure_still_completes(self):
+        class BrokenHomeStage(FakeStage):
+            def home(self, axis):
+                raise RuntimeError('home boom')
+        stage = BrokenHomeStage()
+        coord, _stage, spec, energy, watch = make_coord(stage=stage)
+        spec.frame_limit = 2
+        coord.start('G,1,0,1', spec_params={'frame_count': 2})
+        spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
+        spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'completed'))
+        status = coord.status()
+        self.assertFalse(status['active'])
+        self.assertTrue(spec.stopped)
+        self.assertTrue(energy.paused)
+        self.assertTrue(stage.stopped)
+        self.assertIn('双轴归零失败', status['message'])
+
+    def test_run_id_mismatch_does_not_complete(self):
+        spec = ModernSpec()
+        coord, stage, _spec, energy, watch = make_coord(spec=spec)
+        coord.start('G,1,0,1', spec_params={'frame_count': 3})
+        spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
+        spec.run_id = 'run-9'
+        spec.frames = 99
+        time.sleep(0.3)
+        status = coord.status()
+        self.assertEqual(status['phase'], 'running')
+        self.assertTrue(status['active'])
+        self.assertFalse(stage.stopped)
+        self.assertEqual(stage.home_calls, [])
+        self.assertFalse(spec.stopped)
+        self.assertFalse(energy.paused)
+        coord.stop()
 
 
     def test_energy_params_with_duration_s_runs_through(self):
@@ -629,6 +678,81 @@ class RecordingClient(em.MockEnergyMeterClient):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self.calls = []
+
+
+class _DictSpec:
+    """Minimal spectrometer stub whose status() returns a fixed dict."""
+
+    def __init__(self, status):
+        self._status = dict(status)
+
+    def status(self):
+        return dict(self._status)
+
+
+class ShotMetaAveragingTests(unittest.TestCase):
+    """averages_target > 1 时每 N 发平均 1 帧，脉冲应归属对应光谱帧。"""
+
+    def _make(self, status, requested_frames=0):
+        coord = ExperimentCoordinator(
+            stage_manager=FakeStage(), spectrometer_manager=_DictSpec(status),
+            energymeter_manager=FakeEnergy(), watch_manager=FakeWatch())
+        coord._use_spec = True
+        coord._base_spec = 0
+        coord._requested_spec_frames = requested_frames
+        return coord
+
+    def test_avg_target_one_keeps_legacy_behavior(self):
+        coord = self._make({'frames_acquired': 3, 'measuring': True})
+        self.assertEqual(coord._shot_meta()['spec_frame_index'], 3)
+
+    def test_first_frame_just_completed_is_frame_1(self):
+        coord = self._make({'frames_acquired': 1, 'averages_target': 10,
+                            'averages_progress': 0, 'acquiring': True,
+                            'last_acquired_at': time.time()})
+        self.assertEqual(coord._shot_meta()['spec_frame_index'], 1)
+
+    def test_accumulating_next_frame_is_frames_plus_1(self):
+        for progress in range(1, 10):
+            coord = self._make({'frames_acquired': 1, 'averages_target': 10,
+                                'averages_progress': progress, 'acquiring': True})
+            self.assertEqual(coord._shot_meta()['spec_frame_index'], 2,
+                             msg='progress=%d' % progress)
+
+    def test_second_frame_just_completed_stays_frame_2(self):
+        coord = self._make({'frames_acquired': 2, 'averages_target': 10,
+                            'averages_progress': 0, 'acquiring': True,
+                            'last_acquired_at': time.time()})
+        self.assertEqual(coord._shot_meta()['spec_frame_index'], 2)
+
+    def test_third_group_first_shot_after_gap_is_frame_3(self):
+        coord = self._make({'frames_acquired': 2, 'averages_target': 10,
+                            'averages_progress': 0, 'acquiring': True,
+                            'last_acquired_at': time.time() - 0.08})
+        self.assertEqual(coord._shot_meta()['spec_frame_index'], 3)
+
+    def test_stopped_after_frame_keeps_frame(self):
+        coord = self._make({'frames_acquired': 2, 'averages_target': 10,
+                            'averages_progress': 0, 'acquiring': False})
+        self.assertEqual(coord._shot_meta()['spec_frame_index'], 2)
+
+    def test_clamp_to_requested_frames(self):
+        coord = self._make({'frames_acquired': 2, 'averages_target': 10,
+                            'averages_progress': 0, 'acquiring': True,
+                            'last_acquired_at': time.time() - 0.08},
+                           requested_frames=2)
+        self.assertEqual(coord._shot_meta()['spec_frame_index'], 2)
+
+    def test_status_exception_falls_back_to_zero(self):
+        class BoomSpec:
+            def status(self):
+                raise RuntimeError('boom')
+        coord = ExperimentCoordinator(
+            stage_manager=FakeStage(), spectrometer_manager=BoomSpec(),
+            energymeter_manager=FakeEnergy(), watch_manager=FakeWatch())
+        coord._use_spec = True
+        coord._base_spec = 0
+        self.assertEqual(coord._shot_meta()['spec_frame_index'], 0)
 
     def request(self, cmd, args=None, timeout=None):
         self.calls.append((cmd, args))

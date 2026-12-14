@@ -855,6 +855,26 @@ class SpectrometerAcquireHttpTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 400)
 
 
+    def test_preview_frames_route_returns_json(self):
+        dark_frame = [100.0] * 16
+        frames = [[float(pixel) for pixel in range(16)] for _ in range(3)]
+        self.client = _ScriptedClient(frames=[dark_frame] + frames, num_pixels=16)
+        self.addCleanup(self.mgr.stop)
+        self.mgr.capture_dark()
+        self.mgr.start_measure(mode='continuous', interval_ms=0)
+        deadline = time.monotonic() + 5
+        while self.mgr.status()['frames_acquired'] < len(frames) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.mgr.stop()
+        status, body = self.request('GET', '/api/experiment/spectrometer/preview-frames')
+        self.assertEqual(status, 200)
+        self.assertEqual(body['total'], len(frames))
+        for frame in body['frames']:
+            self.assertIsInstance(frame['intensities'], list)
+            self.assertIn('index', frame)
+            self.assertIn('acquired_at', frame)
+            self.assertIn('timestamp_label', frame)
+
 class _ScriptedClient(MockSpectrometerClient):
     """可控帧序列的 Mock 客户端（饱和/自定义计数）。"""
 
@@ -1455,6 +1475,34 @@ class AcquisitionLifecycleTests(unittest.TestCase):
         self.assertEqual(stale['run_id'], cur)
         self.assertEqual(stale['frames'], [])
         self.assertEqual(stale['total'], 0)
+
+    def test_preview_frames_payload_is_json_serializable_with_dark(self):
+        """preview_frames 只返回 JSON 可序列化字段，含暗谱帧也不泄漏 array('d')。"""
+        dark_frame = [100.0] * 16
+        signal_frame = [150.0] * 16
+        client = _ScriptedClient(frames=[dark_frame, signal_frame], num_pixels=16)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.capture_dark()
+        mgr.start_measure(mode='single', subtract_dark=True)
+        deadline = time.time() + 5
+        while time.time() < deadline and mgr.status()['frames_acquired'] < 1:
+            time.sleep(0.02)
+        cur = mgr.status()['run_id']
+        payload = mgr.preview_frames(run_id=cur, after=0, limit=32)
+        serialized = json.dumps(payload)
+        self.assertIn('frames', payload)
+        frames = payload['frames']
+        self.assertEqual(len(frames), 1)
+        for frame in frames:
+            self.assertIsInstance(frame['index'], int)
+            self.assertIsInstance(frame['intensities'], list)
+            self.assertIn('acquired_at', frame)
+            self.assertIn('timestamp_label', frame)
+            for value in frame['intensities']:
+                self.assertIsInstance(value, float)
+        self.assertNotIn('raw_intensities', frames[0])
+        self.assertNotIn('dark_intensities', frames[0])
 
     def test_libs_capacity_rejected_before_start(self):
         mgr = SpectrometerManager(client_factory=lambda: _LifecycleClient())

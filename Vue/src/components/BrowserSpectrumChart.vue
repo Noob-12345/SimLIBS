@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, useId, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
 import { docColor, spectrumBrowser, toggleDocCurve, toggleDocumentVisible, toggleReferenceSpecies, type LoadedDocument, type ReferenceGroup, type ReferencePosition, type SplitMode } from '../lib/spectrumBrowser'
+import { frameGroupColor, frameIndexFromCurveLabel } from '../lib/spectrumBrowser'
 import { referenceGroupColor } from '../lib/spectrumBrowser'
 import { localPeakIndices, selectHoverNode } from '../lib/spectrumInteraction'
 const props=defineProps<{docs:LoadedDocument[];references:ReferenceGroup[];loadedReferences:ReferenceGroup[];pane?:'primary'|'secondary';splitMode?:SplitMode;syncAxis?:boolean;paneVisibleKeys?:string[]|null;paneHiddenCurves?:Record<string,string[]>|null}>()
@@ -11,6 +12,13 @@ const syncAxis=computed(()=>props.syncAxis??spectrumBrowser.splitSyncAxis)
 const paneDocs=computed(()=>props.docs.filter(d=>isDocVisible(d)))
 function isDocVisible(doc:LoadedDocument){return props.paneVisibleKeys?props.paneVisibleKeys.includes(doc.key):doc.visible}
 function getHiddenCurves(doc:LoadedDocument){return props.paneHiddenCurves?props.paneHiddenCurves[doc.key]??[]:doc.hiddenCurves}
+// Spectrometer "Frame N" curves share one group color across the energy monitor,
+// the spectrometer live region and this browser; everything else keeps docColor.
+function curveStrokeColor(doc:LoadedDocument,curveLabel:string,visibleIdx:number,visibleCount:number,isDark:boolean):string{
+  const frameNo=frameIndexFromCurveLabel(curveLabel)
+  if(frameNo!==null)return frameGroupColor(frameNo,isDark)
+  return docColor(doc.colorIndex,visibleIdx,visibleCount,isDark)
+}
 const view=defineModel<[number,number]|null>('view',{required:true})
 const canvas=ref<HTMLCanvasElement>(),overview=ref<HTMLCanvasElement>(),host=ref<HTMLElement>()
 const hover=ref<{docKey:string;index:number;curveId:string;snapped:boolean}|null>(null)
@@ -48,7 +56,7 @@ const drawnCurves=computed<DrawnCurve[]>(()=>drawnDocs.value.flatMap(doc=>{
     if(ys)return[{doc,id:'derived:'+result.curve+':'+mode,label:(doc.spectrum.curves.find(c=>c.id===result.curve)?.label??result.curve)+' · '+(mode==='background'?'背景':'扣背景'),ys,xs:doc.spectrum.xs,color:docColor(doc.colorIndex,0,1,dark.value)}]
   }
   const visible=doc.spectrum.curves.filter(c=>!getHiddenCurves(doc).includes(c.id))
-  return visible.map((curve,index)=>({doc,id:curve.id,label:curve.label,ys:curve.ys,xs:doc.spectrum.xs,color:docColor(doc.colorIndex,index,visible.length,dark.value)}))
+  return visible.map((curve,index)=>({doc,id:curve.id,label:curve.label,ys:curve.ys,xs:doc.spectrum.xs,color:curveStrokeColor(doc,curve.label,index,visible.length,dark.value)}))
 }))
 const overviewBands=[
   {name:'其他短波',from:1,to:10,color:'#64748b'},
@@ -279,7 +287,7 @@ const legendGroups=computed(()=>props.docs.map(doc=>{
     doc,
     visible:isDocVisible(doc),
     unitMismatch:isDocVisible(doc)&&doc.spectrum.unit!==primaryUnit.value,
-    curves:doc.spectrum.curves.map(c=>({id:c.id,label:c.label,hidden:hidden.includes(c.id),color:docColor(doc.colorIndex,Math.max(0,visible.findIndex(v=>v.id===c.id)),Math.max(1,visible.length),dark.value)})),
+    curves:doc.spectrum.curves.map(c=>({id:c.id,label:c.label,hidden:hidden.includes(c.id),color:curveStrokeColor(doc,c.label,Math.max(0,visible.findIndex(v=>v.id===c.id)),Math.max(1,visible.length),dark.value)})),
     derived,
     derivedLabel:derived?(doc.spectrum.curves.find(c=>c.id===result!.curve)?.label??result!.curve)+' · '+(mode==='background'?'背景':'扣背景'):''
   }

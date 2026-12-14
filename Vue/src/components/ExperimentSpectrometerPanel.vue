@@ -57,29 +57,32 @@
         <svg v-if="activePlot" class="spec-svg" :viewBox="'0 0 ' + SVG_WIDTH + ' ' + SVG_HEIGHT" preserveAspectRatio="xMidYMid meet" role="img" aria-label="实时光谱曲线">
           <defs v-if="highlightPlot">
             <linearGradient id="specHighlightArea" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.35" />
-              <stop offset="100%" stop-color="#f59e0b" stop-opacity="0.02" />
+              <stop offset="0%" :stop-color="highlightPlot.color" stop-opacity="0.35" />
+              <stop offset="100%" :stop-color="highlightPlot.color" stop-opacity="0.02" />
             </linearGradient>
           </defs>
           <line v-for="t in activePlot.yTicks" :key="'y' + t.y" class="spec-grid" :x1="PAD.left" :y1="t.py" :x2="SVG_WIDTH - PAD.right" :y2="t.py" />
           <line v-for="t in activePlot.xTicks" :key="'x' + t.x" class="spec-grid" :x1="t.px" :y1="PAD.top" :x2="t.px" :y2="SVG_HEIGHT - PAD.bottom" />
           <polyline v-if="activePlot.dimPolyline" class="spec-curve is-dimmed" :points="activePlot.dimPolyline" />
           <template v-if="highlightPlot">
-            <polygon class="spec-area-highlight" :points="activePlot.area" />
-            <polyline class="spec-curve-highlight" :points="activePlot.polyline" />
             <line class="spec-peak-line is-highlight" :x1="activePlot.peakPx" :y1="PAD.top" :x2="activePlot.peakPx" :y2="SVG_HEIGHT - PAD.bottom" />
             <circle class="spec-peak-dot is-highlight" :cx="activePlot.peakPx" :cy="activePlot.peakPy" r="3.5" />
             <text class="spec-peak-label is-highlight" :x="activePlot.peakPx + 8" :y="activePlot.peakPy" text-anchor="start" :font-size="tickFontSize">{{ activePlot.peakY.toFixed(0) }}</text>
+            <polygon class="spec-area-highlight" :points="activePlot.area" :style="{ fill: highlightPlot.color }" />
+            <polyline class="spec-curve-highlight" :points="activePlot.polyline" :style="{ stroke: highlightPlot.color }" />
+            <line class="spec-peak-line is-highlight" :x1="activePlot.peakPx" :y1="PAD.top" :x2="activePlot.peakPx" :y2="SVG_HEIGHT - PAD.bottom" :style="{ stroke: highlightPlot.color }" />
+            <circle class="spec-peak-dot is-highlight" :cx="activePlot.peakPx" :cy="activePlot.peakPy" r="3.5" :style="{ fill: highlightPlot.color }" />
+            <text class="spec-peak-label is-highlight" :x="activePlot.peakPx + 8" :y="activePlot.peakPy" text-anchor="start" :font-size="tickFontSize" :style="{ fill: highlightPlot.color }">{{ activePlot.peakY.toFixed(0) }}</text>
           </template>
           <template v-else>
             <template v-if="libsOverlayPlot">
-              <polyline v-for="o in libsOverlayPlot.overlayPolylines" :key="'ovl' + o.index" class="spec-curve-overlay" :stroke-opacity="o.opacity" :points="o.points" />
+              <polyline v-for="o in libsOverlayPlot.overlayPolylines" :key="'ovl' + o.index" class="spec-curve-overlay" :style="{ stroke: o.color, strokeWidth: 1.35, strokeOpacity: 0.78 }" :points="o.points" />
             </template>
-            <polygon v-else class="spec-area" :points="activePlot.area" />
-            <polyline class="spec-curve" :points="activePlot.polyline" />
-            <line class="spec-peak-line" :x1="activePlot.peakPx" :y1="PAD.top" :x2="activePlot.peakPx" :y2="SVG_HEIGHT - PAD.bottom" />
-            <circle class="spec-peak-dot" :cx="activePlot.peakPx" :cy="activePlot.peakPy" r="3" />
-            <text class="spec-peak-label" :x="activePlot.peakPx + 8" :y="activePlot.peakPy" text-anchor="start" :font-size="tickFontSize">{{ activePlot.peakY.toFixed(0) }}</text>
+            <polygon v-else class="spec-area" :points="activePlot.area" :style="{ fill: activePlot.mainColor, fillOpacity: activePlot.areaFillOpacity }" />
+            <polyline class="spec-curve" :points="activePlot.polyline" :style="{ stroke: activePlot.mainColor, strokeWidth: activePlot.mainStrokeWidth, strokeOpacity: activePlot.mainStrokeOpacity }" />
+            <line class="spec-peak-line" :x1="activePlot.peakPx" :y1="PAD.top" :x2="activePlot.peakPx" :y2="SVG_HEIGHT - PAD.bottom" :style="{ stroke: activePlot.mainColor }" />
+            <circle class="spec-peak-dot" :cx="activePlot.peakPx" :cy="activePlot.peakPy" r="3" :style="{ fill: activePlot.mainColor }" />
+            <text class="spec-peak-label" :x="activePlot.peakPx + 8" :y="activePlot.peakPy" text-anchor="start" :font-size="tickFontSize" :style="{ fill: activePlot.mainColor }">{{ activePlot.peakY.toFixed(0) }}</text>
           </template>
           <text v-for="t in activePlot.xTicks" :key="'xt' + t.x" class="spec-tick" :x="t.px" :y="SVG_HEIGHT - 8" text-anchor="middle" :font-size="tickFontSize">{{ t.x.toFixed(0) }}</text>
           <text v-for="t in activePlot.yTicks" :key="'yt' + t.y" class="spec-tick" :x="PAD.left - 6" :y="t.py + 3" text-anchor="end" :font-size="tickFontSize">{{ t.y.toFixed(0) }}</text>
@@ -245,9 +248,12 @@ import {
 import { spectrometerSelectionMatchesSession } from '../lib/spectrometerDevices'
 import { inspectedShot, clearInspectedShot } from '../lib/oneClickSelection'
 import { sanitizeDecimalInput, sanitizeIntegerInput } from '../lib/numericInput'
+import { frameGroupColor } from '../lib/spectrumBrowser'
+import { actualDark } from '../lib/preferences'
 
 const props = defineProps<{ diagnostic: ExperimentDeviceDiagnostic | null; checking?: boolean; compactWorkbench?: boolean; standalone?: boolean }>()
 const emit = defineEmits<{ (e: 'repair'): void; (e: 'recheck'): void; (e: 'open-browser'): void }>()
+const isDark = actualDark
 
 const state = computed(() => {
   if (props.diagnostic) return props.diagnostic.state
@@ -532,6 +538,8 @@ const plot = computed(() => {
     polyline, area, dimPolyline: '', xMin, xMax, yMin, yMax, w, h,
     peakIdx, peakX: xs[peakIdx]!, peakY: ys[peakIdx]!, peakPx: sx(xs[peakIdx]!), peakPy: sy(ys[peakIdx]!),
     xTicks, yTicks,
+    mainColor: frameGroupColor(activeState.value.mode === 'libs' ? Math.max(1, activeState.value.framesAcquired || 1) : 1, isDark.value),
+    mainStrokeWidth: 1.6, mainStrokeOpacity: 1, areaFillOpacity: isDark.value ? 0.14 : 0.10,
   }
 })
 const highlightData = computed(() => {
@@ -593,6 +601,9 @@ const highlightPlot = computed(() => {
     polyline, area, dimPolyline, xMin, xMax, yMin, yMax, w, h,
     peakIdx, peakX: xs[peakIdx]!, peakY: ys[peakIdx]!, peakPx: sx(xs[peakIdx]!), peakPy: sy(ys[peakIdx]!),
     xTicks, yTicks,
+    color: frameGroupColor(highlightedShot.value?.specFrameIndex ?? 1, isDark.value),
+    mainColor: frameGroupColor(highlightedShot.value?.specFrameIndex ?? 1, isDark.value),
+    mainStrokeWidth: 2.6, mainStrokeOpacity: 1, areaFillOpacity: isDark.value ? 0.14 : 0.10,
   }
 })
 const LIBS_OVERLAY_MAX_LINES = 64
@@ -603,6 +614,7 @@ const libsOverlayPlot = computed(() => {
   if (activeState.value.mode !== 'libs') return null
   if (highlightedShot.value) return null
   const frames = activeState.value.libsOverlayFrames
+  const latestFrame = frames.length ? frames[frames.length - 1]!.frame : 1
   if (!frames || frames.length < 2) return null
   const data = spectrumData.value
   if (!data) return null
@@ -621,9 +633,8 @@ const libsOverlayPlot = computed(() => {
   const h = SVG_HEIGHT - PAD.top - PAD.bottom
   const sx = (x: number) => PAD.left + ((x - xMin) / (xMax - xMin || 1)) * w
   const sy = (y: number) => PAD.top + h - ((y - yMin) / (yMax - yMin || 1)) * h
-  const overlayPolylines: Array<{ index: number; points: string; opacity: number }> = []
+  const overlayPolylines: Array<{ index: number; points: string; color: string }> = []
   const step = Math.max(1, Math.ceil(historical.length / LIBS_OVERLAY_MAX_LINES))
-  const denom = Math.max(1, historical.length - 1)
   for (let i = 0; i < historical.length; i += step) {
     const f = historical[i]!
     const stride = Math.max(1, Math.ceil(f.intensities.length / LIBS_OVERLAY_MAX_POINTS))
@@ -632,7 +643,7 @@ const libsOverlayPlot = computed(() => {
       const xj = Math.min(j, xs.length - 1)
       pts.push(sx(xs[xj]!).toFixed(1) + ',' + sy(f.intensities[j]!).toFixed(1))
     }
-    overlayPolylines.push({ index: i, points: pts.join(' '), opacity: 0.24 + 0.21 * (i / denom) })
+    overlayPolylines.push({ index: i, points: pts.join(' '), color: frameGroupColor(f.frame, isDark.value) })
   }
   let peakIdx = 0
   for (let i = 1; i < ys.length; i++) if (ys[i]! > ys[peakIdx]!) peakIdx = i
@@ -653,6 +664,8 @@ const libsOverlayPlot = computed(() => {
     peakIdx, peakX: xs[peakIdx]!, peakY: ys[peakIdx]!, peakPx: sx(xs[peakIdx]!), peakPy: sy(ys[peakIdx]!),
     xTicks, yTicks,
     overlayPolylines, frameCount: frames.length,
+    mainColor: frameGroupColor(latestFrame, isDark.value),
+    mainStrokeWidth: 1.85, mainStrokeOpacity: 0.96, areaFillOpacity: isDark.value ? 0.14 : 0.10,
   }
 })
 const activePlot = computed(() => highlightPlot.value ?? libsOverlayPlot.value ?? plot.value)

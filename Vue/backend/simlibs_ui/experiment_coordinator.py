@@ -3,7 +3,14 @@
 Energy meter defers display (silent monitoring) until the first spectrum frame
 arrives; the frame then releases the gate and starts the stage script.
 State machine: idle -> waiting_spectrum -> running -> completed/stopped/error.
-stop() atomically stops all three devices; never auto-homes the stage.
+
+Contract notes. Manual stop() atomically stops all three devices and never
+auto-homes the stage. A soft-limit interrupt, a spectrometer error, or a manual
+stop while waiting for the first frame never auto-homes the stage. When the
+requested total spectrum frame count is reached the one-click collection ends
+automatically. The spectrometer stops, the energy meter pauses while keeping
+its pulse history and statistics, the stage program terminates, and dual-axis
+homing runs.
 """
 from __future__ import annotations
 
@@ -339,15 +346,15 @@ class ExperimentCoordinator:
 
     def _safe_stop_energy(self):
         if self._use_energy and self._energy is not None:
+            try:
+                self._energy.pause()
+            except Exception:
+                pass
             if hasattr(self._energy, 'cancel_deferred_gate'):
                 try:
                     self._energy.cancel_deferred_gate()
                 except Exception:
                     pass
-            try:
-                self._energy.pause()
-            except Exception:
-                pass
             self._release_energy_phase()
 
     def _fail(self, exc, prefix):
@@ -457,11 +464,53 @@ class ExperimentCoordinator:
     def _shot_meta(self):
         spec_run_id = self._owned_spec_run_id
         spec_frame_index = 0
-        if self._use_spec:
+        if self._use_spec and self._spec is not None:
+            spec_st = None
             try:
-                spec_frame_index = max(1, self._spec_frame_count() - self._base_spec)
+                spec_st = self._spec.status()
             except Exception:
-                spec_frame_index = 0
+                spec_st = None
+            if spec_st is not None:
+                try:
+                    frames = max(0, int(spec_st.get('frames_acquired') or 0) - self._base_spec)
+                except Exception:
+                    frames = 0
+                try:
+                    avg_target = int(spec_st.get('averages_target')
+                                     or spec_st.get('averages') or 1)
+                except Exception:
+                    avg_target = 1
+                try:
+                    avg_progress = int(spec_st.get('averages_progress') or 0)
+                except Exception:
+                    avg_progress = 0
+                acquiring = bool(spec_st.get('acquiring')
+                                 if 'acquiring' in spec_st else spec_st.get('measuring', False))
+                last_at = spec_st.get('last_acquired_at')
+
+                if avg_target <= 1:
+                    spec_frame_index = max(1, frames)
+                else:
+                    if frames <= 0:
+                        spec_frame_index = 1
+                    elif avg_progress > 0:
+                        spec_frame_index = frames + 1
+                    else:
+                        just_completed = False
+                        if last_at is not None:
+                            try:
+                                just_completed = (time.time() - float(last_at)) <= 0.045
+                            except Exception:
+                                just_completed = False
+                        if just_completed:
+                            spec_frame_index = frames
+                        elif acquiring:
+                            spec_frame_index = frames + 1
+                        else:
+                            spec_frame_index = frames
+
+                if self._requested_spec_frames > 0:
+                    spec_frame_index = min(spec_frame_index, self._requested_spec_frames)
         return {'one_click': True, 'spec_run_id': spec_run_id,
                 'spec_frame_index': spec_frame_index,
                 'stage_x': self._last_stage_x, 'stage_y': self._last_stage_y}
@@ -644,11 +693,47 @@ class ExperimentCoordinator:
                                     self._message = self._last_error
                             self._broadcast()
                             return
+                    spec_delta = self._spec_frame_count() - self._base_spec
                     if (self._use_spec and self._requested_spec_frames
                             and not self._spec_stopped_for_frames
-                            and self._spec_frame_count() >= self._requested_spec_frames):
+                            and spec_delta >= self._requested_spec_frames
+                            and not (self._owned_spec_run_id is not None
+                                     and self._spec_run_id() != self._owned_spec_run_id)):
+                        # 采满目标光谱总帧数：自动结束一键采集、停能量计、
+                        # 终止位移程序并双轴归零
                         self._stop_spec_if_owned()
                         self._spec_stopped_for_frames = True
+                        self._safe_stop_energy()
+                        home_err = None
+                        try:
+                            with getattr(self._stage, 'operation_lock', nullcontext()):
+                                self._stage.stop()
+                                if (not self._stop_event.is_set()
+                                        and my_epoch == self._epoch):
+                                    self._stage.home('both')
+                        except Exception as exc:
+                            home_err = exc
+                        with self._lock:
+                            if my_epoch == self._epoch and self._active:
+                                # 收尾前写回最新帧数/发数，避免 running 顶部快照与
+                                # spec_delta 判断之间新进一帧导致提示文案差 1
+                                if self._use_spec:
+                                    self._spec_frames_delta = max(
+                                        self._spec_frames_delta, spec_delta)
+                                if self._use_energy:
+                                    self._energy_shots_delta = (
+                                        self._energy_shots() - self._base_energy)
+                                self._phase = 'completed'
+                                self._active = False
+                                self._ended_at = time.time()
+                                if home_err is None:
+                                    self._message = '已采满目标光谱帧数（光谱 +%d 帧 · 能量计 +%d 发），已停止能量计并启动位移平台双轴归零' % (
+                                        self._spec_frames_delta, self._energy_shots_delta)
+                                else:
+                                    self._message = '已采满目标光谱帧数（光谱 +%d 帧 · 能量计 +%d 发），已停止能量计与位移程序，但双轴归零失败：%s' % (
+                                        self._spec_frames_delta, self._energy_shots_delta, home_err)
+                        self._broadcast()
+                        return
                     if not stage_started:
                         if self._stage_running() or (grace_deadline is not None
                                                      and time.monotonic() >= grace_deadline):

@@ -39,6 +39,24 @@ export function docColor(colorIndex:number,curveIndex=0,curveCount=1,dark=false)
   const light=Math.max(25,Math.min(82,(dark?69:39)+spread))
   return 'hsl('+hue+' 68% '+light+'%)'
 }
+// Parse the spectrometer's standard "Frame N (counts)" curve label into a 1-based
+// frame number; non-frame labels return null so plain CSV/RAW8/ASC files keep the
+// original docColor path.
+export function frameIndexFromCurveLabel(label:string|null|undefined):number|null{
+  const match=/^Frame\s+(\d+)\b/i.exec(label??'')
+  const frameIndex=match?Number(match[1]):NaN
+  return Number.isFinite(frameIndex)&&frameIndex>=1?frameIndex:null
+}
+// Bright, uniformly-saturated group color for one pulse/frame group. Shared by
+// the energy monitor, the spectrometer live region and the spectrum browser so
+// all three render a group in one identical color.
+export function frameGroupColor(frameIndex:number,dark=false):string{
+  const idx=Math.max(0,Math.floor(frameIndex)-1)
+  const hue=DOC_HUES[idx%DOC_HUES.length]!
+  const sat=dark?84:78
+  const light=dark?67:(hue>=40&&hue<=85?43:50)
+  return 'hsl('+hue+' '+sat+'% '+light+'%)'
+}
 export type ReferenceSource = '' | 'local' | 'nist'
 export type ProcessingStage = 'bg' | 'ec' | 'pf' | 'dc'
 export type SplitMode = 'none' | 'down' | 'left' | 'right'
