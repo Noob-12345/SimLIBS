@@ -239,7 +239,43 @@ export interface StageTravelLimitsLike {
 
 export const stageBoundsError: Ref<ScriptBoundsViolation | null> = ref(null)
 
+// 超限提示稳定停留时长：避免被 100 ms 实时坐标微抖动秒清。
+export const STAGE_BOUNDS_ERROR_HOLD_MS = 5000
+
+let boundsErrorTimer: ReturnType<typeof setTimeout> | null = null
+let boundsErrorOnExpire: (() => void) | null = null
+
+export function showStageBoundsError(
+  violation: ScriptBoundsViolation,
+  options?: { durationMs?: number; onExpire?: () => void },
+): void {
+  if (boundsErrorTimer !== null) {
+    clearTimeout(boundsErrorTimer)
+    boundsErrorTimer = null
+  }
+  stageBoundsError.value = violation
+  boundsErrorOnExpire = options?.onExpire ?? null
+  const durationMs = options?.durationMs ?? STAGE_BOUNDS_ERROR_HOLD_MS
+  const timer = setTimeout(() => {
+    stageBoundsError.value = null
+    const onExpire = boundsErrorOnExpire
+    boundsErrorOnExpire = null
+    boundsErrorTimer = null
+    if (onExpire) onExpire()
+  }, durationMs)
+  // Node 环境下若定时器有 .unref 则调用，避免阻塞测试进程退出。
+  if (typeof (timer as unknown as { unref?: unknown }).unref === 'function') {
+    ;(timer as unknown as { unref: () => void }).unref()
+  }
+  boundsErrorTimer = timer
+}
+
 export function clearStageBoundsError(): void {
+  if (boundsErrorTimer !== null) {
+    clearTimeout(boundsErrorTimer)
+    boundsErrorTimer = null
+  }
+  boundsErrorOnExpire = null
   stageBoundsError.value = null
 }
 

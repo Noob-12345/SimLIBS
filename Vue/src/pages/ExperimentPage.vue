@@ -18,7 +18,7 @@ import { checkRuntime, openRuntimeDiagnostics, recheckRuntime, runtime, service,
 import { coordinatorState, ensureCoordinatorConnected, startOneClickAcquisition, stopOneClickAcquisition, type OneClickStartPayload } from '../lib/experimentCoordinator'
 import { specDraft, specMeasurePayload, specRunBlockedForStart, specState } from '../lib/experimentSpectrometer'
 import { probeSpectrometers, selectedDevice, selectedDriver, spectrometerDevices, spectrometerSessionReady } from '../lib/spectrometerDevices'
-import { stageBoundsError, clearStageBoundsError, validateStageScriptBounds } from '../lib/stageTrajectory'
+import { stageBoundsError, clearStageBoundsError, showStageBoundsError, STAGE_BOUNDS_ERROR_HOLD_MS, validateStageScriptBounds } from '../lib/stageTrajectory'
 import { energyState, energyDraft, energyDurationSeconds, energyAvgCountChange } from '../lib/experimentEnergy'
 import { page } from '../lib/workbench'
 import { spectrumBrowserSource } from '../lib/workbench'
@@ -478,9 +478,22 @@ async function onStartOneClick() {
   if (!script) { state.error = '位移台脚本为空，请先填写运动脚本'; return }
   // 启动前刷新最新硬件实时坐标，再按共享超限校验拦截越界脚本
   try { await refreshExperimentStatus() } catch { /* 沿用最新 SSE 坐标 */ }
+  // 位移台仍在运动/回零/标定时直接拦截，绝不进入一键采集等待态
+  if (state.xState === 1 || state.yState === 1 || state.homing || state.calibrating) {
+    const motionMessage = '位移平台正在运动或回零中，请等停稳后再启动一键采集'
+    showStageBoundsError({ axis: null, x: state.xPos, y: state.yPos, fromX: state.xPos, fromY: state.yPos, stepIndex: 0, message: motionMessage }, {
+      durationMs: STAGE_BOUNDS_ERROR_HOLD_MS,
+      onExpire: () => { if (state.error === motionMessage) state.error = '' },
+    })
+    state.error = motionMessage
+    return
+  }
   const boundsViolation = validateStageScriptBounds(script, state.xPos, state.yPos, state.travelLimits)
   if (boundsViolation != null) {
-    stageBoundsError.value = boundsViolation
+    showStageBoundsError(boundsViolation, {
+      durationMs: STAGE_BOUNDS_ERROR_HOLD_MS,
+      onExpire: () => { if (state.error === boundsViolation.message) state.error = '' },
+    })
     state.error = boundsViolation.message
     return
   }
@@ -559,6 +572,15 @@ async function onStartOneClick() {
 }
 function onStopOneClick() { void stopOneClickAcquisition() }
 
+// 超限告警条：工作台内醒目展示 stageBoundsError，5 秒自动清除或手动关闭。
+const stageBoundsAlert = computed(() => stageBoundsError.value)
+const stageBoundsAlertMessage = computed(() => stageBoundsError.value?.message ?? '')
+function onDismissBoundsAlert() {
+  const message = stageBoundsError.value?.message ?? ''
+  clearStageBoundsError()
+  if (state.error === message) state.error = ''
+}
+
 onMounted(() => {
   void ensureExperimentConnected().catch((e) => { state.error = e instanceof Error ? e.message : '连接失败' })
   void ensureCoordinatorConnected()
@@ -569,7 +591,7 @@ onMounted(() => {
 
 <template>
   <div class="experiment-page">
-    <p v-if="state.error && activeView !== 'spectrometer' && activeView !== 'energymeter'" class="error-text" role="alert">{{ state.error }}</p>
+    <p v-if="state.error && activeView !== 'spectrometer' && activeView !== 'energymeter' && !(activeView === 'workbench' && stageBoundsAlert && state.error === stageBoundsAlert.message)" class="error-text" role="alert">{{ state.error }}</p>
     <p v-if="state.notice && activeView !== 'spectrometer' && activeView !== 'energymeter'" class="hint" role="status">{{ state.notice }}</p>
     <p v-if="(activeView === 'spectrometer' || activeView === 'energymeter') && devicePageError" class="error-text" role="alert">{{ devicePageError }}</p>
     <p v-if="(activeView === 'spectrometer' || activeView === 'energymeter') && devicePageNotice" class="hint" role="status">{{ devicePageNotice }}</p>
@@ -666,6 +688,12 @@ onMounted(() => {
               <button type="button" class="btn sm ghost icon-only" title="恢复默认左右与上下比例" aria-label="恢复默认布局" @click="resetWorkbenchLayout"><AppIcon name="reset" :size="14" /></button>
             </div>
           </div>
+        </div>
+
+        <!-- 超限告警：点击「一键采集」或「执行程序」超限时，在视线正中央稳定停留 5 秒 -->
+        <div v-if="activeView === 'workbench' && stageBoundsAlert" class="workbench-bounds-alert" role="alert">
+          <span class="workbench-bounds-alert-text">{{ stageBoundsAlertMessage }}</span>
+          <button type="button" class="workbench-bounds-alert-close" title="关闭提示" aria-label="关闭提示" @click="onDismissBoundsAlert">×</button>
         </div>
 
         <!-- 设备胶囊连接面板：锚定就地展开（Esc/外部点击关闭，焦点返回胶囊） -->
@@ -1256,6 +1284,10 @@ onMounted(() => {
 .workbench-controlbar-devices { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; flex-wrap: wrap }
 .workbench-controlbar-tools { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; flex-wrap: wrap }
 .workbench-controlbar-tools .icon-only { padding: 6px 8px }
+.workbench-bounds-alert { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--bad) 60%, var(--border)); border-radius: 10px; background: color-mix(in srgb, var(--bad) 12%, var(--panel)); color: var(--bad); font-size: var(--text-subsection); line-height: 1.5 }
+.workbench-bounds-alert-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere }
+.workbench-bounds-alert-close { flex: 0 0 auto; padding: 2px 8px; border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--border)); border-radius: 8px; background: transparent; color: var(--bad); font-size: var(--text-subsection); cursor: pointer }
+.workbench-bounds-alert-close:hover { background: color-mix(in srgb, var(--bad) 18%, var(--panel)) }
 @media (min-width: 1180px) {
   .workbench-controlbar { flex-direction: row; align-items: center; gap: 12px }
   .workbench-controlbar-row { flex: 0 0 auto }

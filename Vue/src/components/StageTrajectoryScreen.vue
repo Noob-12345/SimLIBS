@@ -280,7 +280,7 @@ function onMouseDown(event: MouseEvent) {
     <span class="hud hud-br" :title="patternNote">{{ screenRange }}</span>
     <div class="trail-legend" aria-hidden="true">
       <span v-if="hasMockTrail" class="legend-item"><i class="legend-dot legend-mock"></i>{{ TRAIL_LEGEND_MOCK }}</span>
-      <span class="legend-item"><i class="legend-dot legend-plan"></i>计划</span>
+      <span v-if="hasTrajectory" class="legend-item"><i class="legend-dot legend-plan"></i>计划</span>
       <span class="legend-item"><i class="legend-dot legend-traveled"></i>已走</span>
       <span v-if="hasPastTrail" class="legend-item"><i class="legend-dot legend-past"></i>历史</span>
       <span v-if="geom.highlightPoint" class="legend-item"><i class="legend-dot legend-highlight"></i>脉冲位置</span>

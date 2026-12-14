@@ -380,7 +380,9 @@ service.connected = true
   }
 
   // 11)
-  // sec 11: Successful homing keeps the yellow route put while the crosshair walks.
+  // sec 11: Dual-axis home clears the yellow planned route immediately while
+  // keeping draft params, the old traveled trail, and a stable frame; the plan
+  // returns only after a user edit or an explicit run.
   {
     const { app, el } = await mountPanel()
     moving(18, 10, { script_running: true })
@@ -404,81 +406,107 @@ service.connected = true
     check('in-bounds script is submitted with require_home set', fetchLog.some(call => call.target.includes('/experiment/script/exec')))
     setStatus({ x_pos: 20 })
     await experiment.refreshExperimentStatus()
+    const draftBefore = JSON.stringify({
+      selected: experiment.stagePlanDraft.selected,
+      pattern: experiment.stagePlanDraft.pattern,
+      scriptText: experiment.state.scriptText,
+      xTarget: experiment.state.xTarget,
+      yTarget: experiment.state.yTarget,
+    })
+    const crossBeforeHome = crosshair()
+    check('trail exists before home', trailCount() >= 1)
     const btn = homeButton()
-    check('home button exists', Boolean(btn))
     btn.click()
     await sleep(250)
     check('home request was sent', fetchLog.some((c) => c.target.includes('/experiment/home')))
-    const baseline = traceD()
-    check('freeze engages at home start', baseline.length > 0)
+    check('home clears the planned route immediately', traceD() === '', 'trace=' + traceD().slice(0, 40))
+    check('draft params survive home', JSON.stringify({
+      selected: experiment.stagePlanDraft.selected,
+      pattern: experiment.stagePlanDraft.pattern,
+      scriptText: experiment.state.scriptText,
+      xTarget: experiment.state.xTarget,
+      yTarget: experiment.state.yTarget,
+    }) === draftBefore)
+    const oldTrailD = el.querySelectorAll('.trace-traveled')[0]?.getAttribute('d') ?? ''
+    check('old trail captured after freeze', oldTrailD.length > 0)
     const samples = [
       { x: 14, y: 8 },
       { x: 9, y: 6 },
       { x: 4, y: 3 },
       { x: 0, y: 0 },
     ]
-    let prevCross = null
-    let planDuring = ''
-    const oldTrailD = el.querySelectorAll('.trace-traveled')[0]?.getAttribute('d') ?? ''
     for (const s of samples) {
-      const before = crosshair()
       moving(s.x, s.y, { homing: true })
       await experiment.refreshExperimentStatus()
       await sleep(20)
-      if (samples.indexOf(s) === samples.length - 1) planDuring = traceD()
-      check('yellow route stays put during home sample ' + s.x + ',' + s.y, traceD() === baseline, traceD().slice(0, 48) + ' | ' + baseline.slice(0, 48))
-      check('home retains exactly the previous script path', trailCount() === 1 && oldTrailD.length > 0)
+      check('plan stays cleared during home sample ' + s.x + ',' + s.y, traceD() === '')
+      check('old red trail stays put during home sample ' + s.x, el.querySelector('.trace-traveled')?.getAttribute('d') === oldTrailD)
       const cur = crosshair()
-      check('crosshair moves during home sample ' + s.x + ',' + s.y, JSON.stringify(before) !== JSON.stringify(cur), JSON.stringify(before) + ' -> ' + JSON.stringify(cur))
-      check('old red vertices stay put during home sample ' + s.x, el.querySelector('.trace-traveled')?.getAttribute('d') === oldTrailD)
+      check('crosshair moves during home sample ' + s.x + ',' + s.y, JSON.stringify(cur) !== JSON.stringify(crossBeforeHome), JSON.stringify(crossBeforeHome) + ' -> ' + JSON.stringify(cur))
     }
+    check('crosshair reaches the home end position', experiment.state.xPos === 0 && experiment.state.yPos === 0, 'x=' + experiment.state.xPos + ' y=' + experiment.state.yPos)
     setStatus({ homing: false, home_completed: true, x_pos: 0, y_pos: 0, x_state: 0, y_state: 0, require_home: true })
     await experiment.refreshExperimentStatus()
     await sleep(30)
-    const planAfter = el.querySelector('.trace')?.getAttribute('d') ?? ''
-    check('home completion holds the plan (no snap)', planAfter === planDuring, 'plan-after=' + planAfter.slice(0, 40) + ' plan-during=' + planDuring.slice(0, 40))
-
-
-    check('old red vertices still plotted after home', (el.querySelectorAll('.trace-traveled')[0]?.getAttribute('d') ?? '').startsWith(oldTrailD.slice(0, 45)))
+    check('plan stays cleared after home completes', traceD() === '')
+    check('old red trail stays put after home', (el.querySelectorAll('.trace-traveled')[0]?.getAttribute('d') ?? '').startsWith(oldTrailD.slice(0, 45)))
+    // A user edit (raw script) restores the yellow plan, re-anchored at the new position.
+    const textarea = el.querySelector('textarea[aria-label="原始任务脚本"]')
+    check('raw script textarea present', Boolean(textarea))
+    textarea.value = 'G,30,2,5'
+    textarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    await sleep(30)
+    check('user edit restores the planned route', traceD().length > 0, 'trace=' + traceD().slice(0, 40))
     app.unmount()
     el.remove()
   }
 
   // 12)
-  // sec 12: Uncalibrated geometry uses the frozen fit (no bounds available).
+  // sec 12: Uncalibrated geometry clears the planned route on home; old trail stays put.
   {
+    experiment.state.planCleared = false
     setStatus({ travel_limits: { calibrated: false, x_min: 0, x_max: null, y_min: 0, y_max: null, calibrated_at: null }, x_pos: 20, y_pos: 10, homing: false, home_completed: false })
     const { app, el } = await mountPanel()
     await experiment.refreshExperimentStatus()
     await sleep(30)
+    check('uncalibrated renders the planned route before home', traceD().length > 0)
+    const trailBefore = trailCount()
     homeButton().click()
     await sleep(20)
-    const baseline = traceD()
+    check('uncalibrated home clears the planned route', traceD() === '')
     moving(12, 8, { homing: true })
     await experiment.refreshExperimentStatus()
     await sleep(20)
     moving(0, 0, { homing: true })
     await experiment.refreshExperimentStatus()
     await sleep(20)
-    check('uncalibrated frozen fit keeps route put', traceD() === baseline)
-    check('uncalibrated home retains only the previous script path', trailCount() === 1)
+    check('uncalibrated plan stays cleared during home', traceD() === '')
+    check('uncalibrated old trail stays put during home', trailCount() === trailBefore)
+    setStatus({ homing: false, home_completed: true, x_pos: 0, y_pos: 0, x_state: 0, y_state: 0 })
+    await experiment.refreshExperimentStatus()
+    await sleep(30)
+    check('uncalibrated plan stays cleared after home', traceD() === '')
+    check('uncalibrated old trail stays put after home', trailCount() === trailBefore)
     app.unmount()
     el.remove()
   }
 
   // 13)
-  // sec 13: Failed homing releases the freeze (no stuck lock).
+  // sec 13: Failed homing releases the freeze (no stuck lock) and keeps the plan.
   {
     homeMode = 'fail'
+    experiment.state.planCleared = false
     setStatus({ x_pos: 20, y_pos: 10, homing: false, home_completed: false, home_error: '回零失败（模拟）', require_home: false })
     const { app, el } = await mountPanel()
     await experiment.refreshExperimentStatus()
     await sleep(30)
+    check('planned route rendered before failed home', traceD().length > 0)
     homeButton().click()
     await sleep(40)
     setStatus({ x_pos: 20, y_pos: 10, homing: false, home_completed: false, home_error: null })
     await experiment.refreshExperimentStatus()
     await sleep(30)
+    check('failed home does not clear the planned route', traceD().length > 0, 'trace=' + traceD().slice(0, 40))
     check('failed home releases the busy lock', homeButton() !== undefined && !homeButton().disabled, 'buttons=' + document.querySelectorAll('button').length)
     check('panel still controls after failed home', Boolean(document.querySelector('.console-mini')))
     app.unmount()
@@ -652,36 +680,33 @@ service.connected = true
   }
   {
     const experiment = await import('../../src/lib/experiment.ts')
+    experiment.state.planCleared = false
     setStatus({ x_pos: 20, y_pos: 20, x_state: 0, y_state: 0, homing: true })
     await experiment.refreshExperimentStatus()
     const h = await mountPanel()
     check('homing detected on mount renders the screen', Boolean(h.el.querySelector('.console-screen')))
-    const baseline = h.el.querySelector('.trace')?.getAttribute('d') ?? ''
-    check('route is plotted at mount during homing', baseline.length > 0, baseline.slice(0, 40))
+    check('plan is not plotted at mount during homing', traceD() === '', traceD().slice(0, 40))
     const samples = [
       { x: 18, y: 20 },
       { x: 16, y: 20 },
       { x: 14, y: 20 },
     ]
-    const crossBefore = h.el.querySelector('.live-halo') ? [h.el.querySelector('.live-halo').getAttribute('cx'), h.el.querySelector('.live-halo').getAttribute('cy')] : null
-    let redAfterFirst = ''
+    const crossBefore = crosshair()
     for (const s of samples) {
       setStatus({ x_pos: s.x, y_pos: s.y, x_state: 1, homing: true })
       await experiment.refreshExperimentStatus()
       await sleep(20)
-      check('yellow route identical during homing sample ' + s.x, (h.el.querySelector('.trace')?.getAttribute('d') ?? '') === baseline)
-      const redNow = h.el.querySelectorAll('.trace-traveled')[0]?.getAttribute('d') ?? ''
-      if (s.x === 18) redAfterFirst = redNow
-      check('old red path identical during homing sample ' + s.x, redNow.startsWith(redAfterFirst.slice(0, 45)), 'red=' + redNow.slice(0, 45))
+      check('plan stays cleared during homing sample ' + s.x, traceD() === '')
+      check('no old trail appears during homing sample ' + s.x, trailCount() === 0)
     }
-    const crossDuring = h.el.querySelector('.live-halo') ? [h.el.querySelector('.live-halo').getAttribute('cx'), h.el.querySelector('.live-halo').getAttribute('cy')] : null
+    const crossDuring = crosshair()
     check('crosshair actually changes while homing on mount', JSON.stringify(crossBefore) !== JSON.stringify(crossDuring), JSON.stringify(crossBefore) + ' -> ' + JSON.stringify(crossDuring))
-    check('home detected on mount leaves the trail empty', h.el.querySelectorAll('.trace-traveled').length === 0)
+    check('home detected on mount leaves the trail empty', trailCount() === 0)
     setStatus({ x_pos: 12, y_pos: 20, x_state: 0, y_state: 0, homing: false, home_completed: true })
     await experiment.refreshExperimentStatus()
     await sleep(30)
-    check('yellow route identical after homing completes', (h.el.querySelector('.trace')?.getAttribute('d') ?? '') === baseline)
-    check('old red path identical after homing completes', (h.el.querySelectorAll('.trace-traveled')[0]?.getAttribute('d') ?? '').startsWith(redAfterFirst.slice(0, 45)), 'red=' + (h.el.querySelectorAll('.trace-traveled')[0]?.getAttribute('d') ?? '').slice(0, 45))
+    check('plan stays cleared after homing completes', traceD() === '')
+    check('no old trail appears after homing completes', trailCount() === 0)
     h.app.unmount()
     h.el.remove()
   }

@@ -2306,6 +2306,177 @@ class HardwarePerShotAveragingTests(unittest.TestCase):
         self.assertEqual(status['applied_settings']['averaging_mode'], 'hardware-internal')
 
 
+class _SSModeClient(MockSpectrometerClient):
+    """Hardware client that accepts single_scan_trigger and reports SS_TRIGGER_MODE."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.start_calls = []
+        self.ss_fallback = False
+
+    def start_scan(self, integration_time_ms=1.05, averages=1, trigger_mode='software',
+                   trigger_edge='rising', delay_us=0.0, timeout_ms=15000,
+                   single_scan_trigger=False):
+        super().start_scan(integration_time_ms=integration_time_ms, averages=averages,
+                           trigger_mode=trigger_mode, trigger_edge=trigger_edge,
+                           delay_us=delay_us)
+        self.start_calls.append({
+            'integration_time_ms': integration_time_ms, 'averages': averages,
+            'trigger_mode': trigger_mode, 'trigger_edge': trigger_edge,
+            'delay_us': delay_us, 'single_scan_trigger': single_scan_trigger,
+        })
+        applied = {'integration_time_ms': integration_time_ms, 'averages': averages,
+                   'trigger_mode': trigger_mode, 'trigger_edge': trigger_edge,
+                   'delay_us': delay_us}
+        if self.ss_fallback:
+            applied['averages'] = 1
+        return {'armed': True, 'applied_settings': applied,
+                'sdk_trigger_mode': 1 if self.ss_fallback else 2,
+                'ss_trigger_fallback': self.ss_fallback}
+
+
+class _FallbackHWClient(MockSpectrometerClient):
+    """Hardware client that reports an SS_TRIGGER_MODE fallback and serves scripted frames.
+
+    The first ready frame is repeated with an identical timestamp_label to mimic a
+    stale residual frame; the manager must ignore the duplicate and keep counting.
+    """
+
+    def __init__(self, script=None, **kwargs):
+        super().__init__(**kwargs)
+        self.start_calls = []
+        self._script = list(script or [])
+        self._idx = 0
+
+    def start_scan(self, integration_time_ms=1.05, averages=1, trigger_mode='software',
+                   trigger_edge='rising', delay_us=0.0, timeout_ms=15000,
+                   single_scan_trigger=False):
+        self.start_calls.append({
+            'integration_time_ms': integration_time_ms, 'averages': averages,
+            'trigger_mode': trigger_mode, 'trigger_edge': trigger_edge,
+            'delay_us': delay_us, 'single_scan_trigger': single_scan_trigger,
+        })
+        self._started = True
+        self._stopped = False
+        return {'armed': True, 'applied_settings': {
+            'integration_time_ms': integration_time_ms, 'averages': averages,
+            'trigger_mode': trigger_mode, 'trigger_edge': trigger_edge,
+            'delay_us': delay_us,
+        }, 'sdk_trigger_mode': 1, 'ss_trigger_fallback': True}
+
+    def poll_scan(self):
+        if self._idx >= len(self._script):
+            return {'ready': False}
+        label, intensities = self._script[self._idx]
+        self._idx += 1
+        return {'ready': True, 'intensities': list(intensities), 'timestamp_label': label}
+
+
+class HardwareSingleScanTriggerTests(unittest.TestCase):
+    """Hardware external-trigger averaging via SS_TRIGGER_MODE and fallback paths."""
+
+    def _wait(self, mgr, predicate, timeout=5.0):
+        deadline = time.time() + timeout
+        last = mgr.status()
+        while time.time() < deadline and not predicate(last):
+            time.sleep(0.005)
+            last = mgr.status()
+        return last
+
+    def _wait_idle(self, mgr, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline and mgr.acquiring:
+            time.sleep(0.02)
+        return not mgr.acquiring
+
+    def test_hardware_averages10_uses_ss_trigger_mode_one_frame(self):
+        client = _SSModeClient(num_pixels=4, wavelength_min=200.0, wavelength_max=500.0)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='libs', frame_count=1, trigger_mode='hardware',
+                          averages=10, integration_time_ms=1.5)
+        self.assertTrue(mgr.wait_armed(timeout=2))
+        status = self._wait(mgr, lambda s: s['frames_acquired'] >= 1)
+        self.assertEqual(status['frames_acquired'], 1)
+        first = client.start_calls[0]
+        self.assertTrue(first['single_scan_trigger'])
+        self.assertEqual(first['averages'], 10)
+        self.assertEqual(status['applied_settings']['averaging_mode'], 'hardware-ss-trigger')
+        self.assertEqual(status['applied_settings']['sdk_trigger_mode'], 2)
+        self.assertEqual(status['applied_settings']['trigger_mode'], 'hardware')
+        self.assertEqual(status['applied_settings']['averages'], 10)
+        self.assertEqual(status['averages_target'], 10)
+        # Exactly one start_scan call: hardware-native averaging needs no rearm.
+        self.assertEqual(len(client.start_calls), 1)
+
+    def test_hardware_averages10_fallback_per_trigger_shot_and_ignores_dirty_frame(self):
+        script = [
+            (100, [10.0, 20.0, 30.0, 40.0]),
+            (100, [10.0, 20.0, 30.0, 40.0]),  # stale residual frame, same label
+            (101, [1.0, 2.0, 3.0, 4.0]),
+            (102, [100.0, 200.0, 300.0, 400.0]),
+            (103, [7.0, 8.0, 9.0, 10.0]),
+            (104, [5.0, 6.0, 7.0, 8.0]),
+        ]
+        client = _FallbackHWClient(script=script, num_pixels=4,
+                                   wavelength_min=200.0, wavelength_max=500.0)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='libs', frame_count=1, trigger_mode='hardware',
+                          averages=5, integration_time_ms=1.5)
+        self.assertTrue(mgr.wait_armed(timeout=2))
+        status = self._wait(mgr, lambda s: s['frames_acquired'] >= 1)
+        self.assertEqual(status['frames_acquired'], 1)
+        self.assertEqual(status['applied_settings']['averaging_mode'], 'per-trigger-shot')
+        self.assertEqual(status['applied_settings']['sdk_trigger_mode'], 1)
+        # The first start_scan requested SS mode with averages=10; the client
+        # reported a fallback, so the manager re-armed with averages=1 immediately.
+        self.assertTrue(client.start_calls[0]['single_scan_trigger'])
+        self.assertEqual(client.start_calls[0]['averages'], 5)
+        self.assertEqual(client.start_calls[1]['averages'], 1)
+        self.assertTrue(client.start_calls[1]['single_scan_trigger'])
+        for kwargs in client.start_calls[1:]:
+            self.assertEqual(kwargs['averages'], 1)
+        # Five unique shots produced one averaged frame; the duplicate label
+        # did not inflate the shot count.
+        unique_shots = [
+            [10.0, 20.0, 30.0, 40.0], [1.0, 2.0, 3.0, 4.0],
+            [100.0, 200.0, 300.0, 400.0], [7.0, 8.0, 9.0, 10.0],
+            [5.0, 6.0, 7.0, 8.0],
+        ]
+        expected = [sum(vals) / 5 for vals in zip(*unique_shots)]
+        for got, want in zip(status['intensities'], expected):
+            self.assertAlmostEqual(got, want, places=9)
+
+    def test_hardware_averages1_still_requests_single_scan_trigger(self):
+        client = _SSModeClient(num_pixels=4, wavelength_min=200.0, wavelength_max=500.0)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='single', trigger_mode='hardware', averages=1,
+                          integration_time_ms=1.5)
+        self.assertTrue(self._wait_idle(mgr))
+        self.assertTrue(client.start_calls[0]['single_scan_trigger'])
+        self.assertEqual(client.start_calls[0]['averages'], 1)
+        status = mgr.status()
+        self.assertEqual(status['applied_settings']['averaging_mode'], 'hardware-ss-trigger')
+
+    def test_raw8_preview_frames_carry_timestamp_label(self):
+        client = _SSModeClient(num_pixels=4, wavelength_min=200.0, wavelength_max=500.0)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='single', trigger_mode='hardware', averages=1,
+                          integration_time_ms=1.5)
+        self.assertTrue(self._wait_idle(mgr))
+        frames = mgr.preview_frames()['frames']
+        self.assertEqual(len(frames), 1)
+        self.assertIn('timestamp_label', frames[0])
+
+    def test_avs84_extra_kwargs_adapts_to_encoder_signature(self):
+        kwargs = es._avs84_extra_kwargs(123, 4)
+        self.assertIsInstance(kwargs.get('timestamp_label', 0), int)
+        self.assertIsInstance(kwargs.get('sequence_index', 0), int)
+
+
 class Raw8HttpRouteTests(unittest.TestCase):
     """.RAW8 HTTP 路由：save-raw8 真实落盘、缺 directory 返回 400、export-raw8 二进制兜底。"""
 

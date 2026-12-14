@@ -9,7 +9,7 @@ $orchestration 请先读仓库根目录的 SimLIBS-Workflow.md，按里面的流
 你担任 Plan，负责设计、规划、协调、审查、验收和交付。另开 Orca Codex Implementer 实现。
 目标：[我在哪里做什么操作，现在出现什么现象，希望看到什么结果]
 必须保留：[现有行为、数据、接口或界面]
-模型：[默认使用 Codex 当前默认模型；如需指定，写清哪一项用 Astra]
+模型：[若未填写，Plan 在初始化工作流时会先询问 Implementer 使用什么模型；也可直接写明默认模型或指定某项使用的模型]
 验收：[最重要的两个操作场景，以及一个异常或边界场景]
 交付：[只改源码并验证 / 另编译本机 EXE / 编译后提交并推送当前分支]
 遇到新要求，合并到原目标，按最后确认的需求验收。遇到失败先查原因并恢复，最终给我可用结果和证据。
@@ -34,7 +34,7 @@ $orchestration 按根目录 SimLIBS-Workflow.md 执行。你做 Plan，Codex 实
 | 独立复核 | 涉及并发、跨设备操作或发布风险时，可另派只读审查。设计和最终验收由 Plan 负责。 |
 | 发布执行者 | 分配给一位 Codex，等源码和联调收口后再统一构建、收集产物。按本次用户授权决定是否提交、推送。 |
 
-默认模型由 Orca 当前设置决定。用户点名 Astra 时，为指定任务单开 worker，显式指定可用的 Astra 模型，并从启动回执核对。若用户说“再开一个 Astra”，就为新任务另开独立 worker。不要把某次指定自动套到后续全部工作。涉及 Vue 时同时阅读 [Vue/AGENTS.md](Vue/AGENTS.md) 的现行项目约定，包括标签命名和每步最多 3 个业务文件。历史任务记录不代表当前任务状态。
+**模型确认与分配**：初始化工作流时，若用户未在指令中明确指定 Implementer 模型，Plan 主会话必须先查看并告知当前 Codex 默认模型，**向用户询问并确认本轮 Implementer 要使用的模型**，确认后再启动 worker。每次启动带 `--model` 时从回执中核对 `model` 字段。若用户后续为某项单独点名其他模型（如 Astra），仅为该任务单开独立 worker（若说“再开一个 Astra”，同样另开独立 worker），不把单次指定自动覆盖到后续全部工作。涉及 Vue 时同时阅读 [Vue/AGENTS.md](Vue/AGENTS.md) 的现行项目约定，包括标签命名和每步最多 3 个业务文件。历史任务记录不代表当前任务状态。
 
 ## 3. Plan 开工与拆分
 
@@ -47,10 +47,11 @@ git log -3 --oneline --decorate
 git branch -vv
 ```
 
-1. 记录分支、起始提交、已有修改、用户本地文件和待交付项。多工作树以当前目录为准，不能把主检出目录、其他工作树和当前分支混用。用户要求同步时先确认跟踪分支，再用 `git pull --ff-only`。分叉或文件冲突先评估，保留本地工作。
-2. 把需求写成“触发操作 → 预期结果 → 验证办法”。UI 先写明有数据、无数据、离线、运行、失败、窄屏的行为。跨端先约定 HTTP 方法、字段、单位、错误、事件顺序和操作归属。
-3. 按文件边界并行，通常同时 2–4 人。一个文件同时只有一位写入者。共享的 App.vue、路由和全局样式指定集成人，其他人先交独立组件。确需隔离时通过 Orca 分配工作树，确认未提交依赖也能被使用。不要从 HEAD 整文件覆盖在途修改。
-4. 每轮临时设计、规格、验收截图和交接记录放在 `.ai-workflow/<日期-主题>/`，本仓库默认忽略这里。长期可复用测试留在 Vue/test 或 Vue/backend/tests。多 worker 不要同时写同一个构建输出目录。
+1. **初始化时确认 Implementer 模型**：若用户尚未明确指定，Plan 须先核实当前环境 Codex 默认会使用的模型，向用户询问并确认本轮 Implementer 使用的模型（默认或显式 `--model <id>`），确认前不擅自启动 worker。
+2. 记录分支、起始提交、已有修改、用户本地文件和待交付项。多工作树以当前目录为准，不能把主检出目录、其他工作树和当前分支混用。用户要求同步时先确认跟踪分支，再用 `git pull --ff-only`。分叉或文件冲突先评估，保留本地工作。
+3. 把需求写成“触发操作 → 预期结果 → 验证办法”。UI 先写明有数据、无数据、离线、运行、失败、窄屏的行为。跨端先约定 HTTP 方法、字段、单位、错误、事件顺序和操作归属。
+4. 按文件边界并行，通常同时 2–4 人。一个文件同时只有一位写入者。共享的 App.vue、路由和全局样式指定集成人，其他人先交独立组件。确需隔离时通过 Orca 分配工作树，确认未提交依赖也能被使用。不要从 HEAD 整文件覆盖在途修改。
+5. 每轮临时设计、规格、验收截图和交接记录放在 `.ai-workflow/<日期-主题>/`，本仓库默认忽略这里。长期可复用测试留在 Vue/test 或 Vue/backend/tests。多 worker 不要同时写同一个构建输出目录。
 
 **给每个 Implementer 的任务单**
 
@@ -74,9 +75,9 @@ git branch -vv
 $orcaCli = if ($env:ORCA_CLI_COMMAND) { $env:ORCA_CLI_COMMAND } elseif ($env:ORCA_DEV_REPO_ROOT) { 'orca-dev' } else { 'orca' }
 & $orcaCli skills get orchestration
 & $orcaCli chat rename --name Plan --json
-# 每份规格发一次。以下是不同任务的两个示例。
+# 每份规格发一次；须按初始化阶段与用户确认的模型决定是否传 --model，并核对回执中的 model 字段。
 & $orcaCli orchestration worker-start --environment local --worktree current --agent codex --spec-file '.ai-workflow/<本轮>/logic.md' --json
-& $orcaCli orchestration worker-start --environment local --worktree current --agent codex --model gpt-6.3-astra --spec-file '.ai-workflow/<本轮>/visual.md' --json
+& $orcaCli orchestration worker-start --environment local --worktree current --agent codex --model '<已确认模型>' --spec-file '.ai-workflow/<本轮>/visual.md' --json
 ```
 
 需要同时启动多位 worker 时读 `& $orcaCli skills get orchestration --reference references/parallel-start.md`。逐个保存回执中的 runId、taskId、dispatchId、模型与文件范围。Orca 的 next 提示等待自动唤醒时结束当前轮，不在后台轮询收件箱。

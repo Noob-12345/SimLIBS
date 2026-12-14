@@ -87,6 +87,7 @@ export const state = reactive({
     homing: false,
   homeCompleted: false,
   homeError: null as string | null,
+  planCleared: false,
 })
 
 // ---- 位移平台参数记忆（版本化 localStorage 草稿） ----
@@ -294,6 +295,8 @@ function applyStatus(status: StageStatus) {
   state.scriptRunning = status.script_running
   state.scriptPaused = Boolean(status.script_paused)
   state.homing = Boolean(status.homing)
+  if (status.homing === true) state.planCleared = true
+  if (status.script_running === true && !status.homing) state.planCleared = false
   state.homeCompleted = Boolean(status.home_completed)
   state.homeError = typeof status.home_error === 'string' ? status.home_error : null
   // 后端回零失败必须显式透传，避免回零错误被静默吞掉。

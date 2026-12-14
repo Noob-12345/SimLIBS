@@ -21,6 +21,11 @@ export interface AppliedSettings {
   trigger_edge?: SpecTriggerEdge | null
   delay_us?: number | null
   delay_ticks?: number | null
+  // additive 契约：旧后端不返回时保持 undefined；averaging_mode 标识平均方式
+  // （hardware-ss-trigger：硬件逐脉冲单扫；per-trigger-shot：逐发外触发平均；hardware-internal：机内平均）
+  averaging_mode?: string | null
+  // SDK 原始触发模式编号（2 表示硬件外触发），旧后端不返回时保持 undefined
+  sdk_trigger_mode?: number | null
 }
 
 const SPEC_PHASES: SpecPhase[] = ['idle', 'arming', 'waiting-trigger', 'acquiring', 'stopping', 'error']
@@ -348,7 +353,18 @@ function formatAppliedReceipt(settings: AppliedSettings | null | undefined): str
   if (!settings) return ''
   const parts: string[] = []
   if (settings.integration_time_ms != null) parts.push('积分 ' + formatUs(settings.integration_time_ms * 1000) + ' µs')
-  if (settings.averages != null) parts.push('平均 ' + settings.averages + ' 次')
+  if (settings.averages != null) {
+    // 平均方式：hardware-ss-trigger / sdk_trigger_mode=2 为硬件逐脉冲单扫；
+    // per-trigger-shot 为逐发外触发平均（前端按发累加）；其余（含软件内触发的
+    // hardware-internal 与旧后端）保持通用文案，避免软件内触发误标为硬件单扫。
+    if (settings.averaging_mode === 'hardware-ss-trigger' || settings.sdk_trigger_mode === 2) {
+      parts.push('平均 ' + settings.averages + ' 次（硬件逐脉冲单扫）')
+    } else if (settings.averaging_mode === 'per-trigger-shot') {
+      parts.push('平均 ' + settings.averages + ' 次（逐发外触发平均）')
+    } else {
+      parts.push('平均 ' + settings.averages + ' 次')
+    }
+  }
   if (settings.trigger_mode != null) parts.push('触发 ' + (settings.trigger_mode === 'hardware' ? '硬件外触发' : '软件内部触发'))
   if (settings.trigger_edge != null) parts.push('沿 ' + (settings.trigger_edge === 'rising' ? '上升沿' : '下降沿'))
   if (settings.delay_us != null) parts.push('延时 ' + formatUs(settings.delay_us) + ' µs')
@@ -381,11 +397,10 @@ function applyStatus(status: SpectrometerStatus | null | undefined) {
       lastAppliedReceipt = receipt
       specState.appliedNotice = 'SDK 已应用：' + receipt
     }
-  } else if (status.applied_settings === null) {
-    specState.appliedSettings = null
-    specState.appliedNotice = ''
-    lastAppliedReceipt = ''
   }
+  // applied_settings 缺失/null（采集自然结束、旧后端不返回）：回执常驻展示，
+  // 仅在新一轮开始（run_id 变化 / startSpecMeasure）、切换设备或断开连接时清空，
+  // 绝不因采集过快结束而让绿色回执框漏显或闪失。
   specState.connected = status.connected
   specState.acquiring = status.acquiring
   specState.driver = status.driver
@@ -453,6 +468,18 @@ export const specRun = ref<SpecRunGuard | null>(null)
 
 // SSE can deliver the terminal snapshot before the measure POST response arrives.
 let pendingStartTerminals: Map<string, SpectrometerStatus> | undefined
+// 启动竞速窗口内缓存 SSE 到达的最新快照（含 armed/applied 与终态），POST 返回时合并，
+// 避免 armed 事件先于 POST 响应到达时被 trustActive=false 丢弃而漏显回执。
+let pendingStartStatuses: Map<string, SpectrometerStatus> | undefined
+
+// 缓存快照是否比 POST 响应更新：带 applied_settings、已是终态、或帧数/时间戳更新
+function pendingSnapshotIsNewer(cached: SpectrometerStatus, response: SpectrometerStatus): boolean {
+  if (cached.applied_settings != null && response.applied_settings == null) return true
+  if (isTerminalStatus(cached) && !isTerminalStatus(response)) return true
+  if ((cached.frames_acquired ?? 0) > (response.frames_acquired ?? 0)) return true
+  if ((cached.last_acquired_at ?? 0) > (response.last_acquired_at ?? 0)) return true
+  return false
+}
 
 export function specHasOwnedDirectRun(): boolean {
   return specRun.value?.kind === 'direct'
@@ -505,6 +532,13 @@ let reconcileAttempts = 0
 let reconcileInFlight = false
 // 最近一次已渲染的 SDK 应用回执，用于去重（避免每次状态推送重复显示相同回执）
 let lastAppliedReceipt = ''
+
+// 清空常驻回执：新一轮开始、切换设备或断开连接时调用；采集自然结束不清空
+function clearSpecAppliedNotice() {
+  specState.appliedNotice = ''
+  specState.appliedSettings = null
+  lastAppliedReceipt = ''
+}
 
 function activeDirectRun(): SpecRunGuard | null {
   const run = specRun.value
@@ -675,6 +709,11 @@ async function consumeSpecStream(signal: AbortSignal) {
             if (pendingStartTerminals && event.status.run_id != null && isTerminalStatus(event.status)) {
               pendingStartTerminals.set(event.status.run_id, event.status)
             }
+            // 启动竞速窗口内按 run_id 缓存最新快照（armed/applied 与终态都缓存），
+            // POST /measure 返回时合并，保证回执不因竞态漏显。
+            if (pendingStartStatuses && event.status.run_id != null) {
+              pendingStartStatuses.set(event.status.run_id, event.status)
+            }
             const runBefore = activeDirectRun()
             const sameRun = runBefore != null && (event.status.run_id ?? null) === (runBefore.runId ?? null)
             // 只有在帧数增加或时间戳更新时才视为“有意义进展”，避免重复的零帧状态永久抑制看门狗
@@ -743,6 +782,8 @@ export async function captureSpecDark() {
 export async function startSpecMeasure() {
   if (specState.busy) return
   specState.busy = true; specState.error = ''; specState.notice = ''
+  // 新一轮开始：清空上一轮常驻回执，等本轮 armed 事件重新填充
+  clearSpecAppliedNotice()
   let setRunThisCall = false
   try {
     const run = specRun.value
@@ -766,10 +807,15 @@ export async function startSpecMeasure() {
     specState.libsOverlayFrames = []
     const terminalStatuses = new Map<string, SpectrometerStatus>()
     pendingStartTerminals = terminalStatuses
+    pendingStartStatuses = new Map<string, SpectrometerStatus>()
     const response = await request<SpectrometerStatus>('/experiment/spectrometer/measure', payload)
-    const status = response.run_id != null && !isTerminalStatus(response)
-      ? terminalStatuses.get(response.run_id) ?? response
-      : response
+    // 竞速合并：SSE 可能在 POST 返回前已推送 armed/applied（甚至终态）事件。
+    // 若缓存快照比 POST 响应更新（带 applied_settings、已终态或帧数更多），优先采纳缓存，
+    // 保证 specState.appliedNotice 绝不漏显。
+    const cachedStart = response.run_id != null
+      ? (pendingStartStatuses?.get(response.run_id) ?? terminalStatuses.get(response.run_id))
+      : undefined
+    const status = cachedStart && pendingSnapshotIsNewer(cachedStart, response) ? cachedStart : response
     if (!isTerminalStatus(status)) {
       specRun.value = { kind: 'direct', startedAt: Date.now(), runId: status.run_id }; setRunThisCall = true
       // 新一轮直接采集重新获得完整对账预算，避免上一轮耗尽后锁死后续轮次。
@@ -778,9 +824,11 @@ export async function startSpecMeasure() {
     applyStatusTrusted(status, true)
     if (!isTerminalStatus(status)) scheduleSpecReconcile()
     const submittedDelay = payload.delay_us
-    if (specState.appliedSettings) {
-      let receipt = formatAppliedReceipt(specState.appliedSettings)
-      if (submittedDelay != null && specState.appliedSettings.delay_us == null) {
+    // 合并后立即取回执快照：局部变量在后续函数调用间保持收窄，避免 reactive 属性收窄失效
+    const appliedAfterMerge = specState.appliedSettings
+    if (appliedAfterMerge) {
+      let receipt = formatAppliedReceipt(appliedAfterMerge)
+      if (submittedDelay != null && appliedAfterMerge.delay_us == null) {
         receipt += ' · 延时：SDK 未回执（该设备可能不支持积分延时参数）'
       }
       specState.notice = '参数已应用：' + receipt
@@ -795,6 +843,7 @@ export async function startSpecMeasure() {
     clearSpecReconcile()
   } finally {
     pendingStartTerminals = undefined
+    pendingStartStatuses = undefined
     specState.busy = false
   }
 }
@@ -826,6 +875,8 @@ export async function disconnectSpec() {
   try {
     const status = await request<SpectrometerStatus>('/experiment/spectrometer/disconnect', {})
     applyStatus(status)
+    // 断开连接：清空常驻回执，避免下一台设备复用旧回执
+    clearSpecAppliedNotice()
     specState.notice = '光谱仪已断开'
     specRun.value = null
   } catch (e) {

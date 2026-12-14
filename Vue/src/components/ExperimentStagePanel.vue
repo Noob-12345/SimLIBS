@@ -21,7 +21,7 @@ import {
 import { trailHistory } from '../lib/stageTrailHistory'
 import { TRAIL_SHOW_LEGACY_LABEL } from '../lib/stageTrailText'
 
-import { STAGE_PATTERNS, type PatternId, type LineMode, fitFrame, frameFromCorners, unionFrame, type ScreenFrame, stageBoundsError, clearStageBoundsError, validateStageScriptBounds } from '../lib/stageTrajectory'
+import { STAGE_PATTERNS, type PatternId, type LineMode, fitFrame, frameFromCorners, unionFrame, type ScreenFrame, stageBoundsError, clearStageBoundsError, showStageBoundsError, STAGE_BOUNDS_ERROR_HOLD_MS, validateStageScriptBounds } from '../lib/stageTrajectory'
 import { inspectedShot } from '../lib/oneClickSelection'
 import { sanitizeDecimalInput, sanitizeIntegerInput } from '../lib/numericInput'
 import StageTrajectoryScreen from './StageTrajectoryScreen.vue'
@@ -87,6 +87,8 @@ watch(movingOrHoming, (busy, wasBusy) => {
 // movingOrHoming watcher never sees a rising edge, so initialize the frozen
 // projection once mounted; the first live samples keep that fixed geometry.
 onMounted(() => {
+  // 挂载时已处于回零：同步清除黄色计划轨迹。
+  if (state.homing) state.planCleared = true
   if (movingOrHoming.value && frozenFrame.value === null) {
     homeHeld.value = homePending.value || homingActive.value
     motionOrigin.value = { x: state.xPos, y: state.yPos }
@@ -98,6 +100,8 @@ onMounted(() => {
 // explicitly when idle; a mere status update never does. resetHold re-anchors.
 function releaseHoldForNewPlan() {
   if (!movingOrHoming.value) resetHold()
+  // 用户修改轨迹参数即恢复黄色计划轨迹显示。
+  state.planCleared = false
 }
 function onSelectPattern(id: PatternId) {
   selectPattern(id)
@@ -122,7 +126,7 @@ function onSetMode(mode: LineMode) {
 function computeFixedFrame(): ScreenFrame | null {
   const origin = motionOrigin.value ?? { x: state.xPos, y: state.yPos }
   const world: Array<[number, number]> = []
-  for (const point of trajectory.value.points) world.push([origin.x + point[0], origin.y + point[1]])
+  for (const point of screenPoints.value) world.push([origin.x + point[0], origin.y + point[1]])
   for (const segment of trailRenderSegments.value) {
     for (const point of segment.points) world.push(point)
   }
@@ -203,9 +207,9 @@ const liveOutOfRange = computed(() => {
   return Boolean(text)
 })
 
-// 用户修改脚本、移动/回零平台或更新安全限位时自动清除旧的超限红点。
+// 用户修改脚本或更新安全限位时清除旧的超限红点；实时坐标微抖动不再秒清超限提示。
 watch(
-  () => [state.scriptText, state.xPos, state.yPos,
+  () => [state.scriptText,
     state.travelLimits.calibrated, state.travelLimits.x_min,
     state.travelLimits.x_max, state.travelLimits.y_min, state.travelLimits.y_max],
   () => clearStageBoundsError(),
@@ -456,6 +460,7 @@ function selectPattern(id: PatternId) {
 function onRawInput(event: Event) {
   state.scriptText = (event.target as HTMLTextAreaElement).value
   customScript.value = true
+  state.planCleared = false
 }
 
 const selectedPattern = computed(() => STAGE_PATTERNS.find(item => item.id === selected.value) ?? STAGE_PATTERNS[0])
@@ -517,6 +522,8 @@ const trajectory = computed<{ points: Array<[number, number]>; range: string }>(
     range: formatNumber(width) + ' × ' + formatNumber(height) + ' mm',
   }
 })
+// 双轴回零期间隐藏黄色计划轨迹（保留下方参数与脚本），其余时间按当前轨迹显示。
+const screenPoints = computed(() => (state.planCleared ? [] : trajectory.value.points))
 
 const boundsLabelMax = computed(() => {
   const limits = state.travelLimits
@@ -631,16 +638,30 @@ function onHomeBoth() {
   // 否则空闲回退到实时坐标会让整条黄色路线随十字准星滑动。
   trailHistory.breakTrail()
   resetHold()
+  // 双轴回零立即清除黄色计划轨迹；请求失败且未进入 homing 时恢复，避免误清。
+  const prevCleared = state.planCleared
+  state.planCleared = true
   homePending.value = true
-  void runAction('正在双轴回零…', async () => {
-    await homeStage('both')
-  }).finally(() => {
-    // 请求已 settle 但首个 homing/运动状态可能尚未到达：宽限后释放，
-    // 既覆盖桥接旧固件不报 homing 的情况，又不会在失败时卡死冻结。
-    setTimeout(() => {
-      if (!homingActive.value && !isMoving.value) homePending.value = false
-    }, 1500)
-  })
+  if (state.busy) return
+  state.busy = true
+  state.error = ''
+  state.notice = ''
+  void (async () => {
+    try {
+      await homeStage('both')
+      state.notice = '正在双轴回零…'
+    } catch (e) {
+      if (!state.homing) state.planCleared = prevCleared
+      state.error = e instanceof Error ? e.message : '操作失败'
+    } finally {
+      state.busy = false
+      // 请求已 settle 但首个 homing/运动状态可能尚未到达：宽限后释放，
+      // 既覆盖桥接旧固件不报 homing 的情况，又不会在失败时卡死冻结。
+      setTimeout(() => {
+        if (!homingActive.value && !isMoving.value) homePending.value = false
+      }, 1500)
+    }
+  })()
 }
 
 function onClearTrail() {
@@ -673,7 +694,10 @@ async function onExec() {
   }
   const violation = validateStageScriptBounds(state.scriptText, state.xPos, state.yPos, state.travelLimits)
   if (violation) {
-    stageBoundsError.value = violation
+    showStageBoundsError(violation, {
+      durationMs: STAGE_BOUNDS_ERROR_HOLD_MS,
+      onExpire: () => { if (state.error === violation.message) state.error = '' },
+    })
     state.error = violation.message
     state.notice = ''
     return
@@ -685,12 +709,15 @@ async function onExec() {
     return
   }
   // 执行时把当下硬件位置记为轨迹起点，屏幕亮点随之对齐。
+  // 校验通过准备执行：恢复黄色计划轨迹显示。
+  state.planCleared = false
   state.runOrigin = { x: state.xPos, y: state.yPos }
   beginTrailRun('script', [state.xPos, state.yPos])
   resetHold()
   void runAction(undefined, () => execStageScript())
 }
 function onResume() {
+  state.planCleared = false
   // 继续运行走原网格剩余步骤，保留已走红色轨迹以便无缝续画。
   void runAction('已继续运行', () => resumeStageScript())
 }
@@ -732,7 +759,7 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 
     <!-- 实时轨迹屏：缩放、拖动、红色已走 / 黄色计划 -->
     <StageTrajectoryScreen
-      :points="trajectory.points"
+      :points="screenPoints"
       :run-origin="displayOrigin"
       :trail-segments="trailRenderSegments"
       :active-trail-id="activeTrailId"

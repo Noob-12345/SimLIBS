@@ -294,27 +294,45 @@ internal string HandleLine(string line)
         {
             if (Handle < 0) return "{\"error\":\"未连接，请先 connect\"}";
             string error;
-            var cfg = BuildConfig(line, out error);
+            bool singleScanTrigger = ReadJsonValue(line, "single_scan_trigger") == "true";
+            var cfg = BuildConfig(line, out error, singleScanTrigger: singleScanTrigger);
             if (cfg == null) return "{\"error\":\"" + JsonEscape(error) + "\"}";
             IntPtr pCfg = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(MeasConfigType)));
             try
             {
-                Marshal.StructureToPtr(cfg.Value, pCfg, false);
+                if (Measuring)
+                {
+                    try { StopMeasure(Handle); } catch { }
+                    Measuring = false;
+                }
+                bool ssFallback = false;
+                MeasConfigType c = cfg.Value;
+                Marshal.StructureToPtr(c, pCfg, false);
                 int ret = PrepareMeasure(Handle, pCfg);
+                if (ret != 0 && c.m_Trigger_Mode == 2)
+                {
+                    c.m_Trigger_Mode = (byte)TriggerModeSdk.Hardware;
+                    if (c.m_NrAverages > 1) c.m_NrAverages = 1;
+                    Marshal.StructureToPtr(c, pCfg, false);
+                    ret = PrepareMeasure(Handle, pCfg);
+                    ssFallback = true;
+                }
                 if (ret != 0) return "{\"error\":\"AVS_PrepareMeasure 返回 " + ret + "（采集参数被 SDK 拒绝）\"}";
                 ret = MeasureFn(Handle, IntPtr.Zero, 1);
                 if (ret != 0) return "{\"error\":\"AVS_Measure 返回 " + ret + "\"}";
                 Measuring = true;
+                byte triggerModeSdk = c.m_Trigger_Mode;
                 return "{\"armed\":true,\"started\":true,\"applied_settings\":{"
-                    + "\"integration_time_ms\":" + JsonNum(cfg.Value.m_IntegrationTime) + ","
-                    + "\"averages\":" + cfg.Value.m_NrAverages + ","
-                    + "\"trigger_mode\":\"" + (cfg.Value.m_Trigger_Mode == 1 ? "hardware" : "software") + "\","
+                    + "\"integration_time_ms\":" + JsonNum(c.m_IntegrationTime) + ","
+                    + "\"averages\":" + c.m_NrAverages + ","
+                    + "\"trigger_mode\":\"" + (triggerModeSdk == 1 || triggerModeSdk == 2 ? "hardware" : "software") + "\","
                     + "\"trigger_edge\":\"" + JsonEscape(TriggerEdge) + "\","
-                    + "\"delay_us\":" + JsonNum(DelayUsFromTicks(cfg.Value.m_IntegrationDelay)) + ","
-                    + "\"delay_ticks\":" + cfg.Value.m_IntegrationDelay + "},"
-                    + "\"sdk\":{\"trigger_mode\":" + cfg.Value.m_Trigger_Mode + ","
-                    + "\"trigger_source\":" + cfg.Value.m_Trigger_Source + ","
-                    + "\"trigger_source_type\":" + cfg.Value.m_Trigger_SourceType + "}}";
+                    + "\"delay_us\":" + JsonNum(DelayUsFromTicks(c.m_IntegrationDelay)) + ","
+                    + "\"delay_ticks\":" + c.m_IntegrationDelay + "},"
+                    + "\"sdk\":{\"trigger_mode\":" + triggerModeSdk + ","
+                    + "\"trigger_source\":" + c.m_Trigger_Source + ","
+                    + "\"trigger_source_type\":" + c.m_Trigger_SourceType + "},"
+                    + "\"ss_trigger_fallback\":" + (ssFallback ? "true" : "false") + "}";
             }
             finally { Marshal.FreeHGlobal(pCfg); }
         }
@@ -331,7 +349,7 @@ internal string HandleLine(string line)
         /// SDK 不表达上升/下降沿：仅接受 trigger_edge=rising（映射为 EDGE 默认边沿触发），
         /// falling 显式拒绝（不支持），其他值报错 —— 绝不静默忽略。
         /// </summary>
-        internal MeasConfigType? BuildConfig(string line, out string error, bool dark = false)
+        internal MeasConfigType? BuildConfig(string line, out string error, bool dark = false, bool singleScanTrigger = false)
         {
             error = null;
             double integrationTime = ParseDouble(ReadJsonValue(line, "integration_time_ms"), 1.05);
@@ -377,7 +395,7 @@ internal string HandleLine(string line)
                 return null;
             }
             uint delayTicks = (uint)delayTicksD;
-            byte triggerModeSdk = triggerMode == "hardware" ? (byte)1 : (byte)0;
+            byte triggerModeSdk = triggerMode == "hardware" ? (singleScanTrigger ? (byte)2 : (byte)1) : (byte)0;
             byte triggerSourceSdk = triggerMode == "hardware" ? (byte)TriggerSourceSdk.External : TriggerSource;
             if (triggerSource == "internal") triggerSourceSdk = (byte)TriggerSourceSdk.Synchronized;
             else if (triggerSource == "external") triggerSourceSdk = (byte)TriggerSourceSdk.External;

@@ -127,6 +127,9 @@
 
     <p class="spec-summary">{{ compactSettingsSummary }}</p>
 
+    <!-- SDK 应用回执：常驻绿色回执框，紧贴摘要下方、参数区上方，首屏一眼可见 -->
+    <p v-if="activeState.appliedNotice" class="spec-receipt">{{ activeState.appliedNotice }}</p>
+
     <!-- 参数区：保留实际输入、µs、LIBS 延时/帧数与 SDK 回执 -->
     <details v-if="driver === 'andor' && !compactWorkbench" class="spec-andor-detect" :open="andorDetectOpen">
       <summary class="spec-andor-detect-summary">Andor SDK 检测：{{ andorState.found ? '已找到' : '未找到' }}</summary>
@@ -180,7 +183,6 @@
     </div>
     <p v-if="spectrometerDevices.error" class="error-text" role="alert">{{ spectrometerDevices.error }}</p>
     <p v-if="driver === 'avantes' && validationError" class="error-text" role="alert">{{ validationError }}</p>
-    <p v-if="activeState.appliedNotice" class="spec-receipt">{{ activeState.appliedNotice }}</p>
     <p v-if="driver === 'andor' && andorValidationError" class="error-text" role="alert">{{ andorValidationError }}</p>
     <div v-if="driver === 'avantes'" class="spec-watch">
       <button type="button" class="spec-watch-head" :aria-expanded="watchExpanded" @click="watchExpanded = !watchExpanded">
@@ -332,9 +334,17 @@ const showProgress = computed(() => {
 })
 
 // 连续采集没有目标帧数上限，进度按已采帧数展示；LIBS / 时序模式才显示 帧数/总帧数
-// 硬件外触发平均累计进度：仅 Avantes 采集且目标平均次数 > 1 时附带“平均 x/y 发”
-const averagesProgressText = computed(() => {
+// 采集中且目标平均次数 > 1 时展示平均状态：逐发外触发平均显示累计进度“· 平均 x/y 发”；
+// 硬件逐脉冲单扫显示“（硬件 N 发平均）”；软件内触发（hardware-internal 且非外触发）显示“（机内 N 次平均）”，
+// 避免软件内触发误标为“发”或“逐脉冲单扫”。
+const averagesBadgeText = computed(() => {
   if (driver.value !== 'avantes' || !specState.acquiring || specState.averagesTarget <= 1) return ''
+  const applied = specState.appliedSettings
+  const hwSingleShot = applied?.averaging_mode === 'hardware-ss-trigger' || applied?.sdk_trigger_mode === 2
+  if (hwSingleShot) return '（硬件 ' + specState.averagesTarget + ' 发平均）'
+  if (applied?.averaging_mode === 'hardware-internal' && specState.triggerMode !== 'hardware') {
+    return '（机内 ' + specState.averagesTarget + ' 次平均）'
+  }
   return ' · 平均 ' + specState.averagesProgress + '/' + specState.averagesTarget + ' 发'
 })
 const progressText = computed(() => {
@@ -342,7 +352,7 @@ const progressText = computed(() => {
     ? activeState.value.mode
     : (driver.value === 'andor' ? andorDraft.mode : specDraft.mode)
   if (mode === 'continuous') return '已采 ' + activeState.value.framesAcquired + ' 帧'
-  return activeState.value.framesAcquired + ' / ' + activeState.value.frameCount + ' 帧' + averagesProgressText.value
+  return activeState.value.framesAcquired + ' / ' + activeState.value.frameCount + ' 帧' + averagesBadgeText.value
 })
 
 // 一键联合采集将使用这些 LIBS 设置：让用户一键前就能看清并修改
@@ -651,7 +661,7 @@ const statusPeak = computed(() => {
 const statusSaturated = computed(() => activeState.value.saturated)
 
 const acquiringPillText = computed(() => {
-  const avg = averagesProgressText.value
+  const avg = averagesBadgeText.value
   if (activeState.value.triggerMode === 'hardware') return '等待外触发…' + avg
   if (activeState.value.framesAcquired <= 0) return '等待首帧…' + avg
   return '采集中…（第 ' + activeState.value.framesAcquired + ' 帧）' + avg
@@ -818,6 +828,9 @@ onMounted(async () => {
 function onDeviceChange(event: Event) {
   const value = (event.target as HTMLSelectElement).value
   if (value && value !== spectrometerDevices.selectedId) void selectSpectrometer(value)
+  // 切换设备：清空上一台设备的常驻回执，避免旧回执串到新设备
+  specState.appliedNotice = ''
+  specState.appliedSettings = null
 }
 async function onRecheck() {
   await probeSpectrometers()
@@ -947,7 +960,9 @@ onBeforeUnmount(() => { resizeObserver?.disconnect(); resizeObserver = null })
 .rb-item.is-saturated { color: var(--bad); font-weight: 600 }
 .rb-item.is-saturated b { color: var(--bad) }
 .rb-item.is-normal { color: var(--good) }
-.rb-item.is-phase { gap: 6px; justify-content: flex-end }
+/* 阶段列允许换行且不截断：窄宽下“· 平均 x/y 发”完整可见，槽位定宽 + tabular-nums 保持不跳动 */
+.rb-item.is-phase { gap: 6px; justify-content: flex-end; flex-wrap: wrap; row-gap: 2px; min-width: 0 }
+.rb-item.is-phase > * { overflow: visible; text-overflow: clip }
 @container spec-viewport (max-width: 679px) {
   .spec-readout-band { grid-template-columns: minmax(165px, 1.35fr) minmax(80px, 0.65fr) minmax(150px, 1.2fr); gap: 3px 10px }
   .rb-sat { justify-content: flex-end }
@@ -962,18 +977,20 @@ onBeforeUnmount(() => { resizeObserver?.disconnect(); resizeObserver = null })
 
 :global(.detail-shell.is-device) { container-type: inline-size }
 
-.spec-panel.is-standalone { display: grid; grid-template-columns: minmax(260px, 360px) minmax(0, 1fr); grid-template-rows: auto max-content max-content max-content minmax(0, 1fr) auto; gap: 12px; align-content: start; min-width: 0 }
+.spec-panel.is-standalone { display: grid; grid-template-columns: minmax(260px, 360px) minmax(0, 1fr); grid-template-rows: auto max-content max-content max-content max-content minmax(0, 1fr) auto auto; gap: 12px; align-content: start; min-width: 0 }
 .spec-panel.is-standalone .spec-head { grid-column: 1 / -1; grid-row: 1 }
 .spec-panel.is-standalone .spec-common-actions { grid-column: 1; grid-row: 2 }
 .spec-panel.is-standalone .spec-summary { grid-column: 1; grid-row: 3 }
-.spec-panel.is-standalone .spec-params-bar { grid-column: 1; grid-row: 4 }
+.spec-panel.is-standalone .spec-receipt { grid-column: 1; grid-row: 4 }
+.spec-panel.is-standalone .spec-params-bar { grid-column: 1; grid-row: 5 }
 .spec-panel.is-standalone .spec-common-actions,
 .spec-panel.is-standalone .spec-summary,
+.spec-panel.is-standalone .spec-receipt,
 .spec-panel.is-standalone .spec-params-bar { align-self: start }
-.spec-panel.is-standalone .spec-viewport { grid-column: 2; grid-row: 2 / 6; min-height: 440px; display: flex; flex-direction: column }
+.spec-panel.is-standalone .spec-viewport { grid-column: 2; grid-row: 2 / 7; min-height: 440px; display: flex; flex-direction: column }
 .spec-panel.is-standalone .spec-save-row { margin-top: auto; border-top: 1px solid var(--border); background: var(--panel-soft) }
-.spec-panel.is-standalone .spec-andor-detect { grid-column: 1 / -1; grid-row: 6 }
-.spec-panel.is-standalone .spec-watch { grid-column: 1 / -1; grid-row: 7 }
+.spec-panel.is-standalone .spec-andor-detect { grid-column: 1 / -1; grid-row: 7 }
+.spec-panel.is-standalone .spec-watch { grid-column: 1 / -1; grid-row: 8 }
 .spec-panel.is-standalone .spec-alert { grid-column: 1 / -1 }
 @container (max-width: 800px) {
   .spec-panel.is-standalone { grid-template-columns: minmax(0, 1fr) }
@@ -981,6 +998,7 @@ onBeforeUnmount(() => { resizeObserver?.disconnect(); resizeObserver = null })
   .spec-panel.is-standalone .spec-viewport,
   .spec-panel.is-standalone .spec-common-actions,
   .spec-panel.is-standalone .spec-summary,
+  .spec-panel.is-standalone .spec-receipt,
   .spec-panel.is-standalone .spec-params-bar,
   .spec-panel.is-standalone .spec-andor-detect,
   .spec-panel.is-standalone .spec-watch,

@@ -13,7 +13,7 @@ import unittest
 
 import numpy as np
 from simlibs_ui.spectrum_sif import decode as sif
-from simlibs_ui.spectrum_avantes import decode as ava
+from simlibs_ui.spectrum_avantes import decode as ava, encode_avs84
 
 REF = Path(os.environ.get('SIMLIBS_FORMAT_REFERENCES', Path(__file__).parents[2]/'.ai-workflow/20261117-spectrum-browser/references'))
 
@@ -112,6 +112,83 @@ class Instruments(unittest.TestCase):
                 np.testing.assert_array_equal(actual['curves']['dark'],expected[:,2])
             coef=struct.unpack_from('<5f',data,296)
             np.testing.assert_allclose(actual['x'],np.polynomial.polynomial.polyval(np.arange(first,last+1),coef))
+
+class Avs84EncodeRegression(unittest.TestCase):
+    """Regression tests for the AvaSoft 8-compatible AVS84 encoder."""
+
+    def _tail(self):
+        return (
+            b'\x00' * 12
+            + struct.pack('<f', 1.0)
+            + b'\x00' * 5
+            + struct.pack('<f', 100.0) * 471
+            + struct.pack('<f', 0.0) * 471
+        )
+
+    def test_avs84_2048_exact_header_and_tail(self):
+        count = 2048
+        wavelengths = [244.9 + (415.36 - 244.9) * i / (count - 1) for i in range(count)]
+        scope = [float(i) for i in range(count)]
+        data = encode_avs84(wavelengths, scope, dark=[0.0] * count, reference=[0.0] * count,
+                            timestamp_label=59965788, dark_timestamp_label=2125159419,
+                            sequence_index=25)
+        self.assertEqual(len(data), 36885)
+        block_length = struct.unpack_from('<I', data, 6)[0]
+        self.assertEqual(block_length, 36869)
+        self.assertEqual(data[:6], b'AVS84\x01')
+        self.assertEqual(data[88], 0x02)
+        self.assertEqual(struct.unpack_from('<I', data, 130)[0], 59965788)
+        self.assertEqual(struct.unpack_from('<I', data, 134)[0], 2125159419)
+        self.assertEqual(struct.unpack_from('<3f', data, 142), (32.0, 0.0, 2850.0))
+        self.assertEqual(data[327], 25)
+        tail_off = 328 + count * 16
+        self.assertEqual(data[tail_off:], self._tail())
+        self.assertEqual(len(self._tail()), 3789)
+        real = Path(r'D:\LIBS\calibration curve\Al_calibration\Al1\1809309U1_0001.Raw8')
+        if real.is_file():
+            real_data = real.read_bytes()
+            self.assertEqual(data[tail_off:], real_data[tail_off:])
+
+    def test_avs84_roundtrip_lossless(self):
+        count = 2048
+        wavelengths = [244.9 + (415.36 - 244.9) * i / (count - 1) for i in range(count)]
+        scope = [float(i % 97) for i in range(count)]
+        data = encode_avs84(wavelengths, scope, dark=[0.0] * count, reference=[0.0] * count,
+                            integration_ms=2.5, integration_delay_ticks=7, averages=4,
+                            trigger_mode=2, trigger_source=3, trigger_source_type=1)
+        parsed = ava(data)
+        self.assertEqual(parsed['metadata']['trailing_bytes'], 0)
+        frame = parsed['frames'][0]
+        self.assertAlmostEqual(frame['metadata']['integration_ms'], 2.5, places=5)
+        self.assertEqual(frame['metadata']['integration_delay'], 7)
+        self.assertEqual(frame['metadata']['averages'], 4)
+        self.assertEqual(frame['metadata']['trigger_mode'], 2)
+        self.assertEqual(frame['metadata']['trigger_source'], 3)
+        self.assertEqual(frame['metadata']['trigger_source_type'], 1)
+        np.testing.assert_allclose(frame['x'], wavelengths)
+        np.testing.assert_allclose(frame['curves']['scope'], scope)
+        np.testing.assert_allclose(frame['curves']['dark'], [0.0] * count)
+        coefs = struct.unpack_from('<5d', data, 158)
+        rebuilt = np.polyval(coefs[::-1], np.arange(count, dtype=float))
+        np.testing.assert_allclose(rebuilt, wavelengths, rtol=1e-6, atol=1e-4)
+
+    def test_avs84_dark_only_and_variable_pixel_counts(self):
+        for count in (64, 2048):
+            wavelengths = [200.0 + 0.1 * i for i in range(count)]
+            scope = [float(i) for i in range(count)]
+            data = encode_avs84(wavelengths, scope, dark=[0.5] * count)
+            self.assertEqual(len(data), 328 + count * 16 + 3789)
+            block_length = struct.unpack_from('<I', data, 6)[0]
+            self.assertEqual(block_length, 312 + count * 16 + 3789)
+            self.assertEqual(data[88], 0x02)
+            parsed = ava(data)
+            self.assertEqual(parsed['metadata']['trailing_bytes'], 0)
+            frame = parsed['frames'][0]
+            np.testing.assert_allclose(frame['x'], wavelengths)
+            np.testing.assert_allclose(frame['curves']['scope'], scope)
+            np.testing.assert_allclose(frame['curves']['dark'], [0.5] * count)
+            tail_off = 328 + count * 16
+            self.assertEqual(data[tail_off:], self._tail())
 
 
 if __name__=='__main__':unittest.main()

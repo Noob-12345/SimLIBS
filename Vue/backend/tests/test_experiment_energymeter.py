@@ -2052,5 +2052,83 @@ class DeferredGateTests(unittest.TestCase):
 
 
 
+class VisaTimeoutRecoveryTests(unittest.TestCase):
+    """回归：set_params 遇到 0xBFFF0015 / VISA 超时自动重建会话并重试一次。"""
+
+    class _FakeSessionClient:
+        def __init__(self, always_fail=False):
+            self.always_fail = always_fail
+            self.fail_next = False
+            self.closed = False
+            self.set_calls = 0
+
+        def start(self):
+            return self
+
+        def request(self, cmd, args=None, timeout=None):
+            if cmd == 'open':
+                return {
+                    'resource_name': 'USB0::PM100USB', 'model_name': 'PM100USB',
+                    'serial_number': 'SN', 'sensor_name': 'ES220C',
+                    'is_energy_sensor': True,
+                    'hardware': {'measurement_mode': 'energy', 'range_unit': 'J',
+                                'wavelength_nm': 532.0, 'wavelength_min_nm': 193,
+                                'wavelength_max_nm': 20000, 'range_current': 0.0069,
+                                'trigger_threshold': 2.0, 'trigger_threshold_min': 0.0,
+                                'trigger_threshold_max': 100.0},
+                }
+            if cmd == 'set_params':
+                self.set_calls += 1
+                if self.always_fail or self.fail_next:
+                    self.fail_next = False
+                    return {'ok': False, 'error': 'wavelength_nm：设置波长失败（0xBFFF0015）'}
+                return {'ok': True, 'data': {k: v for k, v in args.items() if k != 'mode'}}
+            if cmd == 'measure':
+                return {'value': None, 'unit': 'J', 'timeout': True}
+            if cmd == 'close':
+                self.closed = True
+                return {'closed': True}
+            return {}
+
+        def close(self):
+            self.closed = True
+
+    def _manager(self, make_client):
+        opened = []
+
+        def factory(dll, arch):
+            client = make_client()
+            opened.append(client)
+            return client
+
+        manager = em.EnergyMeterManager(client_factory=factory)
+        return manager, opened
+
+    def test_set_params_recovers_from_visa_timeout_0xBFFF0015_by_reopening_session(self):
+        manager, opened = self._manager(lambda: self._FakeSessionClient())
+        self.addCleanup(manager.stop)
+        status = manager.start_deferred()
+        self.assertTrue(status['connected'])
+        self.assertTrue(status['monitoring'])
+        self.assertIsNone(status['last_error'])
+        self.assertEqual(len(opened), 1)
+        manager.pause()
+        opened[0].fail_next = True
+        status = manager.start_deferred(wavelength_nm=532)
+        self.assertTrue(status['connected'])
+        self.assertTrue(status['monitoring'])
+        self.assertIsNone(status['last_error'])
+        self.assertEqual(len(opened), 2)
+        self.assertTrue(opened[0].closed)
+
+    def test_set_params_timeout_fails_cleanly_if_retry_also_times_out(self):
+        manager, opened = self._manager(lambda: self._FakeSessionClient(always_fail=True))
+        self.addCleanup(manager.stop)
+        with self.assertRaises(em.EnergyMeterError) as ctx:
+            manager.start_deferred()
+        self.assertIn('0xBFFF0015', str(ctx.exception))
+        self.assertEqual(len(opened), 2)
+
+
 if __name__ == '__main__':
     unittest.main()
