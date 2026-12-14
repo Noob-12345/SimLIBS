@@ -295,6 +295,7 @@ internal string HandleLine(string line)
             if (Handle < 0) return "{\"error\":\"未连接，请先 connect\"}";
             string error;
             bool singleScanTrigger = ReadJsonValue(line, "single_scan_trigger") == "true";
+            bool continuousStream = ReadJsonValue(line, "continuous_stream") == "true";
             var cfg = BuildConfig(line, out error, singleScanTrigger: singleScanTrigger);
             if (cfg == null) return "{\"error\":\"" + JsonEscape(error) + "\"}";
             IntPtr pCfg = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(MeasConfigType)));
@@ -307,18 +308,28 @@ internal string HandleLine(string line)
                 }
                 bool ssFallback = false;
                 MeasConfigType c = cfg.Value;
+                // Hardware external trigger must always expose a single shot per laser
+                // pulse: the SDK averages m_NrAverages scans within ONE trigger event,
+                // dragging in dark scans instead of waiting for independent pulses.
+                // Force single-shot exposure whenever the trigger mode is hardware.
+                if (c.m_Trigger_Mode == 1 || c.m_Trigger_Mode == 2)
+                {
+                    if (c.m_NrAverages > 1) c.m_NrAverages = 1;
+                }
                 Marshal.StructureToPtr(c, pCfg, false);
                 int ret = PrepareMeasure(Handle, pCfg);
                 if (ret != 0 && c.m_Trigger_Mode == 2)
                 {
                     c.m_Trigger_Mode = (byte)TriggerModeSdk.Hardware;
-                    if (c.m_NrAverages > 1) c.m_NrAverages = 1;
                     Marshal.StructureToPtr(c, pCfg, false);
                     ret = PrepareMeasure(Handle, pCfg);
                     ssFallback = true;
                 }
                 if (ret != 0) return "{\"error\":\"AVS_PrepareMeasure 返回 " + ret + "（采集参数被 SDK 拒绝）\"}";
-                ret = MeasureFn(Handle, IntPtr.Zero, 1);
+                // continuous_stream arms the SDK once (nMsr = -1): every external TTL
+                // rising edge fires exactly one scan, no per-shot USB re-arm dead zone.
+                short nMsr = continuousStream ? (short)(-1) : (short)1;
+                ret = MeasureFn(Handle, IntPtr.Zero, nMsr);
                 if (ret != 0) return "{\"error\":\"AVS_Measure 返回 " + ret + "\"}";
                 Measuring = true;
                 byte triggerModeSdk = c.m_Trigger_Mode;
@@ -332,7 +343,8 @@ internal string HandleLine(string line)
                     + "\"sdk\":{\"trigger_mode\":" + triggerModeSdk + ","
                     + "\"trigger_source\":" + c.m_Trigger_Source + ","
                     + "\"trigger_source_type\":" + c.m_Trigger_SourceType + "},"
-                    + "\"ss_trigger_fallback\":" + (ssFallback ? "true" : "false") + "}";
+                    + "\"ss_trigger_fallback\":" + (ssFallback ? "true" : "false") + ","
+                    + "\"continuous_stream\":" + (continuousStream ? "true" : "false") + "}";
             }
             finally { Marshal.FreeHGlobal(pCfg); }
         }

@@ -620,9 +620,9 @@ watch(() => [props.points, props.fullScale, props.unitLabel, props.selectedShotI
 
 <style scoped>
 /* 画布占满父容器并相对定位，承载右上角「回到实时」浮层胶囊。 */
-.energy-trend-wrap { position: relative; width: 100%; height: 100%; min-height: 120px }
+.energy-trend-wrap { position: relative; width: 100%; height: 100%; min-height: 100px }
 /* 图表高度跟随容器自适应：矮面板不再被固定 220px 撑出半张图，ResizeObserver 负责缩小/放大后重绘。 */
-.energy-trend-canvas { display: block; width: 100%; height: 100%; min-height: 120px }
+.energy-trend-canvas { display: block; width: 100%; height: 100%; min-height: 100px }
 .energy-trend-canvas.zoomed { cursor: grab }
 .energy-trend-canvas.dragging { cursor: grabbing }
 /* 历史查看态右上角的小巧胶囊按钮，不遮挡坐标轴与脉冲。 */

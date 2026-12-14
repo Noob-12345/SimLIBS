@@ -2202,6 +2202,102 @@ class Raw8SaveTests(unittest.TestCase):
                 mgr.save_raw8_files(tmp)
 
 
+class ClearPreviewTests(unittest.TestCase):
+    """清除预览光谱回归：清空帧与计数、保留连接与暗谱、采集中拒绝。"""
+
+    def _wait_acquired(self, mgr, count, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline and mgr.status()['frames_acquired'] < count:
+            time.sleep(0.02)
+        return mgr.status()
+
+    def test_clear_after_single_and_libs_frames(self):
+        client = _LifecycleClient(
+            frames=[[100.0, 200.0, 300.0, 400.0], [1.0, 2.0, 3.0, 4.0]])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.capture_dark(integration_time_ms=2.0, averages=2)
+        mgr.start_measure(mode='single', integration_time_ms=3.0)
+        status = self._wait_acquired(mgr, 1)
+        self.assertEqual(status['frames_acquired'], 1)
+        self.assertTrue(status['has_latest_frame'])
+        run = mgr.run
+        self.assertIsNotNone(run)
+        cleared = mgr.clear_preview()
+        self.assertEqual(cleared['intensities'], [])
+        self.assertEqual(cleared['frames_acquired'], 0)
+        self.assertEqual(cleared['preview_frame_count'], 0)
+        self.assertFalse(cleared['has_latest_frame'])
+        self.assertIsNone(cleared['peak_intensity'])
+        self.assertIsNone(mgr.read_latest())
+        # 连接状态与暗谱保留
+        self.assertTrue(cleared['connected'])
+        self.assertEqual(cleared['wavelengths'], [200.0, 300.0, 400.0, 500.0])
+        self.assertTrue(cleared['has_dark'])
+        self.assertIsNotNone(cleared['dark_captured_at'])
+        # 旧 run 的计数与最近帧一并清空
+        self.assertEqual(run.frames_acquired, 0)
+        self.assertIsNone(run.latest_frame)
+        self.assertIsNone(run.last_acquired_at)
+        self.assertIsNone(run.stop_error)
+        # 用户参数设置保留
+        self.assertEqual(cleared['mode'], 'single')
+        self.assertEqual(cleared['integration_time_ms'], 3.0)
+        self.assertEqual(cleared['averages'], 1)
+        self.assertEqual(cleared['frame_count'], 50)
+        self.assertFalse(cleared['subtract_dark'])
+        # 清除后只剩暗谱：保存仍可按纯暗谱落盘
+        with tempfile.TemporaryDirectory() as tmp:
+            result = mgr.save_raw8_files(tmp)
+            self.assertEqual(result['count'], 1)
+            self.assertTrue(result['is_dark_only'])
+            self.assertTrue(result['files'][0].endswith('_dark.RAW8'))
+
+    def test_clear_libs_frames_keeps_settings(self):
+        client = _LifecycleClient(
+            frames=[[10.0, 20.0, 30.0, 40.0], [5.0, 6.0, 7.0, 8.0]])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        # libs 模式强制硬件触发；averages 保持默认 1，2 个 ready 帧即 2 帧。
+        mgr.start_measure(mode='libs', frame_count=2, interval_ms=5,
+                          subtract_dark=True, integration_time_ms=4.0)
+        status = self._wait_acquired(mgr, 2)
+        self.assertEqual(status['frames_acquired'], 2)
+        self.assertEqual(status['preview_frame_count'], 2)
+        cleared = mgr.clear_preview()
+        self.assertEqual(cleared['frames_acquired'], 0)
+        self.assertEqual(cleared['preview_frame_count'], 0)
+        self.assertEqual(cleared['mode'], 'libs')
+        self.assertEqual(cleared['integration_time_ms'], 4.0)
+        self.assertEqual(cleared['averages'], 1)
+        self.assertTrue(cleared['subtract_dark'])
+        self.assertEqual(mgr.preview_frames()['total'], 0)
+
+    def test_clear_rejected_while_acquiring(self):
+        client = _LifecycleClient(frames=[[1.0, 2.0, 3.0, 4.0]])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='libs', frame_count=2, interval_ms=5)
+        self.assertTrue(mgr.wait_armed(timeout=2))
+        with self.assertRaises(SpectrometerError) as ctx:
+            mgr.clear_preview()
+        self.assertIn('正在采集中', str(ctx.exception))
+        # 拒绝清除后采集继续进行，预览帧保持原样
+        self.assertTrue(mgr.status()['acquiring'])
+        mgr.stop()
+
+    def test_save_after_clear_without_dark_raises(self):
+        client = _LifecycleClient(frames=[[1.0, 2.0, 3.0, 4.0]])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='single', integration_time_ms=2.0)
+        self._wait_acquired(mgr, 1)
+        mgr.clear_preview()
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(SpectrometerError, '当前尚未采集到光谱或暗谱数据'):
+                mgr.save_raw8_files(tmp)
+
+
 class HardwarePerShotAveragingTests(unittest.TestCase):
     """"硬件外触发按发平均回归：每发激光平均 1 次曝光，N 发激光才输出 1 帧。"""
 
@@ -2316,7 +2412,7 @@ class _SSModeClient(MockSpectrometerClient):
 
     def start_scan(self, integration_time_ms=1.05, averages=1, trigger_mode='software',
                    trigger_edge='rising', delay_us=0.0, timeout_ms=15000,
-                   single_scan_trigger=False):
+                   single_scan_trigger=False, continuous_stream=False):
         super().start_scan(integration_time_ms=integration_time_ms, averages=averages,
                            trigger_mode=trigger_mode, trigger_edge=trigger_edge,
                            delay_us=delay_us)
@@ -2324,6 +2420,7 @@ class _SSModeClient(MockSpectrometerClient):
             'integration_time_ms': integration_time_ms, 'averages': averages,
             'trigger_mode': trigger_mode, 'trigger_edge': trigger_edge,
             'delay_us': delay_us, 'single_scan_trigger': single_scan_trigger,
+            'continuous_stream': continuous_stream,
         })
         applied = {'integration_time_ms': integration_time_ms, 'averages': averages,
                    'trigger_mode': trigger_mode, 'trigger_edge': trigger_edge,
@@ -2332,7 +2429,8 @@ class _SSModeClient(MockSpectrometerClient):
             applied['averages'] = 1
         return {'armed': True, 'applied_settings': applied,
                 'sdk_trigger_mode': 1 if self.ss_fallback else 2,
-                'ss_trigger_fallback': self.ss_fallback}
+                'ss_trigger_fallback': self.ss_fallback,
+                'continuous_stream': bool(continuous_stream)}
 
 
 class _FallbackHWClient(MockSpectrometerClient):
@@ -2372,6 +2470,51 @@ class _FallbackHWClient(MockSpectrometerClient):
         return {'ready': True, 'intensities': list(intensities), 'timestamp_label': label}
 
 
+
+class _ContinuousSSClient(_SSModeClient):
+    """SS client supporting continuous_stream with scripted laser shots."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._pending = queue.Queue()
+
+    def fire(self, intensities):
+        self._pending.put(list(intensities))
+
+    def poll_scan(self):
+        try:
+            shot = self._pending.get_nowait()
+        except queue.Empty:
+            return {'ready': False}
+        self._timestamp_label = (self._timestamp_label + 1) & 0xffffffff
+        return {'ready': True, 'intensities': shot,
+                'timestamp_label': self._timestamp_label}
+
+class _DupLabelSSClient(_SSModeClient):
+    """Continuous SS client that can replay the same timestamp_label."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._pending = queue.Queue()
+        self._label = 100
+        self._last_label = None
+
+    def fire(self, intensities, duplicate_label=False):
+        self._pending.put((list(intensities), duplicate_label))
+
+    def poll_scan(self):
+        try:
+            shot, dup = self._pending.get_nowait()
+        except queue.Empty:
+            return {'ready': False}
+        if dup:
+            return {'ready': True, 'intensities': shot,
+                    'timestamp_label': self._last_label if self._last_label is not None else self._label}
+        self._label += 1
+        self._last_label = self._label
+        return {'ready': True, 'intensities': shot,
+                'timestamp_label': self._label}
+
 class HardwareSingleScanTriggerTests(unittest.TestCase):
     """Hardware external-trigger averaging via SS_TRIGGER_MODE and fallback paths."""
 
@@ -2389,24 +2532,83 @@ class HardwareSingleScanTriggerTests(unittest.TestCase):
             time.sleep(0.02)
         return not mgr.acquiring
 
-    def test_hardware_averages10_uses_ss_trigger_mode_one_frame(self):
-        client = _SSModeClient(num_pixels=4, wavelength_min=200.0, wavelength_max=500.0)
+    def test_hardware_averages10_continuous_stream_one_start_scan(self):
+        """Hardware + averages=10 with continuous stream: exactly one start_scan
+        with averages=1 + single_scan_trigger + continuous_stream, 10 independent
+        laser pulses per averaged frame, no re-arm between shots."""
+        client = _ContinuousSSClient(num_pixels=4, wavelength_min=200.0, wavelength_max=500.0)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.start_measure(mode='libs', frame_count=2, trigger_mode='hardware',
+                          averages=10, integration_time_ms=1.5, interval_ms=0)
+        self.assertTrue(mgr.wait_armed(timeout=2))
+        first = client.start_calls[0]
+        self.assertTrue(first['single_scan_trigger'])
+        self.assertEqual(first['averages'], 1)
+        self.assertTrue(first['continuous_stream'])
+        shots = [
+            [10.0, 20.0, 30.0, 40.0], [1.0, 2.0, 3.0, 4.0],
+            [100.0, 200.0, 300.0, 400.0], [7.0, 8.0, 9.0, 10.0],
+            [5.0, 6.0, 7.0, 8.0], [9.0, 8.0, 7.0, 6.0],
+            [3.0, 2.0, 1.0, 0.0], [4.0, 5.0, 6.0, 7.0],
+            [8.0, 9.0, 10.0, 11.0], [2.0, 4.0, 6.0, 8.0],
+            [11.0, 12.0, 13.0, 14.0], [12.0, 13.0, 14.0, 15.0],
+            [13.0, 14.0, 15.0, 16.0], [14.0, 15.0, 16.0, 17.0],
+            [15.0, 16.0, 17.0, 18.0], [16.0, 17.0, 18.0, 19.0],
+            [17.0, 18.0, 19.0, 20.0], [18.0, 19.0, 20.0, 21.0],
+            [19.0, 20.0, 21.0, 22.0], [20.0, 21.0, 22.0, 23.0],
+        ]
+        for i, shot in enumerate(shots[:9]):
+            client.fire(shot)
+            status = self._wait(mgr, lambda s, i=i: s['averages_progress'] >= i + 1)
+            self.assertEqual(status['averages_progress'], i + 1)
+            self.assertEqual(status['frames_acquired'], 0)
+        client.fire(shots[9])
+        status = self._wait(mgr, lambda s: s['frames_acquired'] >= 1)
+        self.assertEqual(status['frames_acquired'], 1)
+        expected = [sum(vals) / 10 for vals in zip(*shots[:10])]
+        for got, want in zip(status['intensities'], expected):
+            self.assertAlmostEqual(got, want, places=9)
+        # second frame: shots 11..20 without any second start_scan
+        for shot in shots[10:20]:
+            client.fire(shot)
+        status = self._wait(mgr, lambda s: s['frames_acquired'] >= 2)
+        self.assertEqual(status['frames_acquired'], 2)
+        self.assertEqual(len(client.start_calls), 1)
+        self.assertEqual(status['applied_settings']['averages'], 10)
+        self.assertEqual(status['applied_settings']['averaging_mode'], 'per-trigger-shot')
+        self.assertEqual(status['applied_settings']['sdk_trigger_mode'], 2)
+        self.assertEqual(status['averages_target'], 10)
+        with tempfile.TemporaryDirectory() as tmp:
+            from simlibs_ui.spectrum_avantes import decode
+            result = mgr.save_raw8_files(tmp)
+            self.assertEqual(result['count'], 2)
+            frame = decode(Path(result['paths'][0]).read_bytes())['frames'][0]
+            self.assertEqual(frame['metadata']['averages'], 10)
+        mgr.stop()
+
+    def test_hardware_averages10_continuous_stream_ignores_duplicate_label(self):
+        client = _DupLabelSSClient(num_pixels=4, wavelength_min=200.0, wavelength_max=500.0)
         mgr = SpectrometerManager(client_factory=lambda: client)
         mgr.connect()
         mgr.start_measure(mode='libs', frame_count=1, trigger_mode='hardware',
-                          averages=10, integration_time_ms=1.5)
+                          averages=3, integration_time_ms=1.5, interval_ms=0)
         self.assertTrue(mgr.wait_armed(timeout=2))
+        client.fire([10.0, 20.0, 30.0, 40.0])
+        status = self._wait(mgr, lambda s: s['averages_progress'] >= 1)
+        self.assertEqual(status['averages_progress'], 1)
+        # stale residual frame replaying the same timestamp_label is ignored
+        client.fire([99.0, 99.0, 99.0, 99.0], duplicate_label=True)
+        time.sleep(0.05)
+        self.assertEqual(mgr.status()['averages_progress'], 1)
+        client.fire([1.0, 2.0, 3.0, 4.0])
+        client.fire([100.0, 200.0, 300.0, 400.0])
         status = self._wait(mgr, lambda s: s['frames_acquired'] >= 1)
         self.assertEqual(status['frames_acquired'], 1)
-        first = client.start_calls[0]
-        self.assertTrue(first['single_scan_trigger'])
-        self.assertEqual(first['averages'], 10)
-        self.assertEqual(status['applied_settings']['averaging_mode'], 'hardware-ss-trigger')
-        self.assertEqual(status['applied_settings']['sdk_trigger_mode'], 2)
-        self.assertEqual(status['applied_settings']['trigger_mode'], 'hardware')
-        self.assertEqual(status['applied_settings']['averages'], 10)
-        self.assertEqual(status['averages_target'], 10)
-        # Exactly one start_scan call: hardware-native averaging needs no rearm.
+        shots = [[10.0, 20.0, 30.0, 40.0], [1.0, 2.0, 3.0, 4.0], [100.0, 200.0, 300.0, 400.0]]
+        expected = [sum(vals) / 3 for vals in zip(*shots)]
+        for got, want in zip(status['intensities'], expected):
+            self.assertAlmostEqual(got, want, places=9)
         self.assertEqual(len(client.start_calls), 1)
 
     def test_hardware_averages10_fallback_per_trigger_shot_and_ignores_dirty_frame(self):
@@ -2429,13 +2631,14 @@ class HardwareSingleScanTriggerTests(unittest.TestCase):
         self.assertEqual(status['frames_acquired'], 1)
         self.assertEqual(status['applied_settings']['averaging_mode'], 'per-trigger-shot')
         self.assertEqual(status['applied_settings']['sdk_trigger_mode'], 1)
-        # The first start_scan requested SS mode with averages=10; the client
-        # reported a fallback, so the manager re-armed with averages=1 immediately.
+        # The client does not support continuous_stream; the manager still sends
+        # averages=1 (never averages=N) and accumulates 5 independent shots
+        # in software.
         self.assertTrue(client.start_calls[0]['single_scan_trigger'])
-        self.assertEqual(client.start_calls[0]['averages'], 5)
-        self.assertEqual(client.start_calls[1]['averages'], 1)
-        self.assertTrue(client.start_calls[1]['single_scan_trigger'])
-        for kwargs in client.start_calls[1:]:
+        self.assertEqual(client.start_calls[0]['averages'], 1)
+        # No continuous stream: the manager re-arms after each shot.
+        self.assertEqual(len(client.start_calls), 5)
+        for kwargs in client.start_calls:
             self.assertEqual(kwargs['averages'], 1)
         # Five unique shots produced one averaged frame; the duplicate label
         # did not inflate the shot count.
@@ -2567,3 +2770,35 @@ class Raw8HttpRouteTests(unittest.TestCase):
         from simlibs_ui.spectrum_avantes import decode
         parsed = decode(payload)
         self.assertEqual(parsed['format'], 'AVS84')
+
+    def test_clear_route_returns_cleared_status(self):
+        status, _ = self._request('POST', '/api/experiment/spectrometer/dark',
+                                  {'integration_time_ms': 2.0, 'averages': 2})
+        self.assertEqual(status, 200)
+        self.assertTrue(self.mgr.status()['has_dark'])
+        status, _ = self._request('POST', '/api/experiment/spectrometer/measure',
+                                  {'mode': 'single', 'integration_time_ms': 1.5})
+        self.assertEqual(status, 200)
+        deadline = time.time() + 5
+        while time.time() < deadline and not self.mgr.status()['has_latest_frame']:
+            time.sleep(0.02)
+        status, raw = self._request('POST', '/api/experiment/spectrometer/clear')
+        self.assertEqual(status, 200)
+        payload = json.loads(raw.decode('utf-8'))
+        self.assertEqual(payload['intensities'], [])
+        self.assertEqual(payload['frames_acquired'], 0)
+        self.assertEqual(payload['preview_frame_count'], 0)
+        self.assertFalse(payload['has_latest_frame'])
+        self.assertTrue(payload['connected'])
+        self.assertTrue(payload['has_dark'])
+
+    def test_clear_route_rejects_while_acquiring(self):
+        status, _ = self._request('POST', '/api/experiment/spectrometer/measure',
+                                  {'mode': 'continuous', 'integration_time_ms': 1.5})
+        self.assertEqual(status, 200)
+        request = Request(self.url + '/api/experiment/spectrometer/clear',
+                          data=b'{}', method='POST',
+                          headers={'X-SimLIBS-Token': 'spectrometer-raw8-route-test-token'})
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(request, timeout=15)
+        self.assertEqual(ctx.exception.code, 400)

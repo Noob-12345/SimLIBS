@@ -633,7 +633,7 @@ onBeforeUnmount(() => { suspendEnergyStream() })
 .shot-pill-close { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 999px; background: transparent; color: inherit; font-size: 13px; line-height: 1; cursor: pointer }
 .shot-pill-close:hover { background: color-mix(in srgb, var(--accent) 22%, transparent) }
 .shot-hint { font-size: var(--text-aux); color: var(--muted); white-space: nowrap }
-.energy-chart-wrap { flex: 1 1 auto; min-height: 240px; position: relative }
+.energy-chart-wrap { flex: 1 1 auto; min-height: 170px; max-height: 300px; position: relative }
 .energy-side { display: flex; flex-direction: column; gap: 10px; min-width: 0 }
 .energy-readout { display: flex; flex-direction: column; align-items: stretch; gap: 8px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); border-radius: 10px; background: var(--panel-soft) }
 .energy-main { display: flex; flex-direction: column; gap: 2px; min-width: 0 }
@@ -656,7 +656,7 @@ onBeforeUnmount(() => { suspendEnergyStream() })
 .energy-hint-line .hint-error { color: var(--bad); opacity: 1; font-weight: 600 }
 .range-readout { font-size: var(--text-aux); color: var(--muted); font-variant-numeric: tabular-nums; min-width: 0; white-space: normal; overflow-wrap: anywhere }
 .ctl input.is-error { border-color: color-mix(in srgb, var(--bad) 60%, var(--border)); background: color-mix(in srgb, var(--bad) 8%, var(--panel)) }
-@container energy-panel (max-width: 780px) {
+@container energy-panel (max-width: 640px) {
   .energy-body.is-horizontal, .energy-body.is-standalone { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: 'main' 'controls' }
   .energy-body.is-standalone .energy-controls { grid-area: controls }
   .energy-body.is-standalone .energy-main-data { grid-area: main }
@@ -680,14 +680,17 @@ onBeforeUnmount(() => { suspendEnergyStream() })
 
 /* ===== compact：联合工作台新看板 ===== */
 .energy-params-inline { grid-area: params; min-width: 0; padding: 2px }
-.energy-panel.is-compact .energy-params-inline .energy-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px }
-.energy-panel.is-compact .energy-params-inline .ctl { padding: 2px 4px; gap: 0 }
+.energy-panel.is-compact .energy-params-inline .energy-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 6px }
+.energy-panel.is-compact .energy-params-inline .ctl { padding: 2px 4px; gap: 0; font-size: 11px; line-height: 1.2 }
+.energy-panel.is-compact .energy-params-inline .ctl input, .energy-panel.is-compact .energy-params-inline .ctl select { min-height: 26px; height: 26px; padding: 2px 6px; font-size: 12px }
 .energy-panel.is-compact > * { flex-shrink: 0 }
-.energy-body.is-compact-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 1.05fr); grid-template-areas: 'chart params' 'chart side'; grid-template-rows: auto 1fr; gap: 4px 8px; min-height: min-content; flex: 1 0 auto }
+.energy-body.is-compact-body { display: grid; grid-template-columns: minmax(200px, 0.92fr) minmax(300px, 1.15fr); grid-template-areas: 'chart params' 'chart side'; grid-template-rows: auto 1fr; gap: 6px 10px; min-height: 0; flex: 1 1 0; align-items: stretch }
 .energy-body.is-compact-body .energy-chart-card { grid-area: chart }
 .energy-body.is-compact-body .energy-side { grid-area: side }
-.energy-body.is-compact-body .energy-chart-card { min-height: 148px; min-width: 0 }
-.energy-body.is-compact-body .energy-chart-wrap { min-height: 120px }
+.energy-body.is-compact-body .energy-chart-card { min-height: 108px; max-height: 190px; height: 100%; min-width: 0 }
+.energy-body.is-compact-body .energy-chart-wrap { min-height: 108px; max-height: 190px }
+.energy-body.is-compact-body .energy-chart-wrap :deep(.energy-trend-wrap) { position: absolute; inset: 0; min-height: 0 }
+.energy-body.is-compact-body .energy-chart-wrap :deep(.energy-trend-canvas) { min-height: 0 }
 .energy-body.is-compact-body .energy-side { overflow: visible }
 .energy-panel.is-compact .energy-chart-card { border: 0; background: transparent; padding: 0; gap: 4px }
 .energy-panel.is-compact .energy-chart-head { padding: 0 2px }
@@ -700,20 +703,19 @@ onBeforeUnmount(() => { suspendEnergyStream() })
 .energy-panel.is-compact .energy-readout { padding: 4px 7px; gap: 2px }
 .energy-panel.is-compact .energy-main { gap: 0 }
 .energy-panel.is-compact .energy-label { line-height: 1.25 }
-.energy-panel.is-compact .energy-body.is-compact-body .stat { flex-direction: row; flex-wrap: wrap; align-items: baseline; align-content: center; justify-content: space-between; gap: 0 3px; min-height: 24px; padding: 2px 4px; line-height: 1.18 }
+.energy-panel.is-compact .energy-body.is-compact-body .stat { flex-direction: row; flex-wrap: wrap; align-items: baseline; align-content: center; justify-content: space-between; gap: 0 3px; min-height: 28px; padding: 2px 6px; line-height: 1.18 }
 .energy-panel.is-compact .energy-body.is-compact-body .energy-stats { gap: 4px }
 .energy-panel.is-compact .energy-chart-wrap { position: relative }
-.energy-panel.is-compact .energy-chart-wrap canvas { position: absolute; inset: 0 }
 .energy-chart-unit { font-size: var(--text-aux); color: var(--muted); font-variant-numeric: tabular-nums }
 .energy-value-row { display: flex; align-items: baseline; gap: 5px; min-width: 0 }
-.energy-body.is-compact-body .energy-value { font-size: 22px; line-height: 1.15 }
+.energy-body.is-compact-body .energy-value { font-size: 19px; line-height: 1.15 }
 .energy-body.is-compact-body .energy-readout { display: grid; grid-template-columns: minmax(70px, 1fr) minmax(0, 2fr); align-items: center; gap: 4px; padding: 3px 5px }
-.energy-body.is-compact-body .energy-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px }
-.energy-body.is-compact-body .stat { min-height: 40px; padding: 4px 8px }
+.energy-body.is-compact-body .energy-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 2px 6px }
+.energy-body.is-compact-body .stat { min-height: 28px; padding: 2px 6px }
 /* compact 保持原有单卡描边观感：统计容器不Padding，单个读数仍各自成卡。 */
 .energy-body.is-compact-body .energy-stats { padding: 0 }
 .energy-body.is-compact-body .stat { border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); background: var(--panel) }
-@container energy-panel (max-width: 559px) {
+@container energy-panel (max-width: 460px) {
   .energy-body.is-compact-body { grid-template-columns: minmax(0, 1fr); grid-template-areas: 'params' 'chart' 'side'; grid-template-rows: auto minmax(148px, 1fr) auto }
   .energy-title { flex-wrap: wrap }
   .energy-title h3 { white-space: normal }

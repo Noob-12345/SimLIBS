@@ -382,7 +382,7 @@ service.connected = true
   // 11)
   // sec 11: Dual-axis home clears the yellow planned route immediately while
   // keeping draft params, the old traveled trail, and a stable frame; the plan
-  // returns only after a user edit or an explicit run.
+  // reappears automatically once home completes at the zero point.
   {
     const { app, el } = await mountPanel()
     moving(18, 10, { script_running: true })
@@ -448,7 +448,7 @@ service.connected = true
     setStatus({ homing: false, home_completed: true, x_pos: 0, y_pos: 0, x_state: 0, y_state: 0, require_home: true })
     await experiment.refreshExperimentStatus()
     await sleep(30)
-    check('plan stays cleared after home completes', traceD() === '')
+    check('plan reappears after home completes at zero', traceD().length > 0, 'trace=' + traceD().slice(0, 40))
     check('old red trail stays put after home', (el.querySelectorAll('.trace-traveled')[0]?.getAttribute('d') ?? '').startsWith(oldTrailD.slice(0, 45)))
     // A user edit (raw script) restores the yellow plan, re-anchored at the new position.
     const textarea = el.querySelector('textarea[aria-label="原始任务脚本"]')
@@ -462,7 +462,8 @@ service.connected = true
   }
 
   // 12)
-  // sec 12: Uncalibrated geometry clears the planned route on home; old trail stays put.
+  // sec 12: Uncalibrated geometry clears the planned route on home; the plan
+  // reappears after home completes; old trail stays put.
   {
     experiment.state.planCleared = false
     setStatus({ travel_limits: { calibrated: false, x_min: 0, x_max: null, y_min: 0, y_max: null, calibrated_at: null }, x_pos: 20, y_pos: 10, homing: false, home_completed: false })
@@ -485,7 +486,7 @@ service.connected = true
     setStatus({ homing: false, home_completed: true, x_pos: 0, y_pos: 0, x_state: 0, y_state: 0 })
     await experiment.refreshExperimentStatus()
     await sleep(30)
-    check('uncalibrated plan stays cleared after home', traceD() === '')
+    check('uncalibrated plan reappears after home', traceD().length > 0, 'trace=' + traceD().slice(0, 40))
     check('uncalibrated old trail stays put after home', trailCount() === trailBefore)
     app.unmount()
     el.remove()
@@ -705,7 +706,7 @@ service.connected = true
     setStatus({ x_pos: 12, y_pos: 20, x_state: 0, y_state: 0, homing: false, home_completed: true })
     await experiment.refreshExperimentStatus()
     await sleep(30)
-    check('plan stays cleared after homing completes', traceD() === '')
+    check('plan reappears after homing completes', traceD().length > 0, 'trace=' + traceD().slice(0, 40))
     check('no old trail appears after homing completes', trailCount() === 0)
     h.app.unmount()
     h.el.remove()
@@ -826,6 +827,62 @@ service.connected = true
       check('reload keeps only old script paths', bucket.length === 1 && bucket[0].source === 'script')
     }
     history.dispose()
+  }
+
+  // 26)
+  // sec 26: 100 ms SSE pushes replace travelLimits with equal-valued objects and
+  // must NOT clear the 5 s bounds alert; the alert bar under the trajectory
+  // screen persists until a real script/limit edit or the hold expires.
+  {
+    const stageTraj = await import('../../src/lib/stageTrajectory.ts')
+    const experiment = await import('../../src/lib/experiment.ts')
+    stageTraj.clearStageBoundsError()
+    setStatus({ x_pos: 39, y_pos: 10, homing: false, home_completed: false, home_error: null })
+    setStatus({ travel_limits: { calibrated: true, x_min: 0, x_max: 40, y_min: 0, y_max: 40, calibrated_at: null } })
+    const { app, el } = await mountPanel()
+    await experiment.refreshExperimentStatus()
+    await sleep(30)
+    experiment.state.scriptText = 'G,30,2,5'
+    await sleep(30)
+    const execButton = el.querySelector('.console-key.is-run')
+    execButton.click()
+    await sleep(30)
+    check('bounds violation shows the alert bar under the screen',
+      stageTraj.stageBoundsError.value != null &&
+      Boolean(document.querySelector('.stage-bounds-alert')) &&
+      Boolean(document.querySelector('.bounds-error')))
+    const alertText = document.querySelector('.stage-bounds-alert-text')?.textContent ?? ''
+    check('alert bar carries the violation message', alertText.length > 0, 'text=' + alertText)
+    // Simulate repeated 100 ms SSE pushes: equal limit values, brand-new object.
+    for (let i = 0; i < 6; i++) {
+      setStatus({
+        x_pos: 38 + i, y_pos: 10,
+        travel_limits: { calibrated: true, x_min: 0, x_max: 40, y_min: 0, y_max: 40, calibrated_at: null },
+      })
+      await experiment.refreshExperimentStatus()
+      await sleep(20)
+    }
+    check('100 ms SSE pushes keep the bounds error alive', stageTraj.stageBoundsError.value != null,
+      'error=' + JSON.stringify(stageTraj.stageBoundsError.value?.message))
+    check('red cross marker persists through SSE pushes', Boolean(document.querySelector('.bounds-error')))
+    check('alert bar under the screen persists through SSE pushes',
+      (document.querySelector('.stage-bounds-alert-text')?.textContent ?? '') === alertText)
+    // A real script edit clears it immediately.
+    const textarea = el.querySelector('textarea[aria-label="原始任务脚本"]')
+    textarea.value = 'G,5,2,5'
+    textarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    await sleep(30)
+    check('script edit clears the bounds error immediately', stageTraj.stageBoundsError.value == null)
+    check('alert bar disappears after script edit', !document.querySelector('.stage-bounds-alert'))
+    // A short hold expires on its own.
+    stageTraj.showStageBoundsError({ axis: 'x', x: 41, y: 10, fromX: 39, fromY: 10, stepIndex: 1, message: '测试超限提示' }, { durationMs: 60 })
+    await sleep(30)
+    check('short hold still shows the alert', stageTraj.stageBoundsError.value != null)
+    await sleep(120)
+    check('short hold expires and clears the alert', stageTraj.stageBoundsError.value == null &&
+      !document.querySelector('.stage-bounds-alert'))
+    app.unmount()
+    el.remove()
   }
 
   } finally {

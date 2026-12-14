@@ -110,6 +110,7 @@
       </div>
 
     <div v-if="standalone" class="spec-save-row">
+      <button type="button" class="btn ghost" :disabled="!canClearSpectrum" title="清除当前预览区光谱与 LIBS 叠加曲线（保留连接与暗谱）" aria-label="清除光谱" @click="onClearSpectrum">清除光谱</button>
       <button v-if="driver === 'avantes'" type="button" class="btn" :disabled="!canSaveRaw8" :title="raw8SaveTitle" @click="onSaveRaw8">{{ specState.savingRaw8 ? '正在保存…' : '保存文件 (.RAW8)' }}</button>
       <button type="button" class="btn" :disabled="!canSendToBrowser" @click="onSendToBrowser">{{ activeState.exporting ? '正在送入…' : '送入光谱浏览' }}</button>
     </div>
@@ -122,6 +123,7 @@
       <button type="button" class="btn" :disabled="!activeState.acquiring" :title="activeState.acquiring ? '停止采集' : '未采集中'" @click="onCommonStop">{{ stopButtonText }}</button>
       <button v-if="driver === 'avantes' && !standalone" type="button" class="btn" :disabled="!canSaveRaw8" :title="raw8SaveTitle" @click="onSaveRaw8">{{ specState.savingRaw8 ? '正在保存…' : '保存文件 (.RAW8)' }}</button>
       <button v-if="!standalone" type="button" class="btn" :disabled="!canSendToBrowser" @click="onSendToBrowser">{{ activeState.exporting ? '正在送入…' : '送入光谱浏览' }}</button>
+      <button v-if="!standalone" type="button" class="btn ghost" :disabled="!canClearSpectrum" title="清除当前预览区光谱与 LIBS 叠加曲线（保留连接与暗谱）" aria-label="清除光谱" @click="onClearSpectrum">清除光谱</button>
       <button v-if="compactWorkbench" type="button" class="btn ghost spec-params-toggle" :aria-expanded="paramsVisible" @click="paramsExpanded = !paramsExpanded">采集参数 {{ paramsExpanded ? '▾' : '▸' }}</button>
     </div>
 
@@ -231,7 +233,7 @@ import {
 } from '../lib/experimentWatch'
 import {
   specDraft, specState, ensureSpecConnected, saveSpecRaw8Files,
-  captureSpecDark, startSpecMeasure, stopSpecMeasure, disconnectSpec, sendSpecToBrowser, loadLatestSpecFrame,
+  captureSpecDark, startSpecMeasure, stopSpecMeasure, disconnectSpec, clearSpecPreview, sendSpecToBrowser, loadLatestSpecFrame,
 } from '../lib/experimentSpectrometer'
 import {
   andorState, andorDraft, andorDetect, andorStartMeasure, andorStopMeasure, andorCaptureDark, andorDisconnect,
@@ -276,6 +278,14 @@ const highlightedShot = computed(() => driver.value === 'avantes' ? inspectedSho
 const canSendToBrowser = computed(() => {
   const { hasLatestFrame, framesAcquired } = activeState.value
   return hasLatestFrame && framesAcquired > 0 && !specState.exporting && !andorState.exporting
+})
+// 清除光谱：仅在非采集/非忙碌且预览区有内容时可用
+const canClearSpectrum = computed(() => {
+  const s = activeState.value
+  return !s.acquiring && !s.busy
+    && (s.intensities.length > 0 || s.framesAcquired > 0 || s.libsOverlayFrames.length > 0
+      || Boolean(highlightedShot.value)
+      || (driver.value === 'avantes' && Boolean(watchState.latestSpectrum)))
 })
 // 保存文件 (.RAW8)：仅 Avantes 驱动可见；不在采集中、未处于保存中，且已有谱图/帧/暗谱即可保存（仅采暗谱亦可保存）
 const canSaveRaw8 = computed(() => {
@@ -340,8 +350,11 @@ const showProgress = computed(() => {
 const averagesBadgeText = computed(() => {
   if (driver.value !== 'avantes' || !specState.acquiring || specState.averagesTarget <= 1) return ''
   const applied = specState.appliedSettings
-  const hwSingleShot = applied?.averaging_mode === 'hardware-ss-trigger' || applied?.sdk_trigger_mode === 2
-  if (hwSingleShot) return '（硬件 ' + specState.averagesTarget + ' 发平均）'
+    if (applied?.averaging_mode === 'per-trigger-shot') {
+      return ' · 平均 ' + specState.averagesProgress + '/' + specState.averagesTarget + ' 发'
+    }
+    const hwSingleShot = applied?.averaging_mode === 'hardware-ss-trigger' || (!applied?.averaging_mode && applied?.sdk_trigger_mode === 2)
+    if (hwSingleShot) return '（硬件 ' + specState.averagesTarget + ' 发平均）'
   if (applied?.averaging_mode === 'hardware-internal' && specState.triggerMode !== 'hardware') {
     return '（机内 ' + specState.averagesTarget + ' 次平均）'
   }
@@ -436,6 +449,24 @@ async function onSendToBrowser() {
 function onSaveRaw8() {
   if (!canSaveRaw8.value) return
   void saveSpecRaw8Files()
+}
+function onClearSpectrum() {
+  void clearSpecPreview().then((ok) => {
+    if (!ok) return
+    if (highlightedShot.value) clearInspectedShot()
+    if (driver.value === 'avantes' && watchState.latestSpectrum) watchState.latestSpectrum = null
+    if (driver.value === 'andor') {
+      andorState.intensities = []
+      andorState.libsOverlayFrames = []
+      andorState.framesAcquired = 0
+      andorState.hasLatestFrame = false
+      andorState.peakIntensity = null
+      andorState.peakWavelengthNm = null
+      andorState.saturated = false
+      andorState.completionNotice = ''
+      andorState.notice = '已清除光谱预览'
+    }
+  })
 }
 // ---- 真实实时光谱画布（SVG 矢量，回退热目录最新）----
 const MAX_POINTS = 1024

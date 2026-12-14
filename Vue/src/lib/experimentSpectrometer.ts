@@ -354,13 +354,14 @@ function formatAppliedReceipt(settings: AppliedSettings | null | undefined): str
   const parts: string[] = []
   if (settings.integration_time_ms != null) parts.push('积分 ' + formatUs(settings.integration_time_ms * 1000) + ' µs')
   if (settings.averages != null) {
-    // 平均方式：hardware-ss-trigger / sdk_trigger_mode=2 为硬件逐脉冲单扫；
-    // per-trigger-shot 为逐发外触发平均（前端按发累加）；其余（含软件内触发的
-    // hardware-internal 与旧后端）保持通用文案，避免软件内触发误标为硬件单扫。
-    if (settings.averaging_mode === 'hardware-ss-trigger' || settings.sdk_trigger_mode === 2) {
-      parts.push('平均 ' + settings.averages + ' 次（硬件逐脉冲单扫）')
-    } else if (settings.averaging_mode === 'per-trigger-shot') {
-      parts.push('平均 ' + settings.averages + ' 次（逐发外触发平均）')
+      // 平均方式：per-trigger-shot 优先判定（后端已按发累加平均，即便 sdk_trigger_mode=2
+      // 也属逐发外触发平均，绝不误标为硬件逐脉冲单扫）；其次 hardware-ss-trigger 或无
+      // averaging_mode 但 sdk_trigger_mode=2 为硬件逐脉冲单扫；其余（含软件内触发的
+      // hardware-internal 与旧后端）保持通用文案。
+      if (settings.averaging_mode === 'per-trigger-shot') {
+        parts.push('平均 ' + settings.averages + ' 次（逐发外触发平均）')
+      } else if (settings.averaging_mode === 'hardware-ss-trigger' || (!settings.averaging_mode && settings.sdk_trigger_mode === 2)) {
+        parts.push('平均 ' + settings.averages + ' 次（硬件逐脉冲单扫）')
     } else {
       parts.push('平均 ' + settings.averages + ' 次')
     }
@@ -882,6 +883,39 @@ export async function disconnectSpec() {
   } catch (e) {
     specState.error = String(e instanceof Error ? e.message : e)
   } finally { specState.busy = false }
+}
+
+// 清除光谱预览：清空当前单帧 / LIBS 多帧叠加曲线与峰值读数，保留设备连接、波长轴、暗谱与参数草稿。
+// 后端尚未就绪或返回 404 时降级仅清空本地预览态；其他错误写入 specState.error 并返回 false。
+export async function clearSpecPreview(): Promise<boolean> {
+  if (specState.busy || specState.acquiring) return false
+  const prevAppliedNotice = specState.appliedNotice
+  let status: SpectrometerStatus | null = null
+  try {
+    status = await request<SpectrometerStatus>('/experiment/spectrometer/clear', {})
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e)
+    // 404：旧后端无清除接口，静默降级仅清空本地预览态
+    if (!/HTTP 404|未知接口|Unknown interface/.test(message)) {
+      specState.error = message
+      return false
+    }
+  }
+  if (status) applyStatus(status)
+  specState.intensities = []
+  specState.libsOverlayFrames = []
+  specState.framesAcquired = 0
+  specState.previewFrameCount = 0
+  specState.peakIntensity = null
+  specState.peakWavelengthNm = null
+  specState.saturated = false
+  specState.hasLatestFrame = false
+  specState.completionNotice = ''
+  specState.error = ''
+  // 清除接口不应清空已应用的 SDK 回执，按任务要求保留 appliedNotice
+  specState.appliedNotice = prevAppliedNotice
+  specState.notice = '已清除光谱预览'
+  return true
 }
 
 export interface SpectrumExport {

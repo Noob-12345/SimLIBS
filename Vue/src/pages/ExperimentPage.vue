@@ -553,6 +553,10 @@ async function onStartOneClick() {
     if (!specBuilt.ok) { state.error = specBuilt.message || '光谱参数无效，请检查积分时间、平均次数与采集次数'; return }
     specParams = specBuilt.payload as unknown as OneClickStartPayload['spec_params']
   }
+  // 一键采集前确保黄色计划轨迹可见：以当前实时坐标为起点重新显示将要执行的轨迹。
+  state.planCleared = false
+  state.runOrigin = { x: state.xPos, y: state.yPos }
+
   const payload: OneClickStartPayload = {
     stage_script: script,
     use_energymeter: useEnergymeter,
@@ -572,15 +576,6 @@ async function onStartOneClick() {
 }
 function onStopOneClick() { void stopOneClickAcquisition() }
 
-// 超限告警条：工作台内醒目展示 stageBoundsError，5 秒自动清除或手动关闭。
-const stageBoundsAlert = computed(() => stageBoundsError.value)
-const stageBoundsAlertMessage = computed(() => stageBoundsError.value?.message ?? '')
-function onDismissBoundsAlert() {
-  const message = stageBoundsError.value?.message ?? ''
-  clearStageBoundsError()
-  if (state.error === message) state.error = ''
-}
-
 onMounted(() => {
   void ensureExperimentConnected().catch((e) => { state.error = e instanceof Error ? e.message : '连接失败' })
   void ensureCoordinatorConnected()
@@ -591,7 +586,7 @@ onMounted(() => {
 
 <template>
   <div class="experiment-page">
-    <p v-if="state.error && activeView !== 'spectrometer' && activeView !== 'energymeter' && !(activeView === 'workbench' && stageBoundsAlert && state.error === stageBoundsAlert.message)" class="error-text" role="alert">{{ state.error }}</p>
+    <p v-if="state.error && activeView !== 'spectrometer' && activeView !== 'energymeter' && state.error !== stageBoundsError?.message" class="error-text" role="alert">{{ state.error }}</p>
     <p v-if="state.notice && activeView !== 'spectrometer' && activeView !== 'energymeter'" class="hint" role="status">{{ state.notice }}</p>
     <p v-if="(activeView === 'spectrometer' || activeView === 'energymeter') && devicePageError" class="error-text" role="alert">{{ devicePageError }}</p>
     <p v-if="(activeView === 'spectrometer' || activeView === 'energymeter') && devicePageNotice" class="hint" role="status">{{ devicePageNotice }}</p>
@@ -688,12 +683,6 @@ onMounted(() => {
               <button type="button" class="btn sm ghost icon-only" title="恢复默认左右与上下比例" aria-label="恢复默认布局" @click="resetWorkbenchLayout"><AppIcon name="reset" :size="14" /></button>
             </div>
           </div>
-        </div>
-
-        <!-- 超限告警：点击「一键采集」或「执行程序」超限时，在视线正中央稳定停留 5 秒 -->
-        <div v-if="activeView === 'workbench' && stageBoundsAlert" class="workbench-bounds-alert" role="alert">
-          <span class="workbench-bounds-alert-text">{{ stageBoundsAlertMessage }}</span>
-          <button type="button" class="workbench-bounds-alert-close" title="关闭提示" aria-label="关闭提示" @click="onDismissBoundsAlert">×</button>
         </div>
 
         <!-- 设备胶囊连接面板：锚定就地展开（Esc/外部点击关闭，焦点返回胶囊） -->
@@ -1284,10 +1273,6 @@ onMounted(() => {
 .workbench-controlbar-devices { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; flex-wrap: wrap }
 .workbench-controlbar-tools { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; flex-wrap: wrap }
 .workbench-controlbar-tools .icon-only { padding: 6px 8px }
-.workbench-bounds-alert { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--bad) 60%, var(--border)); border-radius: 10px; background: color-mix(in srgb, var(--bad) 12%, var(--panel)); color: var(--bad); font-size: var(--text-subsection); line-height: 1.5 }
-.workbench-bounds-alert-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere }
-.workbench-bounds-alert-close { flex: 0 0 auto; padding: 2px 8px; border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--border)); border-radius: 8px; background: transparent; color: var(--bad); font-size: var(--text-subsection); cursor: pointer }
-.workbench-bounds-alert-close:hover { background: color-mix(in srgb, var(--bad) 18%, var(--panel)) }
 @media (min-width: 1180px) {
   .workbench-controlbar { flex-direction: row; align-items: center; gap: 12px }
   .workbench-controlbar-row { flex: 0 0 auto }

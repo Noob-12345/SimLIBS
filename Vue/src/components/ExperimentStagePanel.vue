@@ -61,6 +61,14 @@ watch(() => state.homing, (homing, wasHoming) => {
   if (wasHoming && !homing && state.homeCompleted && !state.homeError) {
     state.notice = '双轴回零完成'
   }
+  // 回零完成到达零点：释放回零冻结并以当前坐标（零点）为起点恢复黄色计划轨迹。
+  if (wasHoming && !homing && !state.homeError) {
+    homeHeld.value = false
+    motionOrigin.value = null
+    frozenFrame.value = null
+    state.planCleared = false
+    state.runOrigin = { x: state.xPos, y: state.yPos }
+  }
 })
 const homingBusy = computed(() => homePending.value || homingActive.value)
 const movingOrHoming = computed(() => isMoving.value || homingBusy.value)
@@ -207,11 +215,16 @@ const liveOutOfRange = computed(() => {
   return Boolean(text)
 })
 
-// 用户修改脚本或更新安全限位时清除旧的超限红点；实时坐标微抖动不再秒清超限提示。
+// 用户修改脚本或更新安全限位时清除旧的超限红点；100 ms SSE 替换同值限位对象时绝不误清。
 watch(
-  () => [state.scriptText,
-    state.travelLimits.calibrated, state.travelLimits.x_min,
-    state.travelLimits.x_max, state.travelLimits.y_min, state.travelLimits.y_max],
+  [
+    () => state.scriptText,
+    () => state.travelLimits.calibrated,
+    () => state.travelLimits.x_min,
+    () => state.travelLimits.x_max,
+    () => state.travelLimits.y_min,
+    () => state.travelLimits.y_max,
+  ],
   () => clearStageBoundsError(),
 )
 
@@ -238,6 +251,13 @@ const boundsErrorPos = computed(() => {
     label: '超限 (' + formatNumber(err.x) + ', ' + formatNumber(err.y) + ')',
   }
 })
+// 超限提示文案：顶部错误条与轨迹示意图下方红色告警条去重，只在示意图下方展示。
+const stageBoundsErrorMessage = computed(() => stageBoundsError.value?.message ?? '')
+function dismissStageBoundsError() {
+  const message = stageBoundsError.value?.message ?? ''
+  clearStageBoundsError()
+  if (state.error === message) state.error = ''
+}
 
 // 真实工作台安全边界（物理坐标），未标定时为 null
 const boundaryCorners = computed<Array<[number, number]> | null>(() => {
@@ -640,6 +660,7 @@ function onHomeBoth() {
   resetHold()
   // 双轴回零立即清除黄色计划轨迹；请求失败且未进入 homing 时恢复，避免误清。
   const prevCleared = state.planCleared
+  let requestFailed = false
   state.planCleared = true
   homePending.value = true
   if (state.busy) return
@@ -653,12 +674,21 @@ function onHomeBoth() {
     } catch (e) {
       if (!state.homing) state.planCleared = prevCleared
       state.error = e instanceof Error ? e.message : '操作失败'
+      requestFailed = true
     } finally {
       state.busy = false
       // 请求已 settle 但首个 homing/运动状态可能尚未到达：宽限后释放，
       // 既覆盖桥接旧固件不报 homing 的情况，又不会在失败时卡死冻结。
       setTimeout(() => {
-        if (!homingActive.value && !isMoving.value) homePending.value = false
+        if (!homingActive.value && !isMoving.value && !requestFailed && !state.homeError) {
+          homePending.value = false
+          // 旧固件不报 homing：宽限后确认回零已结束，恢复计划轨迹并释放冻结。
+          homeHeld.value = false
+          motionOrigin.value = null
+          frozenFrame.value = null
+          state.planCleared = false
+          state.runOrigin = { x: state.xPos, y: state.yPos }
+        }
       }, 1500)
     }
   })()
@@ -727,7 +757,7 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 
 <template>
   <section class="stage-panel" :class="{ 'is-compact-workbench': compactWorkbench }" aria-label="位移平台控制面板">
-    <p v-if="!hideMessages && state.error" class="stage-error" role="alert">{{ state.error }}</p>
+    <p v-if="!hideMessages && state.error && state.error !== stageBoundsErrorMessage" class="stage-error" role="alert">{{ state.error }}</p>
     <p v-if="!hideMessages && state.notice" class="stage-notice" role="status">{{ state.notice }}</p>
 
     <!-- 统一标题栏：设备名 + 连接状态，右侧连接工具 -->
@@ -786,6 +816,12 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
       :error-pos="boundsErrorPos"
       :compact="compactWorkbench"
     />
+
+    <!-- 超限告警：稳定停留 5 秒（不随 100 ms SSE 秒清），位于轨迹示意图正下方 -->
+    <div v-if="stageBoundsError" class="stage-bounds-alert" role="alert">
+      <span class="stage-bounds-alert-text">{{ stageBoundsError.message }}</span>
+      <button type="button" class="stage-bounds-alert-close" title="关闭提示" aria-label="关闭提示" @click="dismissStageBoundsError">×</button>
+    </div>
 
     <!-- 次要历史操作：旧轨迹开关（清除已走轨迹已移至顶栏/急停旁） -->
     <div v-if="hasLegacyTrail || trailNotice" class="console-trail-tools">
@@ -1136,4 +1172,8 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 .calibrating-estop { min-width: 120px; min-height: 38px; font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums }
 .limit-violation { margin: 0; padding: 4px 8px; border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--border)); border-radius: 6px; background: color-mix(in srgb, var(--bad) 12%, var(--panel)); color: var(--bad); font-size: var(--text-aux); line-height: 1.35; font-weight: 600; font-family: var(--font-ui) }
 .trail-notice { margin: 0; font-size: .72rem; color: var(--warn) }
+.stage-bounds-alert { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 0 2px; padding: 7px 10px; border: 1px solid color-mix(in srgb, var(--bad) 60%, var(--border)); border-radius: 10px; background: color-mix(in srgb, var(--bad) 12%, var(--panel)); color: var(--bad); font-size: var(--text-aux); line-height: 1.4; font-weight: 600; font-family: var(--font-ui) }
+.stage-bounds-alert-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere }
+.stage-bounds-alert-close { flex: 0 0 auto; padding: 1px 8px; border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--border)); border-radius: 8px; background: transparent; color: var(--bad); font-size: var(--text-subsection); cursor: pointer }
+.stage-bounds-alert-close:hover { background: color-mix(in srgb, var(--bad) 18%, var(--panel)) }
 </style>

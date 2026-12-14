@@ -556,6 +556,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, raw_bytes, 'application/octet-stream',
                        {'X-Suggested-Filename': filename,
                         'Content-Disposition': f'attachment; filename="{filename}"'})
+        elif parts == ['api', 'experiment', 'spectrometer', 'clear']:
+            try:
+                self._json(SPECTROMETER_MANAGER.clear_preview())
+            except SpectrometerError as exc:
+                raise ApiError(400, str(exc), 'validation')
         elif parts == ['api', 'experiment', 'andor', 'config']:
             sdk_path = body.get('sdk_path')
             controller_sdk_path = body.get('controller_sdk_path')

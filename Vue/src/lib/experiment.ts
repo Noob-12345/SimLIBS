@@ -294,9 +294,15 @@ function applyStatus(status: StageStatus) {
   state.ioBits = state.ioBits16.slice(0, 6)
   state.scriptRunning = status.script_running
   state.scriptPaused = Boolean(status.script_paused)
+  const wasHoming = state.homing
   state.homing = Boolean(status.homing)
   if (status.homing === true) state.planCleared = true
   if (status.script_running === true && !status.homing) state.planCleared = false
+  // 双轴回零完成（无错误）：黄色计划轨迹以归零后的当前坐标（零点）为起点自动恢复。
+  if (wasHoming && !status.homing && !status.home_error) {
+    state.planCleared = false
+    state.runOrigin = { x: status.x_pos, y: status.y_pos }
+  }
   state.homeCompleted = Boolean(status.home_completed)
   state.homeError = typeof status.home_error === 'string' ? status.home_error : null
   // 后端回零失败必须显式透传，避免回零错误被静默吞掉。
