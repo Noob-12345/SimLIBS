@@ -367,11 +367,14 @@ class MockStageClient:
                             new = min(cur + step, tgt)
                         else:
                             new = max(cur - step, tgt)
-                        # 软限位：正向到达/超过 x_max/y_max 立即停机
-                        if self._soft_limits['enabled']:
+                        # 软限位：回零期间跳过（与真实 C# 桥接一致）；
+                        # 非回零正向越过 x_max/y_max 立即停机
+                        if self._soft_limits['enabled'] and not self._homing:
                             limit = (self._soft_limits['x_max'] if name == 'x'
                                      else self._soft_limits['y_max'])
-                            if moving_positive and limit is not None and new >= limit:
+                            if moving_positive and limit is not None and (
+                                    new > limit + 1e-6
+                                    or (tgt > limit + 1e-6 and new >= limit - 1e-6)):
                                 new = limit
                                 if name == 'x':
                                     self._x_pos, self._x_target, self._x_state = new, new, 0
@@ -484,6 +487,13 @@ class MockStageClient:
         with self._lock:
             if self._script_running or self._calibrating:
                 raise StageError('旧任务尚未停止，请稍后重试')
+            # 回零抢占脚本后清空旧脚本暂停态与旧软限位标志，避免 UI 残余「已暂停」
+            self._script_steps = []
+            self._resume_index = 0
+            self._script_paused = False
+            self._script_error = None
+            self._soft_tripped = False
+            self._soft_msg = ''
             self._script_stop.clear()
             self._home_done = {name: False for name in names}
             self._homing = True
@@ -901,6 +911,8 @@ class StageManager:
         self._last_error = None
         self._travel_limits = dict(DEFAULT_TRAVEL_LIMITS)
         self._op_seq = 0
+        # 软限位看门狗上次位置基线（用于漂移判定；回零/标定期间重置为 None）
+        self._watchdog_prev_pos = {'x': None, 'y': None}
         self._client_generation = getattr(self._client, 'generation', 0)
         self._user_exited = False
         self._auto_init_attempted = False
@@ -981,7 +993,9 @@ class StageManager:
         data = getattr(status, '_mock_status', status)
         if not isinstance(data, dict):
             return
-        if data.get('calibrating'):
+        if data.get('calibrating') or data.get('homing'):
+            with self._lock:
+                self._watchdog_prev_pos = {'x': None, 'y': None}
             return
         limits = data.get('travel_limits') or {}
         if not limits.get('calibrated'):
@@ -993,16 +1007,31 @@ class StageManager:
         tripped = []
         x_max = limits.get('x_max')
         y_max = limits.get('y_max')
-        if data.get('x_state') == 1 and x_max is not None and float(data.get('x_pos', 0.0)) >= float(x_max):
+        x_pos = float(data.get('x_pos', 0.0))
+        y_pos = float(data.get('y_pos', 0.0))
+        with self._lock:
+            prev_x = self._watchdog_prev_pos.get('x')
+            prev_y = self._watchdog_prev_pos.get('y')
+        if (data.get('x_state') == 1 and x_max is not None
+                and x_pos > float(x_max) + 0.05
+                and (prev_x is None or x_pos >= prev_x - 0.005)):
             tripped.append('X')
-        if data.get('y_state') == 1 and y_max is not None and float(data.get('y_pos', 0.0)) >= float(y_max):
+        if (data.get('y_state') == 1 and y_max is not None
+                and y_pos > float(y_max) + 0.05
+                and (prev_y is None or y_pos >= prev_y - 0.005)):
             tripped.append('Y')
+        # 每拍更新基线，供下一拍漂移判定（静止越限读数也能建立基线）
+        with self._lock:
+            self._watchdog_prev_pos['x'] = x_pos
+            self._watchdog_prev_pos['y'] = y_pos
         if not tripped:
             return
         try:
             self.stop()
         except StageError:
             pass
+        with self._lock:
+            self._watchdog_prev_pos = {'x': None, 'y': None}
         with self._lock:
             self._last_error = '触发安全软限位（%s 已到达 %.1f mm），已自动立即停止' % (
                 '、'.join(tripped), float(x_max if 'X' in tripped else y_max))
@@ -1039,6 +1068,7 @@ class StageManager:
             self._initialized = True
             self._user_exited = False
             self._auto_init_attempted = False
+            self._watchdog_prev_pos = {'x': None, 'y': None}
             self._save_params()
             self._sync_soft_limits()
             self._start_polling()
@@ -1051,6 +1081,7 @@ class StageManager:
             if not self._initialized:
                 return self.read_status()
             self._stop_polling()
+            self._watchdog_prev_pos = {'x': None, 'y': None}
             try:
                 self._client.exit()
             except StageError as exc:

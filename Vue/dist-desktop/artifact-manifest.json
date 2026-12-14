@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-14T04:19:11.162Z",
+  "collectedAt": "2026-12-14T07:43:33.551Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -11,15 +11,15 @@
       "kind": "windows-x64-application",
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
-      "bytes": 5319680,
-      "sha256": "b48ae418207026167e9063b0e498268b4581e150b457646922183a17adefce24"
+      "bytes": 5324288,
+      "sha256": "9fa666291cef3a86461aa16a83aeab6a9f0e12dfcd494516111edcbc5253a416"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6247309,
-      "sha256": "9010be5aa615abf53dec96401a8efd80f8645c04851a335e5e6a33d652e68052"
+      "bytes": 6256088,
+      "sha256": "f0af26cf699ac1b86fb4d76673d3e4e726f2ebc61167013ec211b682f9a695bd"
     },
     {
       "kind": "python-backend-resource",
@@ -90,8 +90,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_coordinator.py",
-      "bytes": 31685,
-      "sha256": "4765d600f90fcc7a7a7cb01bf5349a5d1d349bd11d3a4f25a93d0711e2859e06"
+      "bytes": 32575,
+      "sha256": "b52ebf859e70527def67f1a1f1fc8f4bdebc2d4ee67d131dbd943ee75518395d"
     },
     {
       "kind": "python-backend-resource",
@@ -108,14 +108,14 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_spectrometer.py",
-      "bytes": 79484,
-      "sha256": "5433e26386ef981e2a82a9124923dccdb94afa37348570965bd9570ef39a70ef"
+      "bytes": 92411,
+      "sha256": "34e232c21e388861790f55f34928d516490875d98bff1faf0163cdf3050dd259"
     },
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_stage.py",
-      "bytes": 66757,
-      "sha256": "a6da285c8c53e9845cf10544787ac54b774f8c07ef4717b7a605b5716cc80818"
+      "bytes": 68416,
+      "sha256": "6a309f19d2439b140668a8cc3ef7ef14ca07d3af3e3fbb868ca1d955a5b27700"
     },
     {
       "kind": "python-backend-resource",
@@ -198,8 +198,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/spectrum_avantes.py",
-      "bytes": 6462,
-      "sha256": "ea658200f9587b8650b3b69db522d4045242a628872bc1556b14aa9f6ca0b725"
+      "bytes": 9524,
+      "sha256": "fc037d78e4889b8865c7cb0c8ee48a2bd0cfbaecff6ac085a1355009a16788d4"
     },
     {
       "kind": "python-backend-resource",
@@ -300,8 +300,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/web/server.py",
-      "bytes": 50176,
-      "sha256": "213d690e5d80b417623b5b8ed05a23346f52eb3f768503b529e74a486a1c9a07"
+      "bytes": 51514,
+      "sha256": "93d05a53c12c88395b4a87f170c49e5ef02661460e5c80eddeb660cd96d5f095"
     },
     {
       "kind": "python-backend-resource",
@@ -798,8 +798,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/stage_bridge/SimLIBS.StageBridge9030.exe",
-      "bytes": 33280,
-      "sha256": "c16beca390308e86e3975c97418e972840d53e33a8b1eca0943722af1476d709"
+      "bytes": 34816,
+      "sha256": "1dd5bdc6b1a4be5816131d87d7f2a5176424ac03a0867dcfd766aedd0fdf5e2e"
     },
     {
       "kind": "python-backend-resource",

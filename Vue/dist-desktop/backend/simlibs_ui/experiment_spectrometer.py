@@ -30,6 +30,7 @@ from array import array
 from pathlib import Path
 
 from simlibs_ui.experiment_stage import default_data_dir
+from simlibs_ui.spectrum_avantes import encode_avs84
 
 # PE Machine 字段
 PE_MACHINE_X64 = 0x8664
@@ -542,6 +543,8 @@ SPECTROMETER_CLOSE_SENTINEL = object()
 
 # 采集生命周期常量：轮询退避、无数据超时、SDK 锁竞争上限（均为有界、可测）。
 SPECTROMETER_POLL_INTERVAL_S = 0.05
+# 硬件外触发按发平均：子发之间轮询间隔缩短到 5ms，防 10-20Hz 高重频激光漏发。
+SPECTROMETER_HW_POLL_INTERVAL_S = 0.005
 SPECTROMETER_NO_DATA_TIMEOUT_S = 15.0
 SPECTROMETER_TRIGGER_TIMEOUT_S = 60.0
 SPECTROMETER_RUN_CLEANUP_TIMEOUT_S = 2.0
@@ -633,6 +636,10 @@ class _SpecRun:
         self.trigger_mode = trigger_mode
         self.submitted_settings = dict(submitted_settings)
         self.applied_settings = None
+        # 硬件外触发按发平均：目标平均发数、当前累计进度与按发平均标记。
+        self.averages_target = int(submitted_settings.get('averages', 1))
+        self.averages_progress = 0
+        self.hw_per_shot_averaging = (trigger_mode == 'hardware' and self.averages_target > 1)
         self.interval_ms = float(interval_ms)
         self.subtract_dark = bool(subtract_dark)
         self.wavelengths = list(wavelengths or [])
@@ -997,6 +1004,7 @@ class SpectrometerManager:
         self._dark_intensities = None
         self.has_dark = False
         self.dark_captured_at = None
+        self._dark_settings = None
         self._latest_frame = None
 
     # ---- 客户端 ----
@@ -1034,6 +1042,9 @@ class SpectrometerManager:
                 self._dark_intensities = None
                 self.has_dark = False
                 self.dark_captured_at = None
+                # 切换设备：旧设备的暗谱参数与采集历史全部作废。
+                self._dark_settings = None
+                self._preview_frames = []
                 self._latest_frame = None
                 self.intensities = []
                 self.last_acquired_at = None
@@ -1090,6 +1101,13 @@ class SpectrometerManager:
         if not _valid_intensities(data.get('intensities')):
             raise SpectrometerError('暗谱采集失败：设备返回的暗谱数据为空或非法')
         self._dark_intensities = [float(v) for v in data['intensities']]
+        self._dark_settings = {
+            'integration_time_ms': float(integration_time_ms),
+            'averages': int(averages),
+            'delay_us': 0.0,
+            'delay_ticks': 0,
+            'trigger_mode': 'software',
+        }
         with self._lock:
             self.has_dark = True
             self.dark_captured_at = time.time()
@@ -1201,11 +1219,18 @@ class SpectrometerManager:
 
     def _acquire_loop(self, run):
         client = self._client
+        # 硬件外触发按发平均时轮询更密，避免高重频激光在 50ms 间隔内漏发。
+        poll_interval = SPECTROMETER_HW_POLL_INTERVAL_S if run.hw_per_shot_averaging \
+            else SPECTROMETER_POLL_INTERVAL_S
+        acc_sum = None
+        acc_count = 0
         try:
             with _sdk_lock():
                 start_kwargs = dict(
                     integration_time_ms=run.submitted_settings['integration_time_ms'],
-                    averages=run.submitted_settings['averages'],
+                    # 硬件外触发且 averages>1：每发激光外触发精确同步 1 次曝光与延时，
+                    # N 发激光的逐像素平均由本循环累加完成。
+                    averages=1 if run.hw_per_shot_averaging else run.submitted_settings['averages'],
                     trigger_mode=run.submitted_settings['trigger_mode'],
                     trigger_edge=run.submitted_settings['trigger_edge'],
                     delay_us=run.submitted_settings['delay_us'])
@@ -1213,6 +1238,13 @@ class SpectrometerManager:
                 frame_start = time.monotonic()
                 data = client.start_scan(**start_kwargs)
             applied = _extract_applied_settings(data)
+            if applied is not None:
+                if run.hw_per_shot_averaging:
+                    applied['averages'] = run.averages_target
+                    applied['averaging_mode'] = 'per-trigger-shot'
+                else:
+                    # software 触发与硬件 averages=1：averages 直接交给硬件 m_NrAverages。
+                    applied['averaging_mode'] = 'hardware-internal'
             with self._lock:
                 if self.run is not run or run.stop_event.is_set():
                     return
@@ -1251,18 +1283,59 @@ class SpectrometerManager:
                         frame_end = time.monotonic()
                 except Exception:
                     consecutive_poll_errors += 1
-                    time.sleep(SPECTROMETER_POLL_INTERVAL_S)
+                    time.sleep(poll_interval)
                     if consecutive_poll_errors >= 3:
                         run.last_error = '轮询连续失败：设备无响应'
                         raise SpectrometerError('轮询连续失败：设备无响应')
                     continue
                 consecutive_poll_errors = 0
                 if not data or data.get('ready') is not True:
-                    time.sleep(SPECTROMETER_POLL_INTERVAL_S)
+                    time.sleep(poll_interval)
                     continue
-                if not _valid_intensities(data.get('intensities')):
+                shot_raw = data.get('intensities')
+                if not _valid_intensities(shot_raw):
                     continue
-                self._on_frame(run, data['intensities'], timestamp_label(data), (frame_end - frame_start) * 1000)
+                if run.hw_per_shot_averaging:
+                    # 每一发激光外触发拿到一发有效原始光谱：逐像素累加，
+                    # 累计进度实时广播；凑满 N 发才输出 1 帧平均光谱。
+                    if acc_sum is None:
+                        acc_sum = [float(v) for v in shot_raw]
+                    else:
+                        acc_sum = [a + b for a, b in zip(acc_sum, shot_raw)]
+                    acc_count += 1
+                    with self._lock:
+                        if self.run is not run:
+                            return
+                        run.averages_progress = acc_count
+                    self._broadcast()
+                    if acc_count < run.averages_target:
+                        # 子发之间：立即重新武装等待下一发激光，绝不 sleep(interval_ms)。
+                        if run.stop_event.is_set() or self.run is not run:
+                            break
+                        with _sdk_lock():
+                            if run.stop_event.is_set() or self.run is not run:
+                                break
+                            rearm_kwargs = dict(
+                                integration_time_ms=run.submitted_settings['integration_time_ms'],
+                                averages=1,
+                                trigger_mode=run.submitted_settings['trigger_mode'],
+                                trigger_edge=run.submitted_settings['trigger_edge'],
+                                delay_us=run.submitted_settings['delay_us'])
+                            rearm_kwargs.update(run.extra_start_settings)
+                            frame_start = time.monotonic()
+                            client.start_scan(**rearm_kwargs)
+                            armed_at = time.monotonic()
+                        continue
+                    averaged_raw = [value / run.averages_target for value in acc_sum]
+                    acc_sum = None
+                    acc_count = 0
+                    with self._lock:
+                        run.averages_progress = 0
+                    self._on_frame(run, averaged_raw, timestamp_label(data),
+                                   (frame_end - frame_start) * 1000)
+                else:
+                    self._on_frame(run, shot_raw, timestamp_label(data),
+                                   (frame_end - frame_start) * 1000)
                 last_progress = time.monotonic()
                 if run.trigger_mode == 'hardware':
                     # hardware trigger deadline is per-frame: reset armed_at
@@ -1292,7 +1365,7 @@ class SpectrometerManager:
                             break
                         rearm_kwargs = dict(
                             integration_time_ms=run.submitted_settings['integration_time_ms'],
-                            averages=run.submitted_settings['averages'],
+                            averages=1 if run.hw_per_shot_averaging else run.submitted_settings['averages'],
                             trigger_mode=run.submitted_settings['trigger_mode'],
                             trigger_edge=run.submitted_settings['trigger_edge'],
                             delay_us=run.submitted_settings['delay_us'])
@@ -1398,6 +1471,10 @@ class SpectrometerManager:
                 'index': run.frames_acquired,
                 'intensities': array('d', displayed),
                 'acquired_at': run.last_acquired_at,
+                # 原始未扣暗谱计数：即使前端勾选扣暗背景，.RAW8 导出仍用原始 scope。
+                'raw_intensities': array('d', raw),
+                'settings': dict(run.applied_settings or run.submitted_settings),
+                'dark_intensities': array('d', run.dark_intensities) if run.dark_intensities else None,
             })
         self._broadcast()
 
@@ -1448,6 +1525,170 @@ class SpectrometerManager:
                       for item in self._preview_frames[after:after + limit]]
             return {'run_id': current, 'wavelengths': list(self._preview_wavelengths or self.wavelengths),
                     'frames': frames, 'total': len(self._preview_frames)}
+
+    # ---- 原生 AVS84 .RAW8 保存 ----
+
+    @staticmethod
+    def _raw8_stamp(timestamp):
+        """本地时间戳 -> YYYYMMDD_HHMMSS_fff（毫秒 3 位）。"""
+        if timestamp is None:
+            timestamp = time.time()
+        fraction = float(timestamp) - math.floor(float(timestamp))
+        millis = min(999, int(round(fraction * 1000)))
+        return time.strftime('%Y%m%d_%H%M%S', time.localtime(float(timestamp))) + f'_{millis:03d}'
+
+    def _raw8_entry(self, *, wavelengths, scope, dark, settings, timestamp, serial,
+                    user_friendly_name, trigger_mode, used_names, dark_only=False):
+        """生成一条 .RAW8 条目：原生 AVS84 二进制字节 + 逐帧时间戳文件名。"""
+        delay_ticks = settings.get('delay_ticks')
+        if delay_ticks is None:
+            delay_ticks = round(float(settings.get('delay_us', 0.0) or 0.0) * 48.0)
+        trigger = 1 if str(settings.get('trigger_mode') or trigger_mode) == 'hardware' else 0
+        raw_bytes = encode_avs84(
+            wavelengths, scope,
+            dark=dark,
+            reference=None,
+            serial=serial or '',
+            user_friendly_name=user_friendly_name or '',
+            integration_ms=float(settings.get('integration_time_ms') or 1.05),
+            integration_delay_ticks=int(delay_ticks),
+            averages=int(settings.get('averages') or 1),
+            trigger_mode=trigger,
+            trigger_source=0,
+            trigger_source_type=0,
+            measurement_mode=0,
+            channel=0,
+        )
+        stamp = self._raw8_stamp(timestamp)
+        if dark_only:
+            filename = f'{stamp}_dark.RAW8'
+            collision = lambda n: f'{stamp}_dark_{n:02d}.RAW8'
+        else:
+            filename = f'{stamp}.RAW8'
+            collision = lambda n: f'{stamp}_{n:02d}.RAW8'
+        counter = 0
+        while filename in used_names:
+            counter += 1
+            filename = collision(counter)
+        used_names.add(filename)
+        return {'filename': filename, 'raw_bytes': raw_bytes, 'is_dark_only': dark_only}
+
+    def _build_raw8_entries(self, directory=None):
+        """生成本次要落盘的 .RAW8 条目（原生 AVS84 二进制，不打包 ZIP）。
+
+        采集中禁止导出；优先全部保留帧，其次单帧，最后纯暗谱。
+        directory 给出时把目录中已存在的 .RAW8 文件名计入占用，防覆盖。
+        """
+        if self.acquiring:
+            raise SpectrometerError('正在采集中，请先停止采集再保存 .RAW8 文件')
+        wavelengths = list(self.wavelengths) if self.wavelengths else None
+        used_names = set()
+        if directory is not None:
+            try:
+                for path in Path(directory).glob('*.RAW8'):
+                    used_names.add(path.name)
+            except OSError:
+                pass
+        entries = []
+        for frame in self._preview_frames:
+            raw = list(frame.get('raw_intensities') or frame['intensities'])
+            settings = dict(frame.get('settings') or {})
+            dark = frame.get('dark_intensities')
+            dark = list(dark) if dark else None
+            entries.append(self._raw8_entry(
+                wavelengths=wavelengths, scope=raw, dark=dark, settings=settings,
+                timestamp=frame.get('acquired_at') or time.time(),
+                serial=self.serial_number, user_friendly_name=self.user_friendly_name,
+                trigger_mode=self.trigger_mode, used_names=used_names))
+        is_dark_only = False
+        if not entries and self._latest_frame is not None:
+            # 无保留帧但有最近一帧：生成 1 条单帧条目。
+            raw = [float(v) for v in self._latest_frame]
+            settings = dict(self.applied_settings or {
+                'integration_time_ms': self.integration_time_ms,
+                'averages': self.averages,
+                'trigger_mode': self.trigger_mode,
+                'delay_us': self.delay_us,
+            })
+            entries.append(self._raw8_entry(
+                wavelengths=wavelengths, scope=raw,
+                dark=list(self._dark_intensities) if self._dark_intensities else None,
+                settings=settings,
+                timestamp=self.last_acquired_at or time.time(),
+                serial=self.serial_number, user_friendly_name=self.user_friendly_name,
+                trigger_mode=self.trigger_mode, used_names=used_names))
+        if not entries and self._dark_intensities and wavelengths:
+            # 仅有暗谱：scope 与 dark 均写入原始暗谱向量。
+            dark = [float(v) for v in self._dark_intensities]
+            settings = dict(self._dark_settings or {
+                'integration_time_ms': self.integration_time_ms,
+                'averages': self.averages,
+                'delay_us': self.delay_us,
+                'delay_ticks': 0,
+                'trigger_mode': 'software',
+            })
+            is_dark_only = True
+            entries.append(self._raw8_entry(
+                wavelengths=wavelengths, scope=dark, dark=dark, settings=settings,
+                timestamp=self.dark_captured_at or time.time(),
+                serial=self.serial_number, user_friendly_name=self.user_friendly_name,
+                trigger_mode='software', used_names=used_names, dark_only=True))
+        if not entries:
+            raise SpectrometerError('当前尚未采集到光谱或暗谱数据')
+        return entries, is_dark_only
+
+    def save_raw8_files(self, directory):
+        """把 .RAW8 条目逐个写入 directory（独立文件，绝不打包 ZIP）。"""
+        if not isinstance(directory, str) or not directory.strip():
+            raise SpectrometerError('directory 必须为非空字符串路径')
+        target = Path(directory).expanduser()
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            if not target.is_dir():
+                raise SpectrometerError(f'目录不可写：{target}')
+        except OSError as exc:
+            raise SpectrometerError(f'目录创建失败：{exc}') from exc
+        entries, _ = self._build_raw8_entries(directory=str(target))
+        files = []
+        paths = []
+        total_bytes = 0
+        for entry in entries:
+            path = target / entry['filename']
+            try:
+                with open(path, 'wb') as handle:
+                    handle.write(entry['raw_bytes'])
+            except OSError as exc:
+                raise SpectrometerError(f'.RAW8 写入失败：{exc}') from exc
+            files.append(entry['filename'])
+            paths.append(str(path))
+            total_bytes += len(entry['raw_bytes'])
+        return {
+            'directory': str(target),
+            'count': len(files),
+            'files': files,
+            'paths': paths,
+            'total_bytes': total_bytes,
+            'is_dark_only': bool(entries) and all(e['is_dark_only'] for e in entries),
+        }
+
+    def export_raw8_single(self):
+        """非桌面浏览器开发态单文件下载兜底：返回 (filename, raw_bytes)。"""
+        entries, _ = self._build_raw8_entries()
+        if len(entries) > 1:
+            raise SpectrometerError(
+                '多帧采集请在桌面端选择目录保存 .RAW8，或调用 export_raw8_frame(index=...) 逐帧导出')
+        entry = entries[0]
+        return entry['filename'], entry['raw_bytes']
+
+    def export_raw8_frame(self, index=0):
+        """按索引导出单帧 .RAW8：返回 (filename, raw_bytes)。"""
+        entries, _ = self._build_raw8_entries()
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise SpectrometerError('index 必须为整数')
+        if index < 0 or index >= len(entries):
+            raise SpectrometerError(f'index 越界：{index}（共 {len(entries)} 条）')
+        entry = entries[index]
+        return entry['filename'], entry['raw_bytes']
 
     def disconnect(self):
         try:
@@ -1607,6 +1848,8 @@ class SpectrometerManager:
                 'mode': self.mode,
                 'integration_time_ms': self.integration_time_ms,
                 'averages': self.averages,
+                'averages_progress': run.averages_progress if (run is not None and self.acquiring) else 0,
+                'averages_target': run.averages_target if (run is not None and self.acquiring) else self.averages,
                 'trigger_mode': self.trigger_mode,
                 'trigger_edge': self.trigger_edge,
                 'delay_us': self.delay_us,
