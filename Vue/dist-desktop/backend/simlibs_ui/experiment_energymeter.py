@@ -1260,6 +1260,13 @@ class EnergyMeterManager:
                     raise ValueError
             except (ValueError, OverflowError):
                 raise EnergyMeterError('duration_s 必须为有限正数（秒）') from None
+        with self._lifecycle_lock:
+            if self.monitoring or (self._thread is not None and self._thread.is_alive()):
+                self._stop_event.set()
+                self.monitoring = False
+                old_thread = self._thread
+                if old_thread is not None and old_thread.is_alive():
+                    old_thread.join(timeout=1.5)
         with self._lifecycle_lock, self._lock:
             was_connected = self.connected
             hw = getattr(self, '_hardware', None) or {}
@@ -1662,27 +1669,86 @@ class EnergyMeterManager:
             if not (1 <= c <= 10000):
                 raise EnergyMeterError('平均次数必须 1 <= n <= 10000')
             avg_count = c
-        with self._lifecycle_lock, self._lock:
-            params = {}
-            if wavelength_nm is not None:
-                params['wavelength_nm'] = wavelength_nm
-            if range_value is not None:
-                params['range_value'] = range_value
-            if trigger_threshold is not None:
-                params['trigger_threshold'] = trigger_threshold
-            if avg_time_ms is not None:
-                params['avg_time_ms'] = avg_time_ms
-            if avg_count is not None:
-                params['avg_count'] = avg_count
-            if self.connected and self._client is not None:
-                self._set_params(params, self.mode)
-            else:
-                self._apply_readback(params, params)
-            self._broadcast()
+        with self._lifecycle_lock:
+            with self._measure_lock:
+                with self._lock:
+                    params = {}
+                    if wavelength_nm is not None:
+                        params['wavelength_nm'] = wavelength_nm
+                    if range_value is not None:
+                        params['range_value'] = range_value
+                    if trigger_threshold is not None:
+                        params['trigger_threshold'] = trigger_threshold
+                    if avg_time_ms is not None:
+                        params['avg_time_ms'] = avg_time_ms
+                    if avg_count is not None:
+                        params['avg_count'] = avg_count
+                    if self.connected and self._client is not None:
+                        self._set_params(params, self.mode, _allow_recover=False)
+                    else:
+                        self._apply_readback(params, params)
+                    self._broadcast()
 
         return self.status()
 
-    def _set_params(self, params, mode):
+    @staticmethod
+    def _is_visa_timeout_error(text):
+        if not isinstance(text, str):
+            return False
+        lowered = text.lower()
+        return '0xbfff0015' in lowered or 'visa 操作超时' in lowered
+
+    def _reopen_session_locked(self):
+        # Caller must hold self._lifecycle_lock.
+        client = self._client
+        if client is not None:
+            try:
+                client.request('close')
+            except Exception:
+                pass
+            try:
+                client.close()
+            except Exception:
+                pass
+        self._client = None
+        self.connected = False
+        try:
+            new_client, info = self._open_client()
+        except Exception as error:
+            self.last_error = '设备会话重连失败：%s' % error
+            self._broadcast()
+            raise EnergyMeterError(self.last_error) from error
+        self._client = new_client
+        self.connected = True
+        self.last_error = None
+        self.driver = info.get('resource_name') or 'thorlabs'
+        self.model_name = info.get('model_name')
+        self.serial_number = info.get('serial_number')
+        self.sensor_name = info.get('sensor_name')
+        if info.get('is_energy_sensor'):
+            self.mode = 'energy'
+            self.unit = 'J'
+            self.display_unit = 'mJ'
+        else:
+            self.mode = 'power'
+            self.unit = 'W'
+            self.display_unit = 'mW'
+        hw = info.get('hardware') or {}
+        self._hardware = dict(hw)
+        if hw.get('wavelength_nm') is not None:
+            self.wavelength_nm = hw['wavelength_nm']
+        self.wavelength_min_nm = hw.get('wavelength_min_nm')
+        self.wavelength_max_nm = hw.get('wavelength_max_nm')
+        if hw.get('range_current') is not None:
+            self.range_value = hw['range_current']
+        if hw.get('trigger_threshold') is not None:
+            self.trigger_threshold = hw['trigger_threshold']
+        if hw.get('avg_time_ms') is not None:
+            self.avg_time_ms = hw.get('avg_time_ms')
+        if hw.get('avg_count') is not None:
+            self.avg_count = hw.get('avg_count')
+
+    def _set_params(self, params, mode, _allow_recover=True):
         errors = []
         for key, value in params.items():
             args = {key: value}
@@ -1691,20 +1757,28 @@ class EnergyMeterManager:
             try:
                 raw = self._client.request('set_params', args)
             except _EnergyMeterSessionLost as error:
-                errors.append(f'{key}：{error}')
+                errors.append(f'{key}；{error}')
                 self._disconnect_lost_session('；'.join(errors))
                 self._broadcast()
                 raise EnergyMeterError(self.last_error) from error
             except Exception as error:
+                if _allow_recover and self._is_visa_timeout_error(error) and                         (self._client_factory is None or hasattr(self, '_open_client')):
+                    self._reopen_session_locked()
+                    return self._set_params(params, mode, _allow_recover=False)
                 errors.append(f'{key} 设备读写失败：{error}')
                 continue
             self._apply_readback(raw, {key: value})
             if isinstance(raw, dict) and raw.get('ok') is False:
-                errors.append(f'{key} 设备读写失败：{raw.get("error") or "驱动返回失败"}')
+                raw_error = raw.get('error') or '驱动返回失败'
+                if _allow_recover and self._is_visa_timeout_error(raw_error) and                         (self._client_factory is None or hasattr(self, '_open_client')):
+                    self._reopen_session_locked()
+                    return self._set_params(params, mode, _allow_recover=False)
+                errors.append(f'{key} 设备读写失败：{raw_error}')
         if errors:
             self.last_error = '；'.join(errors)
             self._broadcast()
             raise EnergyMeterError(self.last_error)
+
 
     def _apply_readback(self, applied, params):
         # applied 里出现过的键是写入后回读的实际值；
@@ -1994,101 +2068,113 @@ def _opened_meter_info(funcs, session, prefix, device):
 def _session_set_params(funcs, session, args, prefix='TLPMX_'):
     applied = {}
     errors = []
-
-    def _confirm(key, getter_name, requested):
-        getter = funcs.get(getter_name)
-        if getter is None:
-            applied[key] = requested
-            return
+    timeout_setter = funcs.get('setTimeoutValue')
+    if timeout_setter is not None:
         try:
-            out = ctypes.c_double(0)
-            ref = ctypes.cast(ctypes.byref(out), ctypes.c_void_p)
-            if len(getter.argtypes) == 4:
-                status = getter(session, 0, ref, ctypes.c_uint16(1))
-            else:
-                status = getter(session, 0, ref)
-        except Exception as error:
-            errors.append(f'{key} 设备读取失败（{getter_name}）：{error}')
-            return
-        if status < 0:
-            errors.append(_visa_error(f'{key} 设备读取失败（{getter_name}）', status))
-        else:
-            applied[key] = out.value
-
-    if 'wavelength_nm' in args and funcs.get('setWavelength') is not None:
-        st = _invoke_set(funcs['setWavelength'], session, ctypes.c_double(float(args['wavelength_nm'])))
-        if st < 0:
-            errors.append(_visa_error('wavelength_nm：设置波长失败', st))
-        else:
-            _confirm('wavelength_nm', 'getWavelength', args['wavelength_nm'])
-    if 'range_value' in args:
-        rv = args['range_value']
-        if rv == 'auto' and funcs.get('setPowerAutoRange') is not None:
-            st = _invoke_set(funcs['setPowerAutoRange'], session, ctypes.c_int16(1))
-            if st < 0:
-                errors.append(_visa_error('range_value：切换自动量程失败', st))
-            else:
-                applied['range_value'] = 'auto'
-        elif isinstance(rv, (int, float)) and rv > 0:
-            energy = True
-            if args.get('mode') == 'power':
-                energy = False
-            readback_name = 'getEnergyRange' if energy else 'getPowerRange'
-            if energy and funcs.get('setEnergyRange') is not None:
-                st = _invoke_set(funcs['setEnergyRange'], session, ctypes.c_double(float(rv)))
-                if st < 0:
-                    errors.append(_visa_error('range_value：设置能量量程失败', st))
+            timeout_setter(session, ctypes.c_uint32(2000))
+        except Exception:
+            timeout_setter = None
+    try:
+        def _confirm(key, getter_name, requested):
+            getter = funcs.get(getter_name)
+            if getter is None:
+                applied[key] = requested
+                return
+            try:
+                out = ctypes.c_double(0)
+                ref = ctypes.cast(ctypes.byref(out), ctypes.c_void_p)
+                if len(getter.argtypes) == 4:
+                    status = getter(session, 0, ref, ctypes.c_uint16(1))
                 else:
-                    _confirm('range_value', readback_name, rv)
-            elif not energy and funcs.get('setPowerRange') is not None:
-                st = _invoke_set(funcs['setPowerRange'], session, ctypes.c_double(float(rv)))
+                    status = getter(session, 0, ref)
+            except Exception as error:
+                errors.append(f'{key} 设备读取失败（{getter_name}）：{error}')
+                return
+            if status < 0:
+                errors.append(_visa_error(f'{key} 设备读取失败（{getter_name}）', status))
+            else:
+                applied[key] = out.value
+
+        if 'wavelength_nm' in args and funcs.get('setWavelength') is not None:
+            st = _invoke_set(funcs['setWavelength'], session, ctypes.c_double(float(args['wavelength_nm'])))
+            if st < 0:
+                errors.append(_visa_error('wavelength_nm：设置波长失败', st))
+            else:
+                _confirm('wavelength_nm', 'getWavelength', args['wavelength_nm'])
+        if 'range_value' in args:
+            rv = args['range_value']
+            if rv == 'auto' and funcs.get('setPowerAutoRange') is not None:
+                st = _invoke_set(funcs['setPowerAutoRange'], session, ctypes.c_int16(1))
                 if st < 0:
-                    errors.append(_visa_error('range_value：设置功率量程失败', st))
+                    errors.append(_visa_error('range_value：切换自动量程失败', st))
                 else:
-                    _confirm('range_value', readback_name, rv)
-            else:
-                setter = 'setEnergyRange' if energy else 'setPowerRange'
-                errors.append(f'range_value：当前 DLL 未导出 {setter}，无法设置量程')
-    if 'avg_time_ms' in args and funcs.get('setAvgTime') is not None:
-        try:
-            a = float(args['avg_time_ms'])
-        except (TypeError, ValueError):
-            a = None
-        if a is not None and a > 0:
-            st = _invoke_set(funcs['setAvgTime'], session, ctypes.c_double(a / 1000.0))
-            if st < 0:
-                errors.append(_visa_error('avg_time_ms：设置平均时间失败', st))
-            else:
-                applied['avg_time_ms'] = a
-    if 'avg_count' in args and funcs.get('setAvgCnt') is not None:
-        try:
-            c = int(args['avg_count'])
-        except (TypeError, ValueError):
-            c = None
-        if c is not None and 1 <= c <= 10000:
-            st = _invoke_set(funcs['setAvgCnt'], session, ctypes.c_int16(c))
-            if st < 0:
-                errors.append(_visa_error('avg_count：设置平均次数失败', st))
-            else:
-                applied['avg_count'] = c
-    if 'trigger_threshold' in args and funcs.get('setPeakThreshold') is not None:
-        try:
-            t = float(args['trigger_threshold'])
-        except (TypeError, ValueError):
-            t = None
-        if t is not None and 0 < t <= 100:
-            st = _invoke_set(funcs['setPeakThreshold'], session, ctypes.c_double(t))
-            if st < 0:
-                errors.append(_visa_error('trigger_threshold：设置触发阈值失败', st))
-            else:
-                _confirm('trigger_threshold', 'getPeakThreshold', t)
-        elif t is not None:
-            errors.append('trigger_threshold：阈值必须 0 < v <= 100')
-    elif 'trigger_threshold' in args:
-        errors.append('trigger_threshold：当前 DLL 未导出 setPeakThreshold，无法设置触发阈值')
-    if errors:
-        return {'id': None, 'ok': False, 'error': '；'.join(errors), 'data': applied}
-    return {'id': None, 'ok': True, 'data': applied}
+                    applied['range_value'] = 'auto'
+            elif isinstance(rv, (int, float)) and rv > 0:
+                energy = True
+                if args.get('mode') == 'power':
+                    energy = False
+                readback_name = 'getEnergyRange' if energy else 'getPowerRange'
+                if energy and funcs.get('setEnergyRange') is not None:
+                    st = _invoke_set(funcs['setEnergyRange'], session, ctypes.c_double(float(rv)))
+                    if st < 0:
+                        errors.append(_visa_error('range_value：设置能量量程失败', st))
+                    else:
+                        _confirm('range_value', readback_name, rv)
+                elif not energy and funcs.get('setPowerRange') is not None:
+                    st = _invoke_set(funcs['setPowerRange'], session, ctypes.c_double(float(rv)))
+                    if st < 0:
+                        errors.append(_visa_error('range_value：设置功率量程失败', st))
+                    else:
+                        _confirm('range_value', readback_name, rv)
+                else:
+                    setter = 'setEnergyRange' if energy else 'setPowerRange'
+                    errors.append(f'range_value：当前 DLL 未导出 {setter}，无法设置量程')
+        if 'avg_time_ms' in args and funcs.get('setAvgTime') is not None:
+            try:
+                a = float(args['avg_time_ms'])
+            except (TypeError, ValueError):
+                a = None
+            if a is not None and a > 0:
+                st = _invoke_set(funcs['setAvgTime'], session, ctypes.c_double(a / 1000.0))
+                if st < 0:
+                    errors.append(_visa_error('avg_time_ms：设置平均时间失败', st))
+                else:
+                    applied['avg_time_ms'] = a
+        if 'avg_count' in args and funcs.get('setAvgCnt') is not None:
+            try:
+                c = int(args['avg_count'])
+            except (TypeError, ValueError):
+                c = None
+            if c is not None and 1 <= c <= 10000:
+                st = _invoke_set(funcs['setAvgCnt'], session, ctypes.c_int16(c))
+                if st < 0:
+                    errors.append(_visa_error('avg_count：设置平均次数失败', st))
+                else:
+                    applied['avg_count'] = c
+        if 'trigger_threshold' in args and funcs.get('setPeakThreshold') is not None:
+            try:
+                t = float(args['trigger_threshold'])
+            except (TypeError, ValueError):
+                t = None
+            if t is not None and 0 < t <= 100:
+                st = _invoke_set(funcs['setPeakThreshold'], session, ctypes.c_double(t))
+                if st < 0:
+                    errors.append(_visa_error('trigger_threshold：设置触发阈值失败', st))
+                else:
+                    _confirm('trigger_threshold', 'getPeakThreshold', t)
+            elif t is not None:
+                errors.append('trigger_threshold：阈值必须 0 < v <= 100')
+        elif 'trigger_threshold' in args:
+            errors.append('trigger_threshold：当前 DLL 未导出 setPeakThreshold，无法设置触发阈值')
+        if errors:
+            return {'id': None, 'ok': False, 'error': '；'.join(errors), 'data': applied}
+        return {'id': None, 'ok': True, 'data': applied}
+    finally:
+        if timeout_setter is not None:
+            try:
+                timeout_setter(session, ctypes.c_uint32(500))
+            except Exception:
+                pass
 
 
 def _invoke_set(func, session, value):

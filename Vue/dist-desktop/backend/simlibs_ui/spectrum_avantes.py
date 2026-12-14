@@ -59,12 +59,17 @@ def encode_avs84(
     trigger_source_type=0,
     measurement_mode=0,
     channel=0,
+    timestamp_label=0,
+    dark_timestamp_label=0,
+    sequence_index=0,
 ) -> bytes:
-    """按 decode() 验证过的 AVS84 布局直接写出原生二进制（绝不经 CSV 转换）。
+    """Write native AVS84 binary directly (never via CSV conversion).
 
-    布局与本模块 decode() 严格互逆：6 字节文件头（AVS84 + 1 通道），
-    通道块 = 322 字节通道头/MeasConfigType + 4 组 <f4 向量（wavelength/scope/dark/reference）
-    + 10 字节尾部，block_length = 312 + count*16，总长 328 + count*16。
+    Layout mirrors real AvaSoft 8 AVS84 files: 6-byte file header (AVS84 + 1 channel),
+    channel block = 322-byte AVSInfoBlock (MeasConfigType + AvsIdentityType.Status +
+    timestamp + default irradiance + wavelength polynomial coefficients) + 4 arrays
+    of <f4 (wavelength/scope/dark/reference) + 3789-byte CIE/chroma table tail.
+    block_length = 312 + count*16 + 3789, total length 328 + count*16 + 3789.
     """
     count = len(wavelengths)
     if not 2 <= count <= 65535:
@@ -84,10 +89,17 @@ def encode_avs84(
     if not math.isfinite(integration_ms):
         raise ValueError('AVS84 integration_ms 必须为有限数')
 
-    block_length = 312 + count * 16
+    tail = (
+        b'\x00' * 12
+        + struct.pack('<f', 1.0)
+        + b'\x00' * 5
+        + struct.pack('<f', 100.0) * 471
+        + struct.pack('<f', 0.0) * 471
+    )
+    block_length = 312 + count * 16 + 3789
     buffer = bytearray(6 + block_length + 10)
     buffer[0:5] = b'AVS84'
-    buffer[5] = 1  # 1 通道
+    buffer[5] = 1  # 1 channel
     offset = 6
     struct.pack_into('<I', buffer, offset, block_length)
     struct.pack_into('<BB', buffer, offset + 4, channel & 0xFF, measurement_mode & 0xFF)
@@ -95,15 +107,26 @@ def encode_avs84(
     buffer[offset + 8:offset + 18] = serial_field
     name_field = str(user_friendly_name).encode('utf-8')[:64].ljust(64, b'\x00')
     buffer[offset + 18:offset + 82] = name_field
-    # MeasConfigType (Pack=1)：start/stop/积分/延时/平均 + 触发与暗场校正字段
+    buffer[offset + 82] = 0x02  # AvsIdentityType.Status = USB_IN_USE_BY_APPLICATION
+    # MeasConfigType (Pack=1): start/stop/integration/delay/averages + trigger & dark-correction fields
     struct.pack_into('<HHfII', buffer, offset + 83, 0, count - 1, integration_ms,
                      int(integration_delay_ticks) & 0xFFFFFFFF, max(1, int(averages)))
     struct.pack_into('<BBHBBBBB', buffer, offset + 99, 0, 100, 0, 0, 1,
                      trigger_mode & 0xFF, trigger_source & 0xFF, trigger_source_type & 0xFF)
     struct.pack_into('<HIIfH', buffer, offset + 108, 0, 0, 0, 0.0, 0)
+    struct.pack_into('<I', buffer, offset + 124, timestamp_label & 0xFFFFFFFF)
+    struct.pack_into('<I', buffer, offset + 128, dark_timestamp_label & 0xFFFFFFFF)
+    struct.pack_into('<3f', buffer, offset + 136, 32.0, 0.0, 2850.0)
+    degree = min(4, count - 1)
+    coefs = np.polyfit(np.arange(count, dtype=float), np.asarray(wavelengths, dtype=float),
+                       degree)[::-1]
+    coefs = list(coefs) + [0.0] * (5 - len(coefs))
+    struct.pack_into('<5d', buffer, offset + 152, *coefs)
+    buffer[offset + 321] = sequence_index & 0xFF
     for part, values in enumerate((wavelengths, scope, dark_values, reference_values)):
         struct.pack_into(f'<{count}f', buffer, offset + 322 + part * count * 4,
                          *[float(v) for v in values])
+    buffer[offset + 322 + count * 16:] = tail
     return bytes(buffer)
 
 
@@ -124,6 +147,7 @@ def decode(data):
         block = struct.unpack_from('<I', data, offset)[0]
         channel, mode = struct.unpack_from('<BB', data, offset+4)
         start, stop, integration, delay, averages = struct.unpack_from('<HHfII', data, offset+83)
+        trigger_mode, trigger_source, trigger_source_type = struct.unpack_from('<3B', data, offset+105)
         count = stop-start+1
         values += count*4
         end = offset+block+10
@@ -135,6 +159,8 @@ def decode(data):
         metadata = dict(channel=channel, serial=serial, measurement_mode=mode, start_pixel=start,
                         stop_pixel=stop, integration_ms=integration, integration_delay=delay,
                         averages=averages, block_length=block, calibrated=calibrated,
+                        trigger_mode=trigger_mode, trigger_source=trigger_source,
+                        trigger_source_type=trigger_source_type,
                         saved_axis=arrays[0].tolist() if not calibrated else None,
                         corrections='none; scope/dark/reference retained independently',
                         axis_semantics='AVS82/84 stored wavelength float32 vector in nm; AVSInfoBlock per avaread bd8ac82a54e6bc49d6f20e2070b982160ae9e720; monotonic check validates, does not infer units')

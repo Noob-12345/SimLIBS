@@ -17,6 +17,7 @@ from __future__ import annotations
 import csv
 import ctypes
 import io
+import inspect
 import json
 import os
 import subprocess
@@ -614,6 +615,44 @@ def _extract_applied_settings(data):
 import contextlib
 
 
+def _supports_single_scan_trigger(client):
+    """True when client.start_scan declares the single_scan_trigger keyword.
+
+    Custom test stubs that only accept **kwargs must not be forced to accept
+    the new keyword, so capability is detected from the signature instead of
+    being assumed.
+    """
+    try:
+        params = inspect.signature(client.start_scan).parameters
+    except (TypeError, ValueError):
+        return False
+    return 'single_scan_trigger' in params
+
+
+_AVS84_EXTRA_PARAMS = None
+
+
+def _avs84_extra_kwargs(timestamp_label, sequence_index):
+    """Return timestamp_label/sequence_index kwargs only when encode_avs84 supports them.
+
+    A parallel worker adds these optional params to encode_avs84; probing the
+    signature keeps .RAW8 writing from crashing before that lands.
+    """
+    global _AVS84_EXTRA_PARAMS
+    if _AVS84_EXTRA_PARAMS is None:
+        try:
+            params = inspect.signature(encode_avs84).parameters
+        except (TypeError, ValueError):
+            params = {}
+        _AVS84_EXTRA_PARAMS = {'timestamp_label', 'sequence_index'} & set(params)
+    extra = {}
+    if 'timestamp_label' in _AVS84_EXTRA_PARAMS:
+        extra['timestamp_label'] = int(timestamp_label or 0)
+    if 'sequence_index' in _AVS84_EXTRA_PARAMS:
+        extra['sequence_index'] = int(sequence_index)
+    return extra
+
+
 @contextlib.contextmanager
 def _sdk_lock(timeout=SPECTROMETER_SDK_LOCK_TIMEOUT_S):
     if not _SDK_LOCK.acquire(timeout=timeout):
@@ -788,11 +827,15 @@ class SpectrometerSessionClient:
         return self._request('connect', args)
 
     def start_scan(self, integration_time_ms=1.05, averages=1, trigger_mode='software',
-                   trigger_edge='rising', delay_us=0.0, timeout_ms=15000):
-        data = self._request('start_scan', {
+                   trigger_edge='rising', delay_us=0.0, timeout_ms=15000,
+                   single_scan_trigger=False):
+        args = {
             'integration_time_ms': integration_time_ms, 'averages': averages,
             'trigger_mode': trigger_mode, 'trigger_edge': trigger_edge, 'delay_us': delay_us,
-        })
+        }
+        if single_scan_trigger:
+            args['single_scan_trigger'] = True
+        data = self._request('start_scan', args)
         # keep the bridge native ACK (armed) and the real nested
         # applied_settings (including SDK echo delay_ticks); never
         # synthesize missing keys from inputs, or the manager cannot
@@ -902,7 +945,8 @@ class MockSpectrometerClient:
         }
 
     def start_scan(self, integration_time_ms=1.05, averages=1, trigger_mode='software',
-                   trigger_edge='rising', delay_us=0.0, timeout_ms=15000):
+                   trigger_edge='rising', delay_us=0.0, timeout_ms=15000,
+                   single_scan_trigger=False):
         self._started = True
         self._stopped = False
         delay_ticks = math.floor(delay_us * 48 + 0.5)
@@ -1217,33 +1261,94 @@ class SpectrometerManager:
         self.run = None
         self.run_id = None
 
+    def _rearm_kwargs(self, run, client_supports_ss, hw_per_shot):
+        """Build rearm start_scan kwargs honoring single-scan-trigger capability."""
+        kwargs = dict(
+            integration_time_ms=run.submitted_settings['integration_time_ms'],
+            trigger_mode=run.submitted_settings['trigger_mode'],
+            trigger_edge=run.submitted_settings['trigger_edge'],
+            delay_us=run.submitted_settings['delay_us'])
+        if run.trigger_mode == 'hardware':
+            if client_supports_ss:
+                kwargs['averages'] = 1 if hw_per_shot else run.averages_target
+                kwargs['single_scan_trigger'] = True
+            else:
+                kwargs['averages'] = 1
+        else:
+            kwargs['averages'] = run.submitted_settings['averages']
+        kwargs.update(run.extra_start_settings)
+        return kwargs
+
     def _acquire_loop(self, run):
         client = self._client
         # 硬件外触发按发平均时轮询更密，避免高重频激光在 50ms 间隔内漏发。
-        poll_interval = SPECTROMETER_HW_POLL_INTERVAL_S if run.hw_per_shot_averaging \
+        poll_interval = SPECTROMETER_HW_POLL_INTERVAL_S if run.trigger_mode == 'hardware' \
             else SPECTROMETER_POLL_INTERVAL_S
         acc_sum = None
         acc_count = 0
+        last_timestamp_label_seen = None
+        client_supports_ss = _supports_single_scan_trigger(client)
+        hw_per_shot = run.hw_per_shot_averaging
+        # 重复 timestamp_label 防重只在 SS 回退路径启用：旧款/不支持 SS 的客户端
+        # （如 _HardwareShotClient）timestamp_label 不随子发递增，不能误伤。
+        dedup_labels = hw_per_shot and client_supports_ss
         try:
             with _sdk_lock():
                 start_kwargs = dict(
                     integration_time_ms=run.submitted_settings['integration_time_ms'],
-                    # 硬件外触发且 averages>1：每发激光外触发精确同步 1 次曝光与延时，
-                    # N 发激光的逐像素平均由本循环累加完成。
-                    averages=1 if run.hw_per_shot_averaging else run.submitted_settings['averages'],
                     trigger_mode=run.submitted_settings['trigger_mode'],
                     trigger_edge=run.submitted_settings['trigger_edge'],
                     delay_us=run.submitted_settings['delay_us'])
+                if run.trigger_mode == 'hardware':
+                    if client_supports_ss:
+                        # EVO 原生 SS_TRIGGER_MODE：让硬件等待 N 个独立外触发上升沿并片上平均。
+                        start_kwargs['averages'] = run.averages_target
+                        start_kwargs['single_scan_trigger'] = True
+                    else:
+                        # 旧客户端不支持 single_scan_trigger：退回按发累加，averages=1。
+                        start_kwargs['averages'] = 1
+                else:
+                    start_kwargs['averages'] = run.submitted_settings['averages']
                 start_kwargs.update(run.extra_start_settings)
                 frame_start = time.monotonic()
                 data = client.start_scan(**start_kwargs)
             applied = _extract_applied_settings(data)
-            if applied is not None:
-                if run.hw_per_shot_averaging:
-                    applied['averages'] = run.averages_target
-                    applied['averaging_mode'] = 'per-trigger-shot'
+            if run.trigger_mode == 'hardware' and client_supports_ss:
+                sdk_trigger_mode = data.get('sdk_trigger_mode')
+                applied_averages = (applied or {}).get('averages')
+                ss_fallback = bool(data.get('ss_trigger_fallback'))
+                if not ss_fallback and sdk_trigger_mode == 2 \
+                        and applied_averages == run.averages_target:
+                    # 硬件单扫逐发平均：单次 poll_scan 就绪即代表已完成 N 发独立脉冲平均。
+                    hw_per_shot = False
+                    if applied is not None:
+                        applied['averaging_mode'] = 'hardware-ss-trigger'
+                        applied['sdk_trigger_mode'] = 2
                 else:
-                    # software 触发与硬件 averages=1：averages 直接交给硬件 m_NrAverages。
+                    # 回退（HW_TRIGGER_MODE 或旧固件拒绝 SS 模式）：按发累加平均。
+                    hw_per_shot = True
+                    if applied is not None:
+                        applied['averaging_mode'] = 'per-trigger-shot'
+                        applied['sdk_trigger_mode'] = sdk_trigger_mode
+                    # 首轮传入了 averages>1 但 SDK 未接受为 1：立即以 averages=1 重武装。
+                    if run.averages_target > 1 and applied_averages != 1:
+                        with _sdk_lock():
+                            if run.stop_event.is_set() or self.run is not run:
+                                return
+                            rearm_kwargs = self._rearm_kwargs(run, client_supports_ss, True)
+                            frame_start = time.monotonic()
+                            rearm_data = client.start_scan(**rearm_kwargs)
+                        rearm_applied = _extract_applied_settings(rearm_data)
+                        if rearm_applied is not None:
+                            applied = rearm_applied
+                            applied['averaging_mode'] = 'per-trigger-shot'
+                            applied['sdk_trigger_mode'] = rearm_data.get('sdk_trigger_mode')
+            elif run.trigger_mode == 'hardware':
+                if applied is not None:
+                    applied['averaging_mode'] = 'per-trigger-shot'
+                    applied['averages'] = run.averages_target
+            else:
+                if applied is not None:
                     applied['averaging_mode'] = 'hardware-internal'
             with self._lock:
                 if self.run is not run or run.stop_event.is_set():
@@ -1292,10 +1397,16 @@ class SpectrometerManager:
                 if not data or data.get('ready') is not True:
                     time.sleep(poll_interval)
                     continue
-                shot_raw = data.get('intensities')
-                if not _valid_intensities(shot_raw):
-                    continue
-                if run.hw_per_shot_averaging:
+                if hw_per_shot:
+                    label = timestamp_label(data)
+                    if dedup_labels and label is not None and label == last_timestamp_label_seen:
+                        # 重复 timestamp_label：旧帧残留，忽略不计入 acc_count。
+                        time.sleep(poll_interval)
+                        continue
+                    shot_raw = data.get('intensities')
+                    if not _valid_intensities(shot_raw):
+                        continue
+                    last_timestamp_label_seen = label
                     # 每一发激光外触发拿到一发有效原始光谱：逐像素累加，
                     # 累计进度实时广播；凑满 N 发才输出 1 帧平均光谱。
                     if acc_sum is None:
@@ -1315,13 +1426,7 @@ class SpectrometerManager:
                         with _sdk_lock():
                             if run.stop_event.is_set() or self.run is not run:
                                 break
-                            rearm_kwargs = dict(
-                                integration_time_ms=run.submitted_settings['integration_time_ms'],
-                                averages=1,
-                                trigger_mode=run.submitted_settings['trigger_mode'],
-                                trigger_edge=run.submitted_settings['trigger_edge'],
-                                delay_us=run.submitted_settings['delay_us'])
-                            rearm_kwargs.update(run.extra_start_settings)
+                            rearm_kwargs = self._rearm_kwargs(run, client_supports_ss, True)
                             frame_start = time.monotonic()
                             client.start_scan(**rearm_kwargs)
                             armed_at = time.monotonic()
@@ -1331,10 +1436,15 @@ class SpectrometerManager:
                     acc_count = 0
                     with self._lock:
                         run.averages_progress = 0
-                    self._on_frame(run, averaged_raw, timestamp_label(data),
+                    self._on_frame(run, averaged_raw, label,
                                    (frame_end - frame_start) * 1000)
                 else:
-                    self._on_frame(run, shot_raw, timestamp_label(data),
+                    label = timestamp_label(data)
+                    last_timestamp_label_seen = label
+                    shot_raw = data.get('intensities')
+                    if not _valid_intensities(shot_raw):
+                        continue
+                    self._on_frame(run, shot_raw, label,
                                    (frame_end - frame_start) * 1000)
                 last_progress = time.monotonic()
                 if run.trigger_mode == 'hardware':
@@ -1363,13 +1473,7 @@ class SpectrometerManager:
                     with _sdk_lock():
                         if run.stop_event.is_set() or self.run is not run:
                             break
-                        rearm_kwargs = dict(
-                            integration_time_ms=run.submitted_settings['integration_time_ms'],
-                            averages=1 if run.hw_per_shot_averaging else run.submitted_settings['averages'],
-                            trigger_mode=run.submitted_settings['trigger_mode'],
-                            trigger_edge=run.submitted_settings['trigger_edge'],
-                            delay_us=run.submitted_settings['delay_us'])
-                        rearm_kwargs.update(run.extra_start_settings)
+                        rearm_kwargs = self._rearm_kwargs(run, client_supports_ss, hw_per_shot)
                         frame_start = time.monotonic()
                         client.start_scan(**rearm_kwargs)
                         armed_at = time.monotonic()
@@ -1475,6 +1579,7 @@ class SpectrometerManager:
                 'raw_intensities': array('d', raw),
                 'settings': dict(run.applied_settings or run.submitted_settings),
                 'dark_intensities': array('d', run.dark_intensities) if run.dark_intensities else None,
+                'timestamp_label': label,
             })
         self._broadcast()
 
@@ -1538,7 +1643,8 @@ class SpectrometerManager:
         return time.strftime('%Y%m%d_%H%M%S', time.localtime(float(timestamp))) + f'_{millis:03d}'
 
     def _raw8_entry(self, *, wavelengths, scope, dark, settings, timestamp, serial,
-                    user_friendly_name, trigger_mode, used_names, dark_only=False):
+                    user_friendly_name, trigger_mode, used_names, dark_only=False,
+                    timestamp_label=0, sequence_index=0):
         """生成一条 .RAW8 条目：原生 AVS84 二进制字节 + 逐帧时间戳文件名。"""
         delay_ticks = settings.get('delay_ticks')
         if delay_ticks is None:
@@ -1558,6 +1664,7 @@ class SpectrometerManager:
             trigger_source_type=0,
             measurement_mode=0,
             channel=0,
+            **_avs84_extra_kwargs(timestamp_label, sequence_index),
         )
         stamp = self._raw8_stamp(timestamp)
         if dark_only:
@@ -1599,7 +1706,8 @@ class SpectrometerManager:
                 wavelengths=wavelengths, scope=raw, dark=dark, settings=settings,
                 timestamp=frame.get('acquired_at') or time.time(),
                 serial=self.serial_number, user_friendly_name=self.user_friendly_name,
-                trigger_mode=self.trigger_mode, used_names=used_names))
+                trigger_mode=self.trigger_mode, used_names=used_names,
+                timestamp_label=frame.get('timestamp_label'), sequence_index=frame.get('index', 0)))
         is_dark_only = False
         if not entries and self._latest_frame is not None:
             # 无保留帧但有最近一帧：生成 1 条单帧条目。
