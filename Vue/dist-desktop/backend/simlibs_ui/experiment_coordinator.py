@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 
+import math
 import threading
 import time
 
@@ -27,7 +28,7 @@ class CoordinatorError(RuntimeError):
 
 
 class ExperimentCoordinator:
-    AUTO_HOME_DELAY_S = 3.0
+    AUTO_HOME_DELAY_S = 5.0
 
     def __init__(self, stage_manager=None, spectrometer_manager=None,
                  energymeter_manager=None, watch_manager=None):
@@ -57,6 +58,7 @@ class ExperimentCoordinator:
         self._stage_start_x = None
         self._stage_start_y = None
         self._auto_home_cancel = None
+        self._auto_home_delay_s = self.AUTO_HOME_DELAY_S
         self._epoch = 0
         self._start_lock = threading.Lock()
         self._owned_spec_run_id = None
@@ -68,6 +70,7 @@ class ExperimentCoordinator:
         self._base_spec = 0
         self._base_watch = 0
         self._base_energy = 0
+        self._sub_shot_offset = 0
         self._last_stage_x = None
         self._last_stage_y = None
 
@@ -132,8 +135,16 @@ class ExperimentCoordinator:
             raise CoordinatorError('位移脚本不能为空')
         stage_lines = [ln.strip() for ln in raw_lines]
         with self._lock:
-            if self._active:
+            if self._active and self._phase != 'waiting_home':
                 raise CoordinatorError('一键联合采集正在运行，请先停止')
+            if self._active and self._phase == 'waiting_home':
+                # new round start: cancel pending home, begin a fresh round (no stop)
+                cancel = self._auto_home_cancel
+                if cancel is not None:
+                    try:
+                        cancel.set()
+                    except Exception:
+                        pass
             if self._stage is None:
                 raise CoordinatorError('位移平台管理器未初始化')
             try:
@@ -191,8 +202,18 @@ class ExperimentCoordinator:
             self._base_spec = base_spec
             self._base_watch = base_watch
             self._base_energy = base_energy
+            self._sub_shot_offset = 0
             self._last_stage_x = None
             self._last_stage_y = None
+
+        if (use_energymeter and self._energy is not None
+                and hasattr(self._energy, 'set_sub_shot_provider')):
+            try:
+                n_avg = int((spec_params or {}).get('averages')
+                            or (spec_params or {}).get('averages_target') or 1)
+                self._energy.set_sub_shot_provider(None, averages_target=max(1, n_avg))
+            except Exception:
+                pass
 
         if use_energymeter and self._energy is not None:
             try:
@@ -306,6 +327,16 @@ class ExperimentCoordinator:
                 self._broadcast()
                 return self.status()
             self._stop_event.set()
+            if self._phase == 'waiting_home':
+                # 直接取消等待并退出，不再调用任何设备
+                # （避免二次暂停用户独立监控）
+                self._phase = 'stopped'
+                self._active = False
+                self._ended_at = time.time()
+                self._auto_home_cancel = None
+                self._message = '已取消自动双轴回零'
+                self._broadcast()
+                return self.status()
             if self._stage is not None:
                 try:
                     with getattr(self._stage, 'operation_lock', nullcontext()):
@@ -515,6 +546,66 @@ class ExperimentCoordinator:
                 'spec_frame_index': spec_frame_index,
                 'stage_x': self._last_stage_x, 'stage_y': self._last_stage_y}
 
+    def _stage_op_seq(self):
+        if self._stage is None:
+            return None
+        try:
+            return self._stage.op_seq
+        except Exception:
+            return None
+
+    def _make_sub_shot_provider(self, my_epoch, owned_run_id):
+        """构造绑定本轮 epoch 与 run_id 的子发提供者。
+
+        只返回本轮新完成的整帧已接受的有效子发，每项
+        (mono_ts, label, frame_idx, sub_idx)；帧号/子发号按总偏移从 1 起，
+        未满一帧的子发不外发，也不读取下轮数据。
+        """
+        state = {'offset': 0, 'averages_target': 1, 'lock': threading.Lock()}
+
+        def provider():
+            if my_epoch != self._epoch:
+                return []
+            if self._spec is None:
+                return []
+            try:
+                shots = self._spec.get_sub_shots(run_id=owned_run_id)
+            except Exception:
+                return []
+            if not isinstance(shots, list):
+                return []
+            n = state['averages_target']
+            frames_acquired = None
+            try:
+                st = self._spec.status()
+                if (owned_run_id is not None
+                        and st.get('run_id') is not None
+                        and st.get('run_id') != owned_run_id):
+                    return []
+                n = int(st.get('averages_target') or st.get('averages') or 1)
+                frames_acquired = int(st.get('frames_acquired') or 0)
+            except Exception:
+                # status 查询失败：不得用默认 N=1 误发，返回空
+                return []
+            n = max(1, n)
+            state['averages_target'] = n
+            with state['lock']:
+                all_count = len(shots)
+                if frames_acquired is not None:
+                    committed = min(all_count, max(0, frames_acquired * n))
+                else:
+                    committed = all_count
+                completed_count = (committed // n) * n
+                new_shots = shots[state['offset']:completed_count]
+                state['offset'] = completed_count
+                base = state['offset'] - len(new_shots)
+                result = []
+                for j, (ts, label) in enumerate(new_shots):
+                    g = base + j
+                    result.append((float(ts), label, g // n + 1, g % n + 1))
+                return result
+        return provider
+
     def _update_stage_cache(self, st):
         if not isinstance(st, dict):
             return
@@ -531,6 +622,7 @@ class ExperimentCoordinator:
         grace_deadline = None
         last_delta_broadcast = 0.0
         last_sent_deltas = (0, 0)
+        last_synced_spec_frames = 0
         try:
             while not self._stop_event.is_set():
                 with self._lock:
@@ -577,6 +669,27 @@ class ExperimentCoordinator:
                                     self._energy.set_shot_meta_provider(self._shot_meta)
                                 except Exception:
                                     pass
+                                try:
+                                    n_avg = 1
+                                    try:
+                                        st = self._spec.status()
+                                        n_avg = int(st.get('averages_target')
+                                                    or st.get('averages') or 1)
+                                    except Exception:
+                                        n_avg = int((spec_params or {}).get('averages') or 1)
+                                    provider = self._make_sub_shot_provider(
+                                        my_epoch, self._owned_spec_run_id)
+                                    self._energy.set_sub_shot_provider(
+                                        provider, averages_target=max(1, n_avg))
+                                except Exception as exc:
+                                    # provider 注册失败：不得静默降级为猜帧，直接报错退出
+                                    self._last_error = '子发匹配注册失败：%s' % exc
+                                    self._phase = 'error'
+                                    self._active = False
+                                    self._ended_at = time.time()
+                                    self._message = self._last_error
+                                    self._broadcast()
+                                    return
                                 connected = False
                                 if hasattr(self._energy, 'is_connected'):
                                     try:
@@ -694,45 +807,169 @@ class ExperimentCoordinator:
                             self._broadcast()
                             return
                     spec_delta = self._spec_frame_count() - self._base_spec
+                    if (self._use_energy and self._energy is not None
+                            and spec_delta > last_synced_spec_frames):
+                        last_synced_spec_frames = spec_delta
+                        try:
+                            self._energy.sync_sub_shots(self._shot_meta())
+                        except Exception:
+                            pass
                     if (self._use_spec and self._requested_spec_frames
                             and not self._spec_stopped_for_frames
                             and spec_delta >= self._requested_spec_frames
                             and not (self._owned_spec_run_id is not None
                                      and self._spec_run_id() != self._owned_spec_run_id)):
-                        # 采满目标光谱总帧数：自动结束一键采集、停能量计、
-                        # 终止位移程序并双轴归零
+                        # frames target reached: stop this round immediately,
+                        # keep results; delay dual-axis home until stage stops.
                         self._stop_spec_if_owned()
                         self._spec_stopped_for_frames = True
-                        self._safe_stop_energy()
-                        home_err = None
-                        try:
-                            with getattr(self._stage, 'operation_lock', nullcontext()):
-                                self._stage.stop()
-                                if (not self._stop_event.is_set()
-                                        and my_epoch == self._epoch):
-                                    self._stage.home('both')
-                        except Exception as exc:
-                            home_err = exc
+                        # final sync before stopping (matches even if no new energy)
+                        if self._use_energy and self._energy is not None:
+                            try:
+                                self._energy.sync_sub_shots(self._shot_meta())
+                            except Exception:
+                                pass
+                        # re-check ownership before device cleanup
                         with self._lock:
-                            if my_epoch == self._epoch and self._active:
-                                # 收尾前写回最新帧数/发数，避免 running 顶部快照与
-                                # spec_delta 判断之间新进一帧导致提示文案差 1
+                            if (my_epoch != self._epoch or not self._active
+                                    or self._stop_event.is_set()
+                                    or self._phase != 'running'):
+                                return
+                        self._safe_stop_energy()
+                        stop_seq = None
+                        home_err = None
+                        # stop + read seq in one critical section
+                        # (self._lock -> stage.operation_lock), re-checking ownership
+                        with self._lock:
+                            if (my_epoch != self._epoch or not self._active
+                                    or self._stop_event.is_set()
+                                    or self._phase != 'running'):
+                                return
+                            try:
+                                with getattr(self._stage, 'operation_lock', nullcontext()):
+                                    self._stage.stop()
+                                    stop_seq = self._stage_op_seq()
+                            except Exception as exc:
+                                home_err = exc
+                            if home_err is None:
+                                # write back latest stats atomically; old round
+                                # must not touch a new round's stats
                                 if self._use_spec:
                                     self._spec_frames_delta = max(
                                         self._spec_frames_delta, spec_delta)
                                 if self._use_energy:
                                     self._energy_shots_delta = (
                                         self._energy_shots() - self._base_energy)
+                        n_avg = 1
+                        try:
+                            st_avg = self._spec.status()
+                            n_avg = int(st_avg.get('averages_target')
+                                       or st_avg.get('averages') or 1)
+                        except Exception:
+                            n_avg = 1
+                        n_avg = max(1, n_avg)
+                        expected = (self._spec_frames_delta * n_avg
+                                 if self._use_spec else 0)
+                        match_text = ('；按时间估算匹配 %d/%d 发'
+                               % (self._energy_shots_delta, expected)
+                               if (self._use_energy and self._use_spec and expected > 0)
+                               else '')
+                        if home_err is not None:
+                            # stage.stop failed: report error, no countdown/home
+                            with self._lock:
+                                if my_epoch == self._epoch and self._active:
+                                    self._phase = 'error'
+                                    self._active = False
+                                    self._ended_at = time.time()
+                                    self._last_error = ('位移平台停止失败，已取消自动回零：%s' % home_err)
+                                    self._message = self._last_error
+                                self._auto_home_cancel = None
+                                self._broadcast()
+                            return
+                        # 5s countdown: no lock held, API not blocked, cancellable
+                        cancel_event = threading.Event()
+                        deadline = time.monotonic() + self._auto_home_delay_s
+                        with self._lock:
+                            if my_epoch == self._epoch and self._active:
+                                self._phase = 'waiting_home'
+                                self._active = True
+                                # bind cancel_event only for this epoch/round
+                                self._auto_home_cancel = cancel_event
+                                self._message = ('采集完成，%d 秒后自动双轴回零%s' %
+                                                 (int(round(self._auto_home_delay_s)), match_text))
+                            self._broadcast()
+                        cancelled = False
+                        while True:
+                            now = time.monotonic()
+                            if now >= deadline:
+                                break
+                            if (self._stop_event.is_set() or my_epoch != self._epoch
+                                    or cancel_event.is_set()):
+                                cancelled = True
+                                break
+                            cur_seq = self._stage_op_seq()
+                            if (stop_seq is not None and cur_seq is not None
+                                    and cur_seq != stop_seq):
+                                cancelled = True
+                                break
+                            sec_left = max(1, int(math.ceil(deadline - now)))
+                            with self._lock:
+                                if (my_epoch == self._epoch and self._active
+                                        and self._phase == 'waiting_home'):
+                                    self._message = ('采集完成，%d 秒后自动双轴回零%s' %
+                                                     (sec_left, match_text))
+                            self._broadcast()
+                            time.sleep(min(0.2, max(0.0, deadline - now)))
+                        home_started = False
+                        home_err = None
+                        if (not cancelled and not self._stop_event.is_set()
+                                and my_epoch == self._epoch
+                                and self._auto_home_cancel is cancel_event
+                                and stop_seq is not None
+                                and self._stage_op_seq() == stop_seq):
+                            try:
+                                with self._lock:
+                                    with getattr(self._stage, 'operation_lock', nullcontext()):
+                                        if (not self._stop_event.is_set()
+                                                and my_epoch == self._epoch
+                                                and self._active
+                                                and self._phase == 'waiting_home'
+                                                and self._auto_home_cancel is cancel_event
+                                                and not cancel_event.is_set()
+                                                and self._stage_op_seq() == stop_seq):
+                                            self._stage.home('both')
+                                            home_started = True
+                            except Exception as exc:
+                                home_err = exc
+                        with self._lock:
+                            if my_epoch != self._epoch:
+                                if self._auto_home_cancel is cancel_event:
+                                    self._auto_home_cancel = None
+                                return
+                            if self._stop_event.is_set() and self._phase == 'stopped':
+                                if self._auto_home_cancel is cancel_event:
+                                    self._auto_home_cancel = None
+                                return
+                            if self._active:
                                 self._phase = 'completed'
                                 self._active = False
                                 self._ended_at = time.time()
-                                if home_err is None:
-                                    self._message = '已采满目标光谱帧数（光谱 +%d 帧 · 能量计 +%d 发），已停止能量计并启动位移平台双轴归零' % (
-                                        self._spec_frames_delta, self._energy_shots_delta)
+                                if home_err is not None:
+                                    self._message = ('已采满目标光谱帧数（光谱 +%d 帧 · 能量计 +%d 发）%s'
+                                                     '已停止能量计与位移程序，但双轴归零失败：%s' %
+                                                     (self._spec_frames_delta, self._energy_shots_delta,
+                                                      match_text, home_err))
+                                elif home_started:
+                                    self._message = ('已采满目标光谱帧数（光谱 +%d 帧 · 能量计 +%d 发）%s'
+                                                     '已停止能量计与位移程序，已启动双轴回零' %
+                                                     (self._spec_frames_delta, self._energy_shots_delta, match_text))
                                 else:
-                                    self._message = '已采满目标光谱帧数（光谱 +%d 帧 · 能量计 +%d 发），已停止能量计与位移程序，但双轴归零失败：%s' % (
-                                        self._spec_frames_delta, self._energy_shots_delta, home_err)
-                        self._broadcast()
+                                    self._message = ('已采满目标光谱帧数（光谱 +%d 帧 · 能量计 +%d 发）%s'
+                                                     '已停止能量计与位移程序，已取消自动双轴回零' %
+                                                     (self._spec_frames_delta, self._energy_shots_delta, match_text))
+                            if self._auto_home_cancel is cancel_event:
+                                self._auto_home_cancel = None
+                            self._broadcast()
                         return
                     if not stage_started:
                         if self._stage_running() or (grace_deadline is not None

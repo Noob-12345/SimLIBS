@@ -711,6 +711,9 @@ class _SpecRun:
         self.last_timestamp_label = None
         self.timestamp_delta_ms = None
         self.last_frame_elapsed_ms = None
+        # 逐发记录：每个有效硬件触发子发的单调时间戳与原始时间标签。
+        # 用于联合采集能量逐发匹配，不参与 SSE 广播。
+        self._sub_shots = []
         self.ended_at = None
         self.cleanup_event = threading.Event()
         self.thread = None
@@ -1242,6 +1245,13 @@ class SpectrometerManager:
             self.acquiring = True
             self.frames_acquired = 0
             self._latest_frame = None
+            # 新一轮开始：清上轮显示数据（强度、峰值、饱和、时间），
+            # 保留连接、暗谱、参数和波长轴。
+            self.intensities = []
+            self.peak_intensity = None
+            self.peak_wavelength_nm = None
+            self.saturated = False
+            self.last_acquired_at = None
             self.last_error = None
             submitted_settings = {
                 'integration_time_ms': float(integration_time_ms),
@@ -1438,6 +1448,8 @@ class SpectrometerManager:
                     else:
                         acc_sum = [a + b for a, b in zip(acc_sum, shot_raw)]
                     acc_count += 1
+                    # 逐发记录：有效硬件触发子发的单调时间戳与原始标签。
+                    run._sub_shots.append((frame_end, label))
                     with self._lock:
                         if self.run is not run:
                             return
@@ -1471,6 +1483,8 @@ class SpectrometerManager:
                     shot_raw = data.get('intensities')
                     if not _valid_intensities(shot_raw):
                         continue
+                    # 逐发记录：非按发平均时每帧即一发。
+                    run._sub_shots.append((frame_end, label))
                     self._on_frame(run, shot_raw, label,
                                    (frame_end - frame_start) * 1000)
                 last_progress = time.monotonic()
@@ -1670,6 +1684,18 @@ class SpectrometerManager:
                 return False
             run.armed_event.wait(timeout=min(remaining, 0.05))
         return run.armed_ok
+
+    def get_sub_shots(self, run_id=None):
+        """返回本轮已记录的有效子发列表 [(mono_ts, label), ...]。
+        用于联合采集能量逐发匹配，不参与 SSE 广播。"""
+        with self._lock:
+            current = self.run_id
+            if run_id is not None and run_id != current:
+                return []
+            run = self.run
+            if run is None:
+                return []
+            return list(run._sub_shots)
 
     def preview_frames(self, run_id=None, after=0, limit=32):
         """分页返回本轮已保留的有效帧；旧 run_id 不混入新批。"""

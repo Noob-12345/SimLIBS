@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-14T16:48:54.013Z",
+  "collectedAt": "2026-12-15T14:03:22.594Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -11,15 +11,15 @@
       "kind": "windows-x64-application",
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
-      "bytes": 5325824,
-      "sha256": "e6e16a4b8d19636c21e7d8b50cae7bd9e302af7d73747d54b02a6c8c1e94e6fc"
+      "bytes": 5330944,
+      "sha256": "e9515630867b41d2f1c0b0a7d23d49ccfd116988f1af3fcf0bc032b4ad690814"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6261012,
-      "sha256": "a0e528c1b250527df16b1ac1178736878a7455d290a5be5fc96ad3568d35ee3c"
+      "bytes": 6272010,
+      "sha256": "bb596db6841fda6186422643e08d35811dc713ab1fc8477a04db3a2af367c2c4"
     },
     {
       "kind": "python-backend-resource",
@@ -90,8 +90,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_coordinator.py",
-      "bytes": 37495,
-      "sha256": "7d87bc3e5d4517ac9083b2aa6b993b80b1a7911af54719199c065b5a2c677b40"
+      "bytes": 50860,
+      "sha256": "3f12f8aa52bba79552eb94a6312d0f80b4e4a9b8994ae82227b3216a2403eb58"
     },
     {
       "kind": "python-backend-resource",
@@ -102,14 +102,14 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_energymeter.py",
-      "bytes": 103904,
-      "sha256": "fc23e3290acbd10616b9fa0ac462460c26c7f0e28cf8c394f59bbe2c8c419ebf"
+      "bytes": 115892,
+      "sha256": "cc02f325504b8d5b1f442cf449bb5f685931316b7dfb357af49be655b554337d"
     },
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_spectrometer.py",
-      "bytes": 100387,
-      "sha256": "66d626fb94ea34b4a97a4c27358113e8596ca75f19bfc0fd1d7986dde7d1b124"
+      "bytes": 101718,
+      "sha256": "4d4e5824b0a3c956baad7791f2c43de53b1cdd8c6ac21d6b1592b73d82fe0b87"
     },
     {
       "kind": "python-backend-resource",
@@ -798,8 +798,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/stage_bridge/SimLIBS.StageBridge9030.exe",
-      "bytes": 34816,
-      "sha256": "1dd5bdc6b1a4be5816131d87d7f2a5176424ac03a0867dcfd766aedd0fdf5e2e"
+      "bytes": 38912,
+      "sha256": "49328b49206b521338f3e96eb5be110a12a45d3fb9f492fdf8aa6693402871e2"
     },
     {
       "kind": "python-backend-resource",
