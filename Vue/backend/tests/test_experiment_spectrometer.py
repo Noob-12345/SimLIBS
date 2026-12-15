@@ -2345,6 +2345,49 @@ class ClearPreviewTests(unittest.TestCase):
             with self.assertRaisesRegex(SpectrometerError, '当前尚未采集到光谱或暗谱数据'):
                 mgr.save_raw8_files(tmp)
 
+    def test_new_round_clears_previous_display_data(self):
+        """新一轮开始：上轮光谱强度、峰值、饱和、时间、预览帧与帧数清空；
+        连接、暗谱、波长轴、参数保留。第二轮用一键采集 LIBS 硬件外触发模式，
+        等确认武装后断言旧数据为空，再放行真实模拟帧。"""
+        client = _LifecycleClient(frames=[[100.0, 200.0, 300.0, 400.0]])
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        mgr.capture_dark(integration_time_ms=2.0, averages=2)
+        mgr.start_measure(mode='single', integration_time_ms=3.0)
+        first = self._wait_acquired(mgr, 1)
+        self.assertEqual(first['frames_acquired'], 1)
+        self.assertIsNotNone(first['peak_intensity'])
+        self.assertTrue(first['has_latest_frame'])
+        self.assertEqual(first['preview_frame_count'], 1)
+        mgr.stop()
+        while mgr.acquiring:
+            time.sleep(0.02)
+        # 第二轮：start_measure 应在首帧前清掉上轮显示数据与帧缓存。
+        second = mgr.start_measure(mode='libs', frame_count=2, integration_time_ms=3.0)
+        self.assertEqual(second['frames_acquired'], 0)
+        self.assertEqual(second['intensities'], [])
+        self.assertIsNone(second['peak_intensity'])
+        self.assertIsNone(second['peak_wavelength_nm'])
+        self.assertFalse(second['saturated'])
+        self.assertIsNone(second['last_acquired_at'])
+        self.assertEqual(second['preview_frame_count'], 0)
+        self.assertFalse(second['has_latest_frame'])
+        self.assertIsNone(mgr.read_latest())
+        # 保留项不变
+        self.assertTrue(second['connected'])
+        self.assertTrue(second['has_dark'])
+        self.assertEqual(second['wavelengths'], [200.0, 300.0, 400.0, 500.0])
+        self.assertEqual(second['integration_time_ms'], 3.0)
+        # 首帧后只见新数据
+        # 确认武装后，放行真实模拟帧，验证首帧不丢
+        self.assertTrue(mgr.wait_armed(timeout=5))
+        client.frames = [[50.0, 60.0, 70.0, 80.0]]
+        status = self._wait_acquired(mgr, 1)
+        self.assertEqual(status['frames_acquired'], 1)
+        self.assertEqual(status['peak_intensity'], 80.0)
+        self.assertEqual(status['intensities'], [50.0, 60.0, 70.0, 80.0])
+        self.assertEqual(status['trigger_mode'], 'hardware')
+        mgr.stop()
 
 class HardwarePerShotAveragingTests(unittest.TestCase):
     """"硬件外触发按发平均回归：每发激光平均 1 次曝光，N 发激光才输出 1 帧。"""

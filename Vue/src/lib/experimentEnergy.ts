@@ -275,7 +275,12 @@ export function formatReadout(value: number | null): { text: string; unit: strin
 // ---- REST 封装 ----
 
 export async function refreshEnergyStatus() {
+  // A one-click round may start while this pre-round status pull is in flight;
+  // discard a late stale snapshot so it cannot overwrite the new round's cleared stats.
+  const coordinator = await import('./experimentCoordinator')
+  const coordinatorStartedAt = coordinator.coordinatorState.startedAt
   const status = await request<EnergyMeterStatus>('/experiment/energymeter/status')
+  if (coordinator.coordinatorState.active && coordinator.coordinatorState.startedAt !== coordinatorStartedAt) return status
   applyStatus(status)
   return status
 }

@@ -1,5 +1,5 @@
-<script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+﻿<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import ExperimentCoverArt from '../components/ExperimentCoverArt.vue'
 import ExperimentDeviceArt from '../components/ExperimentDeviceArt.vue'
@@ -17,7 +17,41 @@ import {
 import { checkRuntime, openRuntimeDiagnostics, recheckRuntime, runtime, service, type ExperimentDeviceDiagnostic } from '../lib/backend'
 import { coordinatorState, ensureCoordinatorConnected, startOneClickAcquisition, stopOneClickAcquisition, type OneClickStartPayload } from '../lib/experimentCoordinator'
 import { specDraft, specMeasurePayload, specRunBlockedForStart, specState } from '../lib/experimentSpectrometer'
+import { assessExposureRisk, clearExposureWarning, exposureWarning, raiseExposureWarning, acknowledgeAndClear } from '../lib/spectrometerExposure'
+const exposureAckButton = ref<HTMLButtonElement | null>(null)
+const exposureDialog = ref<HTMLDialogElement | null>(null)
+// 一键/直接采集/平台运行或回零期间不弹阻断模态，改为提示并在下次真正启动时复查。
+// 运行中判定：一键/直接采集/平台运动/回零/标定/能量计监控期间不弹阻断模态，只非阻断提醒。
+const exposureRunning = computed(() =>
+  coordinatorState.active || coordinatorState.busy ||
+  state.homing || state.calibrating || state.scriptRunning || state.xState === 1 || state.yState === 1 ||
+  specState.acquiring || andorState.acquiring || energyState.monitoring
+)
+function openExposureDialog() {
+  if (!exposureDialog.value || exposureDialog.value.open) return
+  exposureDialog.value.showModal()
+  nextTick(() => exposureAckButton.value?.focus({ preventScroll: true }))
+}
+watch(exposureWarning, async (v) => {
+  if (!v) { if (exposureDialog.value?.open) exposureDialog.value.close(); return }
+  await nextTick()
+  if (exposureRunning.value) return
+  openExposureDialog()
+})
+// 运行态切换时关闭已打开的阻断模态，避免卡在没打开的 dialog；退出运行态再打开。
+watch(exposureRunning, (running) => {
+  if (running) { if (exposureDialog.value?.open) exposureDialog.value.close(); return }
+  nextTick(() => { if (exposureWarning.value) openExposureDialog() })
+})
+// 解除危险输入（积分改回安全）或切换视图/设备时清理旧预警；已知晓语义与下次启动复查保持不变。
+function draftIntegrationUs() {
+  return selectedDevice.value?.driver === 'andor' ? andorDraft.integrationTimeUs : specDraft.integrationTimeUs
+}
+watch(draftIntegrationUs, (integrationTimeUs) => {
+  if (exposureWarning.value && assessExposureRisk({ integrationTimeUs }).level === 'none') clearExposureWarning()
+})
 import { probeSpectrometers, selectedDevice, selectedDriver, spectrometerDevices, spectrometerSessionReady } from '../lib/spectrometerDevices'
+import { andorDraft, andorState } from '../lib/experimentAndor'
 import { stageBoundsError, clearStageBoundsError, showStageBoundsError, STAGE_BOUNDS_ERROR_HOLD_MS, validateStageScriptBounds } from '../lib/stageTrajectory'
 import { energyState, energyDraft, energyDurationSeconds, energyAvgCountChange } from '../lib/experimentEnergy'
 import { page } from '../lib/workbench'
@@ -26,11 +60,35 @@ import { useWorkbenchResize } from '../lib/useWorkbenchResize'
 
 type ExperimentView = 'hub' | 'workbench' | 'stage' | 'spectrometer' | 'energymeter'
 
-const activeView = ref<ExperimentView>('hub')
+const props = defineProps<{ initialView?: 'workbench' | 'hub' | null }>()
+// Initialize directly from the prop: a watch alone misses the first value on a fresh remount.
+const activeView = ref<ExperimentView>(props.initialView === 'workbench' ? 'workbench' : 'hub')
+// 切换视图或选中设备时清理旧预警（不记录确认）；离开页面由 onBeforeUnmount 兜底。
+watch(activeView, () => { if (exposureWarning.value) clearExposureWarning() })
+watch(selectedDevice, () => { if (exposureWarning.value) clearExposureWarning() })
+onBeforeUnmount(() => { if (exposureWarning.value) clearExposureWarning() })
 
 const resize = useWorkbenchResize()
 
 function openModule(view: ExperimentView) { activeView.value = view }
+
+const emit = defineEmits<{
+  (e: 'open-browser', detail: string | undefined): void
+  (e: 'initial-consumed'): void
+}>()
+// Relay a successful workbench "send to spectrum browser" import up to App so it can show the return island.
+function onWorkbenchOpenBrowser(detail: string | undefined) {
+  if (detail === 'sent') {
+    if (activeView.value === 'workbench') emit('open-browser', 'sent')
+    return
+  }
+  // Plain open-browser (no-arg) from the workbench still navigates, just without the return island.
+  openSavedSpectrumBrowser()
+}
+// Consume the one-time direct-return request once on mount.
+onMounted(() => {
+  if (props.initialView === 'workbench') emit('initial-consumed')
+})
 
 // 单设备页的「连接与诊断」折叠区：进入页面默认收起，从「去修复」直达时展开并聚焦
 const spectrometerDiagOpen = ref(false)
@@ -437,7 +495,11 @@ function resetWorkbenchLayout() { resize.resetAll() }
 
 // ---- 一键联合采集 ----
 // 仅在真运行/等待中时按钮显示红色「停止一键采集」，其余状态恢复主色「一键采集」。
-const oneClickRunning = computed(() => coordinatorState.active)
+  const oneClickRunning = computed(() => coordinatorState.active)
+  // waiting_home 阶段把红色「停止一键采集」改为「取消自动回零」，点击仍复用 onStopOneClick，不重复调用。
+  const oneClickStopLabel = computed(() => (
+    coordinatorState.phase === 'waiting_home' ? '取消自动回零' : (oneClickRunning.value ? '停止一键采集' : '一键采集')
+  ))
 // 状态横条显隐：运行/等待/出错时展示；用户可手动关闭非运行态横条。
 const oneClickDismissed = ref(false)
 watch(() => [coordinatorState.phase, coordinatorState.startedAt, coordinatorState.error], () => {
@@ -449,6 +511,7 @@ const oneClickBannerVisible = computed(() =>
 )
 const oneClickPhaseBadge = computed(() => {
   const phase = coordinatorState.phase
+  if (phase === 'waiting_home') return { text: '等待回零', cls: 'is-waiting' }
   if (phase === 'pre_roll') return { text: '准备中 · 预采集 1 秒', cls: 'is-prep' }
   if (phase === 'waiting_spectrum') return { text: '等待首帧光谱…', cls: 'is-waiting' }
   if (phase === 'running') return { text: coordinatorState.useEnergymeter ? '同步采集中 · 能量计与位移台已启动' : '同步采集中 · 位移台已启动', cls: 'is-running' }
@@ -553,6 +616,8 @@ async function onStartOneClick() {
     if (!specBuilt.ok) { state.error = specBuilt.message || '光谱参数无效，请检查积分时间、平均次数与采集次数'; return }
     specParams = specBuilt.payload as unknown as OneClickStartPayload['spec_params']
   }
+  // 积分时间超量程预警：高风险时居中提示，不自动修改设置、不自动发命令；确认后用户自行再点开始。
+  if (raiseExposureWarning()) return
   // 一键采集前确保黄色计划轨迹可见：以当前实时坐标为起点重新显示将要执行的轨迹。
   state.planCleared = false
   state.runOrigin = { x: state.xPos, y: state.yPos }
@@ -585,7 +650,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="experiment-page">
+  <div class="experiment-page" :class="{ 'exposure-warning-active': exposureWarning }">
     <p v-if="state.error && activeView !== 'spectrometer' && activeView !== 'energymeter' && state.error !== stageBoundsError?.message" class="error-text" role="alert">{{ state.error }}</p>
     <p v-if="state.notice && activeView !== 'spectrometer' && activeView !== 'energymeter'" class="hint" role="status">{{ state.notice }}</p>
     <p v-if="(activeView === 'spectrometer' || activeView === 'energymeter') && devicePageError" class="error-text" role="alert">{{ devicePageError }}</p>
@@ -654,7 +719,7 @@ onMounted(() => {
           <div class="workbench-controlbar-row is-primary">
             <button type="button" class="btn sm ghost" title="返回实验总览" @click="openModule('hub')"><AppIcon name="arrow" :size="14" />返回</button>
             <h2>联合实验工作台</h2>
-            <button type="button" class="btn sm" :class="oneClickRunning ? 'danger' : 'primary'" :disabled="(!oneClickRunning && oneClickStartBlocked) || (coordinatorState.busy && !oneClickRunning)" :title="!oneClickRunning && oneClickStartBlocked ? oneClickBlockedReason : ''" @click="oneClickRunning ? onStopOneClick() : onStartOneClick()">{{ oneClickRunning ? '停止一键采集' : '一键采集' }}</button>
+            <button type="button" class="btn sm" :class="oneClickRunning ? 'danger' : 'primary'" :disabled="(!oneClickRunning && oneClickStartBlocked) || (coordinatorState.busy && !oneClickRunning)" :title="!oneClickRunning && oneClickStartBlocked ? oneClickBlockedReason : ''" @click="oneClickRunning ? onStopOneClick() : onStartOneClick()">{{ oneClickStopLabel }}</button>
           </div>
           <div class="workbench-controlbar-row is-secondary">
             <div class="workbench-controlbar-devices" role="group" aria-label="设备连接管理">
@@ -747,7 +812,7 @@ onMounted(() => {
                   :compact-workbench="true"
                   @repair="openDeviceDiagnostic('spectrometer')"
                   @recheck="recheckRuntime"
-                  @open-browser="openSavedSpectrumBrowser"
+                  @open-browser="onWorkbenchOpenBrowser"
                 />
               </div>
               <div v-if="spectrometerUnavailable && !dismissedMasks.has('spectrometer')" class="workbench-unavailable-overlay" :class="spectrometerDiagnostic?.state === 'warning' ? 'is-warning' : 'is-error'" role="status">
@@ -1103,6 +1168,31 @@ onMounted(() => {
         </details>
       </div>
     </template>
+
+    <!-- 积分时间超量程预警：整实验模块模糊，居中清晰对话框；确认后解除相同设备与同一参数的重复提示 -->
+    <dialog
+      v-if="exposureWarning && !exposureRunning"
+      ref="exposureDialog"
+      class="exposure-dialog"
+      aria-labelledby="exposure-warning-title"
+    >
+      <h3 id="exposure-warning-title">预计超量程提醒</h3>
+      <p class="exposure-message">{{ exposureWarning.message }}</p>
+      <dl class="exposure-details">
+        <div class="exposure-row"><dt>型号</dt><dd>{{ spectrometerModelLabel }}</dd></div>
+        <div class="exposure-row"><dt>历史峰值 / 积分</dt><dd>{{ exposureWarning.historicalPeak != null ? exposureWarning.historicalPeak + ' counts @ ' + exposureWarning.historicalIntegrationTimeUs + ' µs' : '暂无有效读数' }}</dd></div>
+        <div class="exposure-row"><dt>拟设积分</dt><dd>{{ exposureWarning.proposedIntegrationTimeUs != null ? exposureWarning.proposedIntegrationTimeUs + ' µs' : '--' }}</dd></div>
+        <div class="exposure-row"><dt>估计新峰值</dt><dd>{{ exposureWarning.estimatedPeak != null ? Math.round(exposureWarning.estimatedPeak) + ' counts' : '--' }}</dd></div>
+        <div class="exposure-row"><dt>上限来源</dt><dd>{{ exposureWarning.limitSource }}</dd></div>
+      </dl>
+      <p class="exposure-note">同等光照估算，外触发脉冲可能有偏差。</p>
+      <button type="button" ref="exposureAckButton" class="btn primary" @click="acknowledgeAndClear">已知晓</button>
+    </dialog>
+    <!-- 运行中提示：不阻断急停/停止，仅提示并在下次真正启动时复查 -->
+    <div v-if="exposureWarning && exposureRunning" class="exposure-banner" role="alert">
+      <span>{{ exposureWarning.message }}</span>
+      <button v-if="oneClickRunning" type="button" class="btn danger sm" @click="onStopOneClick">急停</button>
+  </div>
   </div>
 </template>
 
@@ -1342,4 +1432,20 @@ onMounted(() => {
 
 @media (max-width: 720px) { .module-grid { grid-template-columns: 1fr } }
 @media (max-width: 520px) { .module-card { gap: 10px; padding: 15px } }
+
+/* 积分时间超量程预警：原生 showModal 阻断 Tab/点击穿透；运行中不弹阻断模态，停止/急停始终可达 */
+.exposure-dialog { width: min(440px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: auto; display: flex; flex-direction: column; gap: 10px; padding: 18px 20px; border-radius: 14px; background: var(--panel); border: 1px solid color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); box-shadow: 0 18px 48px color-mix(in srgb, var(--text) 30%, transparent); color: var(--text) }
+.exposure-dialog::backdrop { background: color-mix(in srgb, var(--text) 28%, transparent); backdrop-filter: blur(7px); -webkit-backdrop-filter: blur(7px) }
+.exposure-dialog h3 { margin: 0; font-size: var(--text-subsection); color: var(--runtime-warning) }
+.exposure-message { margin: 0; font-size: var(--text-body); line-height: 1.5; color: var(--text); overflow-wrap: anywhere }
+.exposure-details { margin: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0 }
+.exposure-row { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px; align-items: baseline; min-width: 0 }
+.exposure-row dt { color: var(--muted); font-size: var(--text-aux); white-space: nowrap }
+.exposure-row dd { margin: 0; color: var(--text); font-size: var(--text-aux); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; min-width: 0 }
+.exposure-note { margin: 0; font-size: var(--text-aux); color: var(--muted); line-height: 1.5; overflow-wrap: anywhere }
+.exposure-dialog .btn.primary { align-self: flex-end; margin-top: 2px }
+.exposure-dialog .btn.primary:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px }
+.exposure-banner { position: fixed; left: 50%; transform: translateX(-50%); bottom: 16px; z-index: 900; display: flex; align-items: center; gap: 10px; max-width: min(560px, calc(100vw - 24px)); padding: 10px 14px; border-radius: 12px; background: var(--panel); border: 1px solid color-mix(in srgb, var(--runtime-warning) 55%, var(--border)); box-shadow: 0 10px 28px color-mix(in srgb, var(--text) 22%, transparent); font-size: var(--text-aux); color: var(--text) }
+.exposure-banner span { overflow-wrap: anywhere }
+@media (max-width: 520px) { .exposure-row { grid-template-columns: 1fr; gap: 2px } .exposure-row dt { white-space: normal } }
 </style>

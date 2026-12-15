@@ -4,6 +4,7 @@ import { isTauri } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { savedPreferences } from './preferences'
 import { ingestWatchedSpectrum, type ImportInfo, type Measurement, type Selection } from './spectrumBrowser'
+import { requestAutoRsd } from './spectrumRsd'
 import { coordinatorState } from './experimentCoordinator'
 
 // 后端 additive status contract（尚未由后端实现时按可选字段处理）：
@@ -384,8 +385,25 @@ function applyStatus(status: SpectrometerStatus | null | undefined) {
     specState.phase = 'idle'
   }
   // 新批次或显式 null：重置陈旧回执，避免 stopped 阶段残留旧 applied_settings
-  if (status.run_id != null && status.run_id !== specState.runId) {
-    specState.runId = status.run_id
+  const previousRunId = specState.runId
+  // New batch (run_id change): compare against the previous run id before writing,
+  // so the condition is not always false. Hard-clear the previous round's preview
+  // (arrays / overlay / stats / peaks); later statuses refill with this round's frames.
+  const batchSwitched = status.run_id != null && status.run_id !== previousRunId
+  const seedPreview = !(batchSwitched && (status.frames_acquired == null || status.frames_acquired === 0))
+  if (batchSwitched) {
+    specState.runId = status.run_id ?? null
+    specState.wavelengths = []
+    specState.intensities = []
+    specState.libsOverlayFrames = []
+    specState.framesAcquired = 0
+    specState.previewFrameCount = 0
+    specState.peakIntensity = null
+    specState.peakWavelengthNm = null
+    specState.saturated = false
+    specState.hasLatestFrame = false
+    specState.lastAcquiredAt = null
+    specState.completionNotice = ''
     specState.appliedSettings = null
     specState.appliedNotice = ''
     lastAppliedReceipt = ''
@@ -421,31 +439,33 @@ function applyStatus(status: SpectrometerStatus | null | undefined) {
   if (status.frame_count != null) specState.frameCount = status.frame_count
   if (status.interval_ms != null) specState.intervalMs = status.interval_ms
   specState.subtractDark = status.subtract_dark
-  if (status.frames_acquired != null) specState.framesAcquired = status.frames_acquired
-  specState.peakIntensity = status.peak_intensity
-  specState.peakWavelengthNm = status.peak_wavelength_nm
-  specState.saturated = status.saturated
-  specState.wavelengths = Array.isArray(status.wavelengths) ? status.wavelengths : []
-  specState.intensities = Array.isArray(status.intensities) ? status.intensities : []
-  // LIBS multi-frame overlay accumulation: clear on new run / disconnect / mode switch / zero frames,
-  // then append the latest frame when it advances. Keeps the most recent LIBS_FRAME_CAP frames.
-  if (
-    (status.run_id != null && status.run_id !== specState.runId)
-    || status.connected === false
-    || status.mode !== 'libs'
-    || status.frames_acquired === 0
-  ) {
-    specState.libsOverlayFrames = []
-  }
-  if (
-    status.mode === 'libs'
-    && status.frames_acquired > 0
-    && Array.isArray(status.intensities) && status.intensities.length > 0
-  ) {
-    const last = specState.libsOverlayFrames[specState.libsOverlayFrames.length - 1]
-    if (!last || last.frame !== status.frames_acquired) {
-      specState.libsOverlayFrames.push({ frame: status.frames_acquired, intensities: status.intensities.slice() })
-      if (specState.libsOverlayFrames.length > LIBS_FRAME_CAP) specState.libsOverlayFrames.shift()
+  if (seedPreview) {
+    if (status.frames_acquired != null) specState.framesAcquired = status.frames_acquired
+    specState.peakIntensity = status.peak_intensity
+    specState.peakWavelengthNm = status.peak_wavelength_nm
+    specState.saturated = status.saturated
+    specState.wavelengths = Array.isArray(status.wavelengths) ? status.wavelengths : []
+    specState.intensities = Array.isArray(status.intensities) ? status.intensities : []
+    // LIBS multi-frame overlay accumulation: clear on new run / disconnect / mode switch / zero frames,
+    // then append the latest frame when it advances. Keeps the most recent LIBS_FRAME_CAP frames.
+    if (
+      (status.run_id != null && status.run_id !== previousRunId)
+      || status.connected === false
+      || status.mode !== 'libs'
+      || status.frames_acquired === 0
+    ) {
+      specState.libsOverlayFrames = []
+    }
+    if (
+      status.mode === 'libs'
+      && status.frames_acquired > 0
+      && Array.isArray(status.intensities) && status.intensities.length > 0
+    ) {
+      const last = specState.libsOverlayFrames[specState.libsOverlayFrames.length - 1]
+      if (!last || last.frame !== status.frames_acquired) {
+        specState.libsOverlayFrames.push({ frame: status.frames_acquired, intensities: status.intensities.slice() })
+        if (specState.libsOverlayFrames.length > LIBS_FRAME_CAP) specState.libsOverlayFrames.shift()
+      }
     }
   }
   specState.lastAcquiredAt = status.last_acquired_at
@@ -453,7 +473,7 @@ function applyStatus(status: SpectrometerStatus | null | undefined) {
   // 硬件外触发平均累计进度：缺失时安全默认 0 / 当前平均次数
   specState.averagesProgress = typeof status.averages_progress === 'number' ? status.averages_progress : 0
   specState.averagesTarget = typeof status.averages_target === 'number' ? status.averages_target : specState.averages
-  if (status.frames_acquired != null) specState.previewFrameCount = status.frames_acquired
+  if (seedPreview && status.frames_acquired != null) specState.previewFrameCount = status.frames_acquired
   specState.hasLatestFrame = status.has_latest_frame ?? (specState.intensities.length > 0)
   specState.runId = status.run_id ?? specState.runId
   const completed = phase === 'idle' && !status.acquiring && !status.last_error
@@ -512,8 +532,12 @@ function applyStatusTrusted(status: SpectrometerStatus, trustActive: boolean): b
 
 export async function refreshSpecStatus() {
   const run = specRun.value
+  // A one-click round may start while this pre-round status pull is in flight;
+  // discard a late stale snapshot so it cannot overwrite the new round's cleared state.
+  const coordinatorStartedAt = coordinatorState.startedAt
   const status = await request<SpectrometerStatus>('/experiment/spectrometer/status')
   if (run !== specRun.value) return status
+  if (coordinatorState.active && coordinatorState.startedAt !== coordinatorStartedAt) return status
   // An idle GET without a run ID can confirm a service reset while this guard is still current.
   if (run?.kind === 'direct' && status.run_id == null && isTerminalStatus(status)) {
     specRun.value = null
@@ -937,6 +961,8 @@ export async function sendSpecToBrowser(name?: string) {
     for (const { info, selection, measurement } of data.documents) {
       ingestWatchedSpectrum(info, measurement, selection, { mode: 'append', keepView: true })
     }
+    // 本批所有文档导入成功后、返回前：请求一次性自动 RSD 分析（进入浏览后由主面板消费一次）。
+    requestAutoRsd(data.documents.map(({ info }) => info.document))
     specState.notice = '已送入光谱浏览器：' + data.file + '（' + data.frame_count + ' 帧）'
     return data
   } catch (e) {

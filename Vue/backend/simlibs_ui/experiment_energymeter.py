@@ -1,4 +1,4 @@
-"""Thorlabs PM100USB + ES220C 能量计连接检测模块。
+﻿"""Thorlabs PM100USB + ES220C 能量计连接检测模块。
 
 职责（只读）：
   - EnergyMeterConfig：dll_path 配置持久化（energymeter_config.json）；
@@ -311,6 +311,10 @@ def _read_optional_hw(lib, prefix, session):
         hw['trigger_threshold'] = pt_cur
         hw['trigger_threshold_min'] = _get_double('getPeakThreshold', 1)
         hw['trigger_threshold_max'] = _get_double('getPeakThreshold', 2)
+    # 读取实际平均次数：兼容原整数和 ctypes.value
+    avg_cnt = _get_short('getAvgCnt')
+    if avg_cnt is not None and avg_cnt > 0:
+        hw['avg_count'] = avg_cnt
     return hw
 
 
@@ -1117,7 +1121,7 @@ def _unwrap_applied(raw):
 class EnergyMeterManager:
     """能量计实时采集管理器：会话生命周期 + 统计 + SSE 广播。"""
 
-    def __init__(self, client_factory=None, interval=0.12):
+    def __init__(self, client_factory=None, interval=0.03):
         self._lock = threading.RLock()
         # 释放旧会话期间允许读取状态，但新会话须等设备释放。
         self._lifecycle_lock = threading.Lock()
@@ -1165,6 +1169,13 @@ class EnergyMeterManager:
         self._deferred_display = False
         self._deferred_buffer = []
         self._shot_meta_provider = None
+        # 逐发匹配：光谱仪有效子发时间戳队列与已匹配索引。
+        self._sub_shot_provider = None
+        self._pending_sub_shots = []  # [(mono_ts, label, frame_idx, sub_idx)]
+        self._matched_sub_shot_keys = set()  # 已匹配的 (frame_idx, sub_idx)
+        self._per_shot_matching = False
+        self._averages_target = 1
+        self._tolerance_map_cache = None  # 缓存原始容差映射，防止匹配移除后扩大
 
     def _reset_stats(self):
         self._values = []
@@ -1339,6 +1350,13 @@ class EnergyMeterManager:
                 params['avg_count'] = avg_count
             self._set_params(params, self.mode if mode is None else mode)
             self.last_error = None  # 成功更新/重试清除旧参数错误
+            # 逐发匹配校验：硬件回读后检查实际 mode 和 avg_count
+            if defer_display and (self.mode == 'power' or self.avg_count > 1):
+                self.monitoring = False
+                self._broadcast()
+                raise EnergyMeterError(
+                    '仅支持逐发能量模式（mode=energy, avg_count=1）；'
+                    '功率模式或硬件平均大于1不支持逐发匹配')
             if defer_display:
                 # 静默门控：立即开启硬件监控，但对外不显示任何数据
                 self._deferred_display = True
@@ -1347,6 +1365,11 @@ class EnergyMeterManager:
             if clear_history:
                 self._reset_stats()
                 self.waiting_pulse = False
+                # 清逐发匹配状态
+                self._per_shot_matching = False
+                self._pending_sub_shots = []
+                self._matched_sub_shot_keys = set()
+                self._tolerance_map_cache = None
             if not self.monitoring or duration_s is not None or self._deadline is not None:
                 self._stop_event.set()
                 stop_event = self._stop_event = threading.Event()
@@ -1369,6 +1392,18 @@ class EnergyMeterManager:
         """注册一键联合采集脉冲元数据回调（线程安全）；None 解绑。"""
         with self._lock:
             self._shot_meta_provider = provider
+
+    def set_sub_shot_provider(self, provider, averages_target=None):
+        """注册光谱仪有效子发提供者（线程安全）；None 解绑。
+        provider() 返回 [(mono_ts, label, frame_idx, sub_idx), ...] 新子发列表。
+        averages_target: 每帧平均子发数，用于容量扩展和容差计算。"""
+        with self._lock:
+            self._sub_shot_provider = provider
+            if averages_target is not None:
+                try:
+                    self._averages_target = max(1, int(averages_target))
+                except (ValueError, TypeError):
+                    pass
 
     def _read_shot_meta(self):
         """安全读取元数据回调；任何异常都不影响能量采样。"""
@@ -1406,6 +1441,165 @@ class EnergyMeterManager:
         if len(self.history) > 500:
             self.history = self.history[-500:]
 
+    def _ensure_tolerance_map(self):
+        """确保容差映射已缓存：每次新子发进来按原邻居更新容差（同键只收紧不能放宽）。"""
+        if self._tolerance_map_cache is not None:
+            return self._tolerance_map_cache
+        all_sorted = sorted(self._pending_sub_shots, key=lambda x: x[0])
+        self._tolerance_map_cache = {}
+        for i, (ts, label, frame_idx, sub_idx) in enumerate(all_sorted):
+            left_diff = ts - all_sorted[i-1][0] if i > 0 else float('inf')
+            right_diff = all_sorted[i+1][0] - ts if i < len(all_sorted)-1 else float('inf')
+            half_spacing = min(left_diff, right_diff) / 2.0
+            self._tolerance_map_cache[(frame_idx, sub_idx)] = half_spacing
+        return self._tolerance_map_cache
+
+    def _update_tolerance_map(self):
+        """新子发到达后更新容差映射：同键只收紧不能放宽，新键按邻居计算。"""
+        # 新子发已 append 到 _pending_sub_shots，直接用当前列表
+        all_shots = list(self._pending_sub_shots)
+        all_sorted = sorted(all_shots, key=lambda x: x[0])
+        new_map = {}
+        for i, (ts, label, frame_idx, sub_idx) in enumerate(all_sorted):
+            left_diff = ts - all_sorted[i-1][0] if i > 0 else float('inf')
+            right_diff = all_sorted[i+1][0] - ts if i < len(all_sorted)-1 else float('inf')
+            half_spacing = min(left_diff, right_diff) / 2.0
+            new_map[(frame_idx, sub_idx)] = half_spacing
+        # 同键只收紧不能放宽
+        if self._tolerance_map_cache is not None:
+            for key, val in self._tolerance_map_cache.items():
+                if key in new_map:
+                    new_map[key] = min(new_map[key], val)
+        self._tolerance_map_cache = new_map
+
+    def _find_unique_match(self, energy_ts, tolerance_map=None):
+        """共享匹配算法：在未匹配子发中找容差内唯一匹配。
+        容差 = min(45ms, 半间距)，严格小于半间距。双向歧义拒配。
+        返回 (ts, label, frame_idx, sub_idx, diff) 或 None。"""
+        candidates = []
+        for ts, label, frame_idx, sub_idx in self._pending_sub_shots:
+            key = (frame_idx, sub_idx)
+            if key in self._matched_sub_shot_keys:
+                continue
+            candidates.append((ts, label, frame_idx, sub_idx))
+        if not candidates:
+            return None
+        if tolerance_map is None:
+            tolerance_map = self._ensure_tolerance_map()
+        within = []
+        for ts, label, frame_idx, sub_idx in candidates:
+            diff = abs(energy_ts - ts)
+            half_spacing = tolerance_map.get((frame_idx, sub_idx), float('inf'))
+            if diff <= 0.045 and diff < half_spacing:
+                within.append((ts, label, frame_idx, sub_idx, diff))
+        if len(within) == 1:
+            return within[0]
+        return None
+
+    def _match_and_promote(self, value, now_mono, meta=None):
+        """逐发匹配：将能量读数匹配到唯一未匹配的光谱子发。
+        容差上限45ms且小于相邻触发间距的一半。双向歧义拒配。
+        未匹配则缓冲等待。由测量线程调用，不调 provider。"""
+        iso_ts = datetime.now().isoformat()
+        promoted = False
+        with self._lock:
+            # 用共享算法找唯一匹配（使用缓存容差映射）
+            tolerance_map = self._ensure_tolerance_map()
+            match = self._find_unique_match(now_mono, tolerance_map)
+            if match is not None:
+                ts, label, frame_idx, sub_idx, diff = match
+                self._pending_sub_shots.remove((ts, label, frame_idx, sub_idx))
+                self._matched_sub_shot_keys.add((frame_idx, sub_idx))
+                shot_meta = dict(meta) if meta else {}
+                shot_meta.update({'one_click': True, 'spec_frame_index': frame_idx,
+                                 'spec_sub_shot_index': sub_idx,
+                                 'spec_label': label,
+                                 'match_basis': 'time_estimate', 'match_diff_s': diff})
+                if meta and meta.get('spec_run_id') is not None:
+                    shot_meta['spec_run_id'] = meta['spec_run_id']
+                self._promote_deferred_shot(value, iso_ts, shot_meta)
+                promoted = True
+            else:
+                # 无匹配或多于一个候选（歧义）：缓冲读数
+                self._deferred_buffer.append((now_mono, float(value), iso_ts))
+                max_buf = max(64, self._averages_target * 4)
+                if len(self._deferred_buffer) > max_buf:
+                    self._deferred_buffer.pop(0)
+        return promoted
+
+    def _match_buffered_to_sub_shots(self, meta=None):
+        """用新到达的子发匹配缓冲中的未匹配能量读数（唯一匹配）。"""
+        any_promoted = False
+        # 使用缓存的容差映射（基于原始子发列表，移除前计算，固定不变）
+        tolerance_map = self._ensure_tolerance_map()
+        remaining = []
+        # 双向统计：每个子发有多少能量读数在容差内
+        sub_shot_energies = {}  # (frame_idx, sub_idx) -> list of (buffer_idx, diff)
+        for item_idx, (item_ts, item_value, item_iso) in enumerate(self._deferred_buffer):
+            for ts, label, frame_idx, sub_idx in self._pending_sub_shots:
+                key = (frame_idx, sub_idx)
+                if key in self._matched_sub_shot_keys:
+                    continue
+                half_spacing = tolerance_map.get(key, float('inf'))
+                diff = abs(item_ts - ts)
+                if diff <= 0.045 and diff < half_spacing:
+                    if key not in sub_shot_energies:
+                        sub_shot_energies[key] = []
+                    sub_shot_energies[key].append((item_idx, diff))
+        for item_idx, (mono_ts, value, iso_ts) in enumerate(self._deferred_buffer):
+            match = self._find_unique_match(mono_ts, tolerance_map)
+            if match is not None:
+                ts, label, frame_idx, sub_idx, diff = match
+                # 双向歧义：子发有多个能量读数在容差内，一律拒绝，禁止用两倍时差猜
+                if len(sub_shot_energies.get((frame_idx, sub_idx), [])) > 1:
+                    match = None  # 双向歧义拒绝
+            if match is not None:
+                ts, label, frame_idx, sub_idx, diff = match
+                self._pending_sub_shots.remove((ts, label, frame_idx, sub_idx))
+                self._matched_sub_shot_keys.add((frame_idx, sub_idx))
+                shot_meta = dict(meta) if meta else {}
+                shot_meta.update({'one_click': True, 'spec_frame_index': frame_idx,
+                                 'spec_sub_shot_index': sub_idx,
+                                 'spec_label': label,
+                                 'match_basis': 'time_estimate', 'match_diff_s': diff})
+                if meta and meta.get('spec_run_id') is not None:
+                    shot_meta['spec_run_id'] = meta['spec_run_id']
+                self._promote_deferred_shot(value, iso_ts, shot_meta)
+                any_promoted = True
+            else:
+                remaining.append((mono_ts, value, iso_ts))
+        self._deferred_buffer = remaining
+        return any_promoted
+
+    def sync_sub_shots(self, shot_meta=None):
+        """主动撮合：锁内抓 stop_event/provider，回调返回后锁内再查 identity 和非停止才接纳。"""
+        with self._lock:
+            stop_event = self._stop_event
+            provider = self._sub_shot_provider
+        if provider is None or stop_event.is_set():
+            return False
+        try:
+            new_shots = provider()
+        except Exception:
+            new_shots = []
+        if not isinstance(new_shots, list):
+            new_shots = []
+        promoted = False
+        with self._lock:
+            # 回调返回后核对：stop_event 未被更换且未停止，provider 仍是同一个
+            if self._stop_event is not stop_event or self._stop_event.is_set() or self._sub_shot_provider is not provider:
+                return False
+            for shot in new_shots:
+                if isinstance(shot, (list, tuple)) and len(shot) >= 4:
+                    self._pending_sub_shots.append(tuple(shot[:4]))
+            self._update_tolerance_map()
+            # 用新子发匹配缓冲中的旧读数
+            if self._match_buffered_to_sub_shots(shot_meta):
+                promoted = True
+        if promoted:
+            self._broadcast()
+        return promoted
+
     def start_deferred(self, wavelength_nm=None, range_value=None, trigger_threshold=None,
                        mode=None, avg_time_ms=None, avg_count=None, duration_s=None,
                        clear_history=True):
@@ -1426,20 +1620,15 @@ class EnergyMeterManager:
 
     def release_deferred_gate(self, trigger_mono=None, shot_meta=None, sync_window_s=0.5,
                               duration_s=None, phase='stage_moving', shot_meta_provider=None):
-        """首帧光谱到达时放行静默缓冲：窗口内最新一发成为第 1 发并携带元数据。"""
+        """首帧光谱到达时放行静默缓冲，切换为逐发匹配模式。"""
         with self._lifecycle_lock, self._lock:
             self._deferred_display = False
+            # 仅在光谱仪子发提供者已注册时启用逐发匹配，
+            # 否则保持原有静默缓冲提升语义。
+            self._per_shot_matching = self._sub_shot_provider is not None
             self._collection_phase = phase
             if shot_meta_provider is not None:
                 self._shot_meta_provider = shot_meta_provider
-            now_mono = time.monotonic() if trigger_mono is None else float(trigger_mono)
-            window = max(0.0, float(sync_window_s))
-            candidates = [item for item in self._deferred_buffer
-                         if now_mono - item[0] <= window]
-            self._deferred_buffer.clear()
-            if candidates:
-                mono_ts, value, iso_ts = candidates[-1]
-                self._promote_deferred_shot(value, iso_ts, shot_meta)
             if duration_s is not None:
                 try:
                     if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)):
@@ -1457,12 +1646,31 @@ class EnergyMeterManager:
                     threading.Thread(target=self._wait_for_deadline,
                                      args=(stop_event, self._deadline), daemon=True).start()
             self._broadcast()
+        # 主动撮合：锁外调 sync_sub_shots
+        if self._per_shot_matching:
+            self.sync_sub_shots(shot_meta)
+        else:
+            # 无子发提供者：仅提升窗口内最新的一条
+            now_mono = time.monotonic() if trigger_mono is None else float(trigger_mono)
+            window = max(0.0, float(sync_window_s))
+            with self._lock:
+                candidates = [item for item in self._deferred_buffer
+                             if now_mono - item[0] <= window]
+                self._deferred_buffer.clear()
+                if candidates:
+                    mono_ts, value, iso_ts = candidates[-1]
+                    self._promote_deferred_shot(value, iso_ts, shot_meta)
+                    self._broadcast()
         return self.status()
 
     def cancel_deferred_gate(self):
         """中途取消静默门控：丢弃缓冲，不向 UI 泄漏任何数据。"""
         with self._lock:
             self._deferred_display = False
+            self._per_shot_matching = False
+            self._pending_sub_shots = []
+            self._matched_sub_shot_keys = set()
+            self._tolerance_map_cache = None
             self._deferred_buffer.clear()
             self._broadcast()
 
@@ -1486,6 +1694,7 @@ class EnergyMeterManager:
                     if stop_event.is_set() or (deadline is not None and time.monotonic() >= deadline):
                         return
                     data = client.request('measure', {'mode': mode})
+                    now = time.monotonic()
             except _EnergyMeterSessionLost as error:
                 # 等待生命周期操作结束后，核对拥有的会话。旧监控可以在暂停后报告会话丢失。
                 with self._lifecycle_lock, self._lock:
@@ -1504,13 +1713,15 @@ class EnergyMeterManager:
             # 锁外先读元数据，避免持 EnergyMeterManager._lock 回调协调器再拿光谱仪锁
             meta = None if self._deferred_display else self._read_shot_meta()
             with self._lock:
-                now = time.monotonic()
                 effective_deadline = self._deadline if self._deadline is not None else deadline
                 if stop_event.is_set() or (effective_deadline is not None and now >= effective_deadline):
                     return
                 if data.get('timeout'):
                     if self._deferred_display:
                         # 静默门控：超时占位不得进入历史或广播
+                        continue
+                    if self._per_shot_matching:
+                        # 逐发匹配模式：超时也不补零
                         continue
                     waiting_changed = not self.waiting_pulse
                     self.waiting_pulse = True
@@ -1526,12 +1737,18 @@ class EnergyMeterManager:
                 else:
                     value = data.get('value')
                     if value is not None and isinstance(value, (int, float)) and math.isfinite(value):
-                        if self._deferred_display:
-                            # 静默门控：真实脉冲只进缓冲，不写历史、不广播
-                            if len(self._deferred_buffer) >= 16:
-                                del self._deferred_buffer[0]
-                            self._deferred_buffer.append(
-                                (time.monotonic(), float(value), datetime.now().isoformat()))
+                        if self._deferred_display or self._per_shot_matching:
+                            if self._per_shot_matching:
+                                # 逐发匹配模式：尝试将读数匹配到最近未匹配子发。
+                                if self._match_and_promote(float(value), now, meta):
+                                    self._broadcast()
+                            else:
+                                # 静默门控：真实脉冲只进缓冲，不写历史、不广播
+                                max_buf = max(64, self._averages_target * 4)
+                                if len(self._deferred_buffer) >= max_buf:
+                                    del self._deferred_buffer[0]
+                                self._deferred_buffer.append(
+                                    (now, float(value), datetime.now().isoformat()))
                             continue
                         self.waiting_pulse = False
                         self._values.append(float(value))

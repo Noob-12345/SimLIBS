@@ -40,6 +40,12 @@
         </span>
       </div>
 
+      <div v-if="highlightedShot" class="spec-highlight-bar">
+        <span class="spec-highlight-dot" :style="{ background: highlightPlot?.color }" aria-hidden="true"></span>
+        <span class="spec-highlight-text" :class="{ 'is-error': highlightedShot.error }">{{ highlightBarText }}</span>
+        <button type="button" class="spec-highlight-restore" @click="clearInspectedShot">恢复实时</button>
+      </div>
+
       <div class="spec-canvas">
         <span class="axis-y" title="强度 Intensity (counts)">计数</span>
         <span class="axis-x" title="波长 λ (nm)">λ (nm)</span>
@@ -49,30 +55,15 @@
           <div v-if="libsOverlayPlot" class="spec-overlay-badge">LIBS 叠加 {{ libsOverlayPlot.frameCount }} 帧</div>
         </div>
 
-        <div v-if="highlightedShot" class="spec-highlight-bar">
-          <span class="spec-highlight-text" :class="{ 'is-error': highlightedShot.error }">{{ highlightBarText }}</span>
-          <button type="button" class="spec-highlight-restore" @click="clearInspectedShot">恢复实时</button>
-        </div>
-
         <svg v-if="activePlot" class="spec-svg" :viewBox="'0 0 ' + SVG_WIDTH + ' ' + SVG_HEIGHT" preserveAspectRatio="xMidYMid meet" role="img" aria-label="实时光谱曲线">
-          <defs v-if="highlightPlot">
-            <linearGradient id="specHighlightArea" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" :stop-color="highlightPlot.color" stop-opacity="0.35" />
-              <stop offset="100%" :stop-color="highlightPlot.color" stop-opacity="0.02" />
-            </linearGradient>
-          </defs>
           <line v-for="t in activePlot.yTicks" :key="'y' + t.y" class="spec-grid" :x1="PAD.left" :y1="t.py" :x2="SVG_WIDTH - PAD.right" :y2="t.py" />
           <line v-for="t in activePlot.xTicks" :key="'x' + t.x" class="spec-grid" :x1="t.px" :y1="PAD.top" :x2="t.px" :y2="SVG_HEIGHT - PAD.bottom" />
           <polyline v-if="activePlot.dimPolyline" class="spec-curve is-dimmed" :points="activePlot.dimPolyline" />
           <template v-if="highlightPlot">
-            <line class="spec-peak-line is-highlight" :x1="activePlot.peakPx" :y1="PAD.top" :x2="activePlot.peakPx" :y2="SVG_HEIGHT - PAD.bottom" />
-            <circle class="spec-peak-dot is-highlight" :cx="activePlot.peakPx" :cy="activePlot.peakPy" r="3.5" />
-            <text class="spec-peak-label is-highlight" :x="activePlot.peakPx + 8" :y="activePlot.peakPy" text-anchor="start" :font-size="tickFontSize">{{ activePlot.peakY.toFixed(0) }}</text>
-            <polygon class="spec-area-highlight" :points="activePlot.area" :style="{ fill: highlightPlot.color }" />
             <polyline class="spec-curve-highlight" :points="activePlot.polyline" :style="{ stroke: highlightPlot.color }" />
             <line class="spec-peak-line is-highlight" :x1="activePlot.peakPx" :y1="PAD.top" :x2="activePlot.peakPx" :y2="SVG_HEIGHT - PAD.bottom" :style="{ stroke: highlightPlot.color }" />
-            <circle class="spec-peak-dot is-highlight" :cx="activePlot.peakPx" :cy="activePlot.peakPy" r="3.5" :style="{ fill: highlightPlot.color }" />
-            <text class="spec-peak-label is-highlight" :x="activePlot.peakPx + 8" :y="activePlot.peakPy" text-anchor="start" :font-size="tickFontSize" :style="{ fill: highlightPlot.color }">{{ activePlot.peakY.toFixed(0) }}</text>
+            <circle class="spec-peak-dot is-highlight" :cx="activePlot.peakPx" :cy="activePlot.peakPy" r="3" :style="{ fill: highlightPlot.color }" />
+            <text class="spec-peak-label is-highlight" :x="activePlot.peakLabelX" :y="activePlot.peakPy" :text-anchor="activePlot.peakLabelAnchor" :font-size="tickFontSize" :style="{ fill: highlightPlot.color }">{{ activePlot.peakY.toFixed(0) }}</text>
           </template>
           <template v-else>
             <template v-if="libsOverlayPlot">
@@ -82,7 +73,7 @@
             <polyline class="spec-curve" :points="activePlot.polyline" :style="{ stroke: activePlot.mainColor, strokeWidth: activePlot.mainStrokeWidth, strokeOpacity: activePlot.mainStrokeOpacity }" />
             <line class="spec-peak-line" :x1="activePlot.peakPx" :y1="PAD.top" :x2="activePlot.peakPx" :y2="SVG_HEIGHT - PAD.bottom" :style="{ stroke: activePlot.mainColor }" />
             <circle class="spec-peak-dot" :cx="activePlot.peakPx" :cy="activePlot.peakPy" r="3" :style="{ fill: activePlot.mainColor }" />
-            <text class="spec-peak-label" :x="activePlot.peakPx + 8" :y="activePlot.peakPy" text-anchor="start" :font-size="tickFontSize" :style="{ fill: activePlot.mainColor }">{{ activePlot.peakY.toFixed(0) }}</text>
+            <text class="spec-peak-label" :x="activePlot.peakLabelX" :y="activePlot.peakPy" :text-anchor="activePlot.peakLabelAnchor" :font-size="tickFontSize" :style="{ fill: activePlot.mainColor }">{{ activePlot.peakY.toFixed(0) }}</text>
           </template>
           <text v-for="t in activePlot.xTicks" :key="'xt' + t.x" class="spec-tick" :x="t.px" :y="SVG_HEIGHT - 8" text-anchor="middle" :font-size="tickFontSize">{{ t.x.toFixed(0) }}</text>
           <text v-for="t in activePlot.yTicks" :key="'yt' + t.y" class="spec-tick" :x="PAD.left - 6" :y="t.py + 3" text-anchor="end" :font-size="tickFontSize">{{ t.y.toFixed(0) }}</text>
@@ -228,7 +219,7 @@
   </section>
 </template>
 <script setup lang="ts">
-import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
 import type { ExperimentDeviceDiagnostic } from '../lib/backend'
 import {
@@ -250,9 +241,12 @@ import { inspectedShot, clearInspectedShot } from '../lib/oneClickSelection'
 import { sanitizeDecimalInput, sanitizeIntegerInput } from '../lib/numericInput'
 import { frameGroupColor } from '../lib/spectrumBrowser'
 import { actualDark } from '../lib/preferences'
+import {
+  recordExposureObservation, raiseExposureWarning,
+} from '../lib/spectrometerExposure'
 
 const props = defineProps<{ diagnostic: ExperimentDeviceDiagnostic | null; checking?: boolean; compactWorkbench?: boolean; standalone?: boolean }>()
-const emit = defineEmits<{ (e: 'repair'): void; (e: 'recheck'): void; (e: 'open-browser'): void }>()
+const emit = defineEmits<{ (e: 'repair'): void; (e: 'recheck'): void; (e: 'open-browser', source?: 'sent'): void }>()
 const isDark = actualDark
 
 const state = computed(() => {
@@ -416,6 +410,7 @@ function validateDraft(): boolean {
 function onCommonStart() {
   if (driver.value === 'andor') { onAndorStart(); return }
   if (!validateDraft()) return
+  if (raiseExposureWarning()) return
   void startSpecMeasure()
 }
 function onCommonStop() {
@@ -450,7 +445,7 @@ const startDisabledTitle = computed(() => {
 async function onSendToBrowser() {
   if (!canSendToBrowser.value) return
   const result = await (driver.value === 'andor' ? andorSendToBrowser() : sendSpecToBrowser())
-  if (result) emit('open-browser')
+  if (result) emit('open-browser', 'sent')
 }
 function onSaveRaw8() {
   if (!canSaveRaw8.value) return
@@ -537,6 +532,8 @@ const plot = computed(() => {
   return {
     polyline, area, dimPolyline: '', xMin, xMax, yMin, yMax, w, h,
     peakIdx, peakX: xs[peakIdx]!, peakY: ys[peakIdx]!, peakPx: sx(xs[peakIdx]!), peakPy: sy(ys[peakIdx]!),
+    peakLabelAnchor: sx(xs[peakIdx]!) > SVG_WIDTH - PAD.right - 44 ? 'end' : 'start',
+    peakLabelX: sx(xs[peakIdx]!) > SVG_WIDTH - PAD.right - 44 ? sx(xs[peakIdx]!) - 8 : sx(xs[peakIdx]!) + 8,
     xTicks, yTicks,
     mainColor: frameGroupColor(activeState.value.mode === 'libs' ? Math.max(1, activeState.value.framesAcquired || 1) : 1, isDark.value),
     mainStrokeWidth: 1.6, mainStrokeOpacity: 1, areaFillOpacity: isDark.value ? 0.14 : 0.10,
@@ -600,10 +597,12 @@ const highlightPlot = computed(() => {
   return {
     polyline, area, dimPolyline, xMin, xMax, yMin, yMax, w, h,
     peakIdx, peakX: xs[peakIdx]!, peakY: ys[peakIdx]!, peakPx: sx(xs[peakIdx]!), peakPy: sy(ys[peakIdx]!),
+    peakLabelAnchor: sx(xs[peakIdx]!) > SVG_WIDTH - PAD.right - 44 ? 'end' : 'start',
+    peakLabelX: sx(xs[peakIdx]!) > SVG_WIDTH - PAD.right - 44 ? sx(xs[peakIdx]!) - 8 : sx(xs[peakIdx]!) + 8,
     xTicks, yTicks,
     color: frameGroupColor(highlightedShot.value?.specFrameIndex ?? 1, isDark.value),
     mainColor: frameGroupColor(highlightedShot.value?.specFrameIndex ?? 1, isDark.value),
-    mainStrokeWidth: 2.6, mainStrokeOpacity: 1, areaFillOpacity: isDark.value ? 0.14 : 0.10,
+    mainStrokeWidth: 1.35, mainStrokeOpacity: 1, areaFillOpacity: isDark.value ? 0.14 : 0.10,
   }
 })
 const LIBS_OVERLAY_MAX_LINES = 64
@@ -662,6 +661,8 @@ const libsOverlayPlot = computed(() => {
   return {
     polyline, area, dimPolyline: '', xMin, xMax, yMin, yMax, w, h,
     peakIdx, peakX: xs[peakIdx]!, peakY: ys[peakIdx]!, peakPx: sx(xs[peakIdx]!), peakPy: sy(ys[peakIdx]!),
+    peakLabelAnchor: sx(xs[peakIdx]!) > SVG_WIDTH - PAD.right - 44 ? 'end' : 'start',
+    peakLabelX: sx(xs[peakIdx]!) > SVG_WIDTH - PAD.right - 44 ? sx(xs[peakIdx]!) - 8 : sx(xs[peakIdx]!) + 8,
     xTicks, yTicks,
     overlayPolylines, frameCount: frames.length,
     mainColor: frameGroupColor(latestFrame, isDark.value),
@@ -675,7 +676,7 @@ const highlightBarText = computed(() => {
   if (shot.error) return shot.error
   if (shot.loading) return '正在加载该发光谱…'
   const parts = ['已高亮第 #' + shot.shotIndex + ' 发 · ' + shot.displayText]
-  if (shot.specFrameIndex != null) parts.push('光谱帧 #' + shot.specFrameIndex)
+  if (shot.specFrameIndex != null) parts.push('按时间估算 · 光谱帧 #' + shot.specFrameIndex)
   if (shot.stageX != null && shot.stageY != null) parts.push('(' + shot.stageX.toFixed(2) + ', ' + shot.stageY.toFixed(2) + ') mm')
   return parts.join(' · ')
 })
@@ -776,6 +777,7 @@ function onAndorStart() {
   const v = validateAndorDraft(andorDraft.mode)
   if (!v.ok) { andorValidationError.value = v.message ?? ''; return }
   andorValidationError.value = ''
+  if (raiseExposureWarning({ integrationTimeUs: andorDraft.integrationTimeUs, mode: andorDraft.mode, triggerMode: andorDraft.triggerMode, averages: andorDraft.averages, frameCount: andorDraft.frameCount })) return
   void andorStartMeasure()
 }
 // ---- Numeric input sanitization (Avantes + Andor parameter fields) ----
@@ -823,19 +825,35 @@ function validateAndorDraftOnly(): void {
   if (!v.ok) andorValidationError.value = v.message ?? ''
 }
 const specCommit = {
-  integrationTimeUs: () => commitNumeric(specDraft, 'integrationTimeUs', specDraft.integrationTimeUs, SPEC_NUMERIC_DEFAULTS, validateDraft),
+  integrationTimeUs: () => { commitNumeric(specDraft, 'integrationTimeUs', specDraft.integrationTimeUs, SPEC_NUMERIC_DEFAULTS, validateDraft); if (raiseExposureWarning()) return },
   averages: () => commitNumeric(specDraft, 'averages', String(specDraft.averages), SPEC_NUMERIC_DEFAULTS, validateDraft),
   delayUs: () => commitNumeric(specDraft, 'delayUs', specDraft.delayUs, SPEC_NUMERIC_DEFAULTS, validateDraft),
   frameCount: () => commitNumeric(specDraft, 'frameCount', specDraft.frameCount, SPEC_NUMERIC_DEFAULTS, validateDraft),
   intervalMs: () => commitNumeric(specDraft, 'intervalMs', specDraft.intervalMs, SPEC_NUMERIC_DEFAULTS, validateDraft),
 }
 const andorCommit = {
-  integrationTimeUs: () => commitNumeric(andorDraft, 'integrationTimeUs', andorDraft.integrationTimeUs, ANDOR_NUMERIC_DEFAULTS, validateAndorDraftOnly),
+  integrationTimeUs: () => { commitNumeric(andorDraft, 'integrationTimeUs', andorDraft.integrationTimeUs, ANDOR_NUMERIC_DEFAULTS, validateAndorDraftOnly); if (raiseExposureWarning({ integrationTimeUs: andorDraft.integrationTimeUs, mode: andorDraft.mode, triggerMode: andorDraft.triggerMode, averages: andorDraft.averages, frameCount: andorDraft.frameCount })) return },
   averages: () => commitNumeric(andorDraft, 'averages', String(andorDraft.averages), ANDOR_NUMERIC_DEFAULTS, validateAndorDraftOnly),
   delayUs: () => commitNumeric(andorDraft, 'delayUs', andorDraft.delayUs, ANDOR_NUMERIC_DEFAULTS, validateAndorDraftOnly),
   frameCount: () => commitNumeric(andorDraft, 'frameCount', andorDraft.frameCount, ANDOR_NUMERIC_DEFAULTS, validateAndorDraftOnly),
   intervalMs: () => commitNumeric(andorDraft, 'intervalMs', andorDraft.intervalMs, ANDOR_NUMERIC_DEFAULTS, validateAndorDraftOnly),
 }
+
+// 按设备记忆最近一次有效实采：仅在有真实峰值与已应用积分时间时记录；按 (峰值, 积分) 去重。
+// 按设备记忆最近一次有效实采：严格使用当前已连接品牌的实际状态；按 (峰值, 积分, 饱和) 去重。
+watch(
+  () => driver.value === 'andor'
+    ? [andorState.peakIntensity, andorState.integrationTimeUs, andorState.saturated, andorState.framesAcquired]
+    : [specState.peakIntensity, specState.integrationTimeUs, specState.saturated, specState.framesAcquired],
+  ([peak, integration, saturated, frames]) => {
+    const peakN = typeof peak === 'number' ? peak : null
+    const integrationN = typeof integration === 'number' ? integration : null
+    const framesN = typeof frames === 'number' ? frames : 0
+    if (framesN > 0 && peakN != null && integrationN != null && integrationN > 0) {
+      recordExposureObservation(peakN, integrationN, saturated === true)
+    }
+  },
+)
 let resizeObserver: ResizeObserver | null = null
 onMounted(async () => {
   const canvasEl = document.querySelector<HTMLElement>('.spec-canvas')
@@ -937,18 +955,19 @@ onBeforeUnmount(() => { resizeObserver?.disconnect(); resizeObserver = null })
 .spec-grid { stroke: color-mix(in srgb, var(--border) 70%, transparent); stroke-width: 1; vector-effect: non-scaling-stroke }
 .spec-area { fill: color-mix(in srgb, var(--accent) 14%, transparent); stroke: none }
 .spec-curve { fill: none; stroke: var(--accent-text); stroke-width: 1.6; vector-effect: non-scaling-stroke }
-.spec-curve.is-dimmed { opacity: 0.28; stroke-width: 1.2 }
+.spec-curve.is-dimmed { opacity: 0.16; stroke-width: 1.1 }
 .spec-curve-overlay { fill: none; stroke: var(--accent-text); stroke-width: 1.1; vector-effect: non-scaling-stroke }
-.spec-area-highlight { fill: url(#specHighlightArea); stroke: none }
-.spec-curve-highlight { fill: none; stroke: #f59e0b; stroke-width: 2.6; vector-effect: non-scaling-stroke; filter: drop-shadow(0 0 3px rgba(245, 158, 11, 0.5)) }
+.spec-curve-highlight { fill: none; stroke-width: 1.35; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke }
 .spec-peak-line.is-highlight { stroke: #f59e0b; stroke-width: 1.2; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke }
 .spec-peak-dot.is-highlight { fill: #f59e0b; stroke: #fff; stroke-width: 1 }
-.spec-peak-label.is-highlight { fill: #f59e0b; font-size: 11px; font-family: var(--font-ui); font-weight: 600 }
-.spec-highlight-bar { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 3; display: inline-flex; align-items: center; gap: 8px; padding: 3px 10px; border-radius: 999px; font-size: var(--text-aux); color: var(--accent-text); border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--panel) 88%, transparent); backdrop-filter: blur(2px); max-width: calc(100% - 20px); white-space: nowrap; overflow: hidden }
-.spec-highlight-text { overflow: hidden; text-overflow: ellipsis }
-.spec-highlight-text.is-error { color: var(--bad) }
-.spec-highlight-restore { flex: none; padding: 1px 8px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 14%, var(--panel)); color: var(--accent-text); font-size: var(--text-aux); cursor: pointer; white-space: nowrap }
-.spec-highlight-restore:hover { background: color-mix(in srgb, var(--accent) 22%, var(--panel)) }
+.spec-peak-label.is-highlight { font-size: 11px; font-family: var(--font-ui); font-weight: 600 }
+/* 选中说明独立成行（图表外），绝不再覆盖曲线/峰值/坐标/采集中徽标 */
+.spec-highlight-bar { flex: none; display: flex; align-items: center; gap: 8px; padding: 4px 10px; border-radius: 8px; font-size: var(--text-aux); color: var(--text); background: color-mix(in srgb, var(--panel-soft) 70%, var(--panel)); border: 1px solid var(--border); max-width: 100%; min-width: 0 }
+.spec-highlight-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; box-shadow: 0 0 0 2px color-mix(in srgb, var(--panel) 70%, transparent) }
+.spec-highlight-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.spec-highlight-text.is-error { color: var(--bad); font-weight: 600 }
+.spec-highlight-restore { flex: none; padding: 2px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--accent-text); font-size: var(--text-aux); cursor: pointer; white-space: nowrap }
+.spec-highlight-restore:hover { background: color-mix(in srgb, var(--panel-soft) 80%, var(--panel)) }
 .spec-peak-line { stroke: var(--bad); stroke-width: 1; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke }
 .spec-peak-dot { fill: var(--bad) }
 .spec-peak-label { fill: var(--bad); font-size: 11px; font-family: var(--font-ui) }

@@ -10,6 +10,7 @@ import EnvironmentSetup from './components/EnvironmentSetup.vue'
 import { envSetup, installEnvironmentSetup, uninstallEnvironmentSetup } from './lib/environment'
 import SinglePage from './pages/SinglePage.vue'
 import ExperimentPage from './pages/ExperimentPage.vue'
+import ExperimentReturnIsland from './components/ExperimentReturnIsland.vue'
 import SpectrumBrowserPage from './pages/SpectrumBrowserPage.vue'
 import LiveSpectrumBrowser from './components/LiveSpectrumBrowser.vue'
 import BatchPage from './pages/BatchPage.vue'
@@ -82,8 +83,25 @@ function isSimOnboardingTarget() { return onboarding.activeTarget != null && SIM
 function isItemHighlighted(item: { id: string; sim?: boolean }) { return onboarding.open && (item.sim ? isSimOnboardingTarget() : onboarding.activeTarget === item.id) }
 function navigate(id: Page) {
   spectrumBrowserSource.value = id === 'spectrum-browser' ? 'manual' : null
+  if (page.value === 'spectrum-browser') returnToWorkbench.value = false
   page.value = id
 }
+// One-time return state: only shown after a successful workbench "send to spectrum browser" import.
+const returnToWorkbench = ref(false)
+const returnInitialView = ref<'workbench' | 'hub' | null>(null)
+function onOpenBrowser(detail: string | undefined) {
+  if (detail !== 'sent') return
+  spectrumBrowserSource.value = 'manual'
+  returnToWorkbench.value = true
+  if (page.value !== 'spectrum-browser') page.value = 'spectrum-browser'
+}
+function activateReturnIsland() {
+  returnToWorkbench.value = false
+  returnInitialView.value = 'workbench'
+  page.value = 'experiment'
+}
+// Any departure from the spectrum browser (navigate or not) clears the one-time return flag.
+watch(page, (id) => { if (id !== 'spectrum-browser') returnToWorkbench.value = false })
 function enterSpectrumSim() {
   const target: Page = lastSimMode.value ?? 'single'
   lastSimMode.value = target
@@ -133,7 +151,8 @@ onUnmounted(() => { if (autoOnboardingTimer) clearTimeout(autoOnboardingTimer); 
       <div class="workspace"><p v-if="service.error" class="error-text" role="alert">{{ service.error }}</p><p v-if="nativeThemeError" class="error-text" role="alert">{{ nativeThemeError }}</p>
         <EnvironmentSetup v-if="isTauri()" />
         <SimulationTabs v-if="isSimPage(page)" />
-        <Transition name="page" mode="out-in"><ExperimentPage v-if="page === 'experiment'" /><LiveSpectrumBrowser v-else-if="page === 'spectrum-browser' && spectrumBrowserSource === 'workbench'" /><SpectrumBrowserPage v-else-if="page === 'spectrum-browser'" /><SinglePage v-else-if="page === 'single'" /><BatchPage v-else-if="page === 'batch'" /><ScanPage v-else-if="page === 'scan'" /><AdvancedPage v-else-if="page === 'advanced'" /><LinksPage v-else-if="page === 'links'" /><JobsPage v-else-if="page === 'jobs'" /><SettingsPage v-else /></Transition>
+        <Transition name="page" mode="out-in"><ExperimentPage v-if="page === 'experiment'" :initial-view="returnInitialView" @open-browser="onOpenBrowser" @initial-consumed="returnInitialView = null" /><LiveSpectrumBrowser v-else-if="page === 'spectrum-browser' && spectrumBrowserSource === 'workbench'" /><SpectrumBrowserPage v-else-if="page === 'spectrum-browser'" /><SinglePage v-else-if="page === 'single'" /><BatchPage v-else-if="page === 'batch'" /><ScanPage v-else-if="page === 'scan'" /><AdvancedPage v-else-if="page === 'advanced'" /><LinksPage v-else-if="page === 'links'" /><JobsPage v-else-if="page === 'jobs'" /><SettingsPage v-else /></Transition>
+      <ExperimentReturnIsland v-if="returnToWorkbench && page === 'spectrum-browser'" @activate="activateReturnIsland" />
       </div>
     </main>
   </div>

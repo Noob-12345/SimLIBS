@@ -2,7 +2,7 @@ import { reactive } from 'vue'
 import { request, service } from './backend'
 import { ensureEnergyConnected } from './experimentEnergy'
 
-export type OneClickPhase = 'idle' | 'pre_roll' | 'waiting_spectrum' | 'running' | 'completed' | 'stopped' | 'error'
+export type OneClickPhase = 'idle' | 'pre_roll' | 'waiting_spectrum' | 'running' | 'completed' | 'stopped' | 'error' | 'waiting_home'
 
 export interface OneClickStatus {
   phase: OneClickPhase

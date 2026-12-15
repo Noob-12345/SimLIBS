@@ -47,15 +47,25 @@ export function frameIndexFromCurveLabel(label:string|null|undefined):number|nul
   const frameIndex=match?Number(match[1]):NaN
   return Number.isFinite(frameIndex)&&frameIndex>=1?frameIndex:null
 }
-// Bright, uniformly-saturated group color for one pulse/frame group. Shared by
-// the energy monitor, the spectrometer live region and the spectrum browser so
-// all three render a group in one identical color.
+// Restrained scientific palette for pulse/frame groups: muted gray-blue, ochre,
+// teal-green, gray-purple, terracotta and olive alternate across the 16 group
+// slots. Day colors stay mid-dark on light backgrounds; night colors are the
+// brighter counterparts on dark backgrounds. Slot order is stable per frame
+// number, so the same frame always maps to the same color in all three views.
+const FRAME_GROUP_COLORS_DAY = [
+  '#3D678D', '#A46743', '#317973', '#76608D', '#A35361', '#567445',
+  '#5B7FA6', '#B07A4A', '#4E9A8F', '#8C7AA0', '#B06670', '#6E8A55',
+  '#46688F', '#8A5A3A', '#2A6B63', '#6B5780',
+]
+const FRAME_GROUP_COLORS_NIGHT = [
+  '#7FA6CC', '#D1A173', '#6FC0B4', '#A793C4', '#D88A95', '#93B57E',
+  '#9BBEE0', '#DDBE93', '#8FD4CA', '#BFAED4', '#E0A3AC', '#A9C48C',
+  '#8FB0DC', '#C79A78', '#7FD4CB', '#B3A0CC',
+]
 export function frameGroupColor(frameIndex:number,dark=false):string{
   const idx=Math.max(0,Math.floor(frameIndex)-1)
-  const hue=DOC_HUES[idx%DOC_HUES.length]!
-  const sat=dark?84:78
-  const light=dark?67:(hue>=40&&hue<=85?43:50)
-  return 'hsl('+hue+' '+sat+'% '+light+'%)'
+  const palette=dark?FRAME_GROUP_COLORS_NIGHT:FRAME_GROUP_COLORS_DAY
+  return palette[idx%palette.length]!
 }
 export type ReferenceSource = '' | 'local' | 'nist'
 export type ProcessingStage = 'bg' | 'ec' | 'pf' | 'dc'

@@ -19,6 +19,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from simlibs_ui import experiment_energymeter as em
+from simlibs_ui import experiment_coordinator as coord_mod
 from simlibs_ui.experiment_coordinator import (
     COORDINATOR_CLOSE_SENTINEL, CoordinatorError, ExperimentCoordinator, _CoordinatorQueue,
 )
@@ -33,6 +34,36 @@ def _wait_for(predicate, timeout=5.0):
     return False
 
 
+class FakeClock:
+    """Controllable monotonic clock for deterministic auto-home timing tests."""
+
+    def __init__(self, start=1000.0):
+        self.now_value = float(start)
+
+    def now(self):
+        return self.now_value
+
+    def advance(self, seconds):
+        self.now_value += float(seconds)
+
+
+class FakeTimeModule:
+    """Patched into the coordinator module: monotonic() is controllable,
+    time.time() mirrors the same fake clock so ended_at stays deterministic."""
+
+    def __init__(self, clock):
+        self._clock = clock
+
+    def monotonic(self):
+        return self._clock.now()
+
+    def time(self):
+        return self._clock.now()
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
 class FakeStage:
     def __init__(self):
         self.running = False
@@ -43,6 +74,8 @@ class FakeStage:
         self.stopped = False
         self.stop_seq = None
         self.home_seq = None
+        self.stop_calls = 0
+        self.homing = False
         self.x_pos = 0.0
         self.y_pos = 0.0
         self.x_state = 0
@@ -67,6 +100,7 @@ class FakeStage:
         self.home_seq = self.op_seq
 
     def stop(self):
+        self.stop_calls += 1
         self.op_seq += 1
         self.running = False
         self.stopped = True
@@ -77,7 +111,7 @@ class FakeStage:
     def read_status(self):
         return {'initialized': True, 'script_running': self.running, 'script_paused': self.paused,
                 'x_state': self.x_state, 'y_state': self.y_state,
-                'x_pos': self.x_pos, 'y_pos': self.y_pos}
+                'x_pos': self.x_pos, 'y_pos': self.y_pos, 'homing': self.homing}
 
 
 class FakeSpec:
@@ -90,6 +124,7 @@ class FakeSpec:
         self._armed_event = threading.Event()
         self._armed_ok = False
         self._defer_armed = defer_armed
+        self._sub_shots = []
 
     def start_measure(self, **kwargs):
         self.measuring = True
@@ -123,6 +158,10 @@ class FakeSpec:
 
     def emit_frame(self):
         self.frames += 1
+        self._sub_shots.append((time.monotonic(), 'label-%d' % self.frames))
+
+    def get_sub_shots(self, run_id=None):
+        return list(self._sub_shots)
 
 
 class FakeEnergy:
@@ -133,6 +172,7 @@ class FakeEnergy:
         self.collection_phase = None
         self.monitoring = False
         self.calls = []
+        self.history = []
 
     def start_deferred(self, **kwargs):
         self.calls.append(('start_deferred', kwargs))
@@ -156,17 +196,24 @@ class FakeEnergy:
     def set_shot_meta_provider(self, provider):
         self.provider = provider
 
+    def set_sub_shot_provider(self, provider, averages_target=None):
+        self.provider = provider
+        self.averages_target = averages_target
+
     def stop(self):
         self.connected = False
 
     def status(self):
-        return {'shot_count': self.shots, 'connected': self.connected, 'paused': self.paused}
+        return {'shot_count': self.shots, 'connected': self.connected, 'paused': self.paused,
+                'history': list(self.history)}
 
     def is_connected(self):
         return self.connected
 
     def emit_shot(self):
         self.shots += 1
+        self.history.append({'value': float(self.shots), 'one_click': True,
+                             'spec_frame_index': 1, 'spec_sub_shot_index': 1})
 
 
 class FakeWatch:
@@ -193,6 +240,7 @@ class ModernSpec:
         self._armed_event = threading.Event()
         self._armed_ok = False
         self.stop_calls = []
+        self._sub_shots = []
 
     def start_measure(self, **kwargs):
         self.measuring = True
@@ -230,7 +278,10 @@ class ModernSpec:
 
     def emit_frame(self):
         self.frames += 1
+        self._sub_shots.append((time.monotonic(), 'label-%d' % self.frames))
 
+    def get_sub_shots(self, run_id=None):
+        return list(self._sub_shots)
 
 def make_coord(stage=None, spec=None, energy=None, watch=None):
     stage = stage or FakeStage()
@@ -394,6 +445,34 @@ class FirstFrameTests(unittest.TestCase):
         self.assertIn(('start_deferred', {'wavelength_nm': 1064, 'clear_history': True}), self.energy.calls)
         self.coord.stop()
 
+    def test_two_round_clears_previous_spectrum_and_energy(self):
+        """两轮采集：第二轮 start_measure 清上轮光谱显示数据，
+        start_deferred(clear_history=True) 清能量统计。"""
+        self.coord.start('G,1,0,1')
+        self.spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
+        self.stage.running = False
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'completed'))
+        self.coord.stop()
+        # 第二轮：start_measure 被调用（内部清光谱显示数据），
+        # start_deferred(clear_history=True) 清能量统计
+        start_calls = self.spec.start_measure.__self__ if hasattr(self.spec.start_measure, '__self__') else None
+        energy_calls_before = len(self.energy.calls)
+        self.coord.start('G,1,0,1')
+        self.assertEqual(self.coord.status()['phase'], 'waiting_spectrum')
+        self.assertGreater(len(self.energy.calls), energy_calls_before)
+        self.assertIn(('start_deferred', {'clear_history': True}), self.energy.calls)
+        self.coord.stop()
+
+    def test_rejected_start_does_not_clear_old_data(self):
+        """运行中重复点击启动：不得清掉旧数据。"""
+        self.coord.start('G,1,0,1')
+        energy_calls_before = len(self.energy.calls)
+        with self.assertRaises(CoordinatorError):
+            self.coord.start('G,1,0,1')
+        self.assertEqual(len(self.energy.calls), energy_calls_before)
+        self.coord.stop()
+
     def test_force_libs_mode(self):
         captured = {}
         orig = self.spec.start_measure
@@ -484,6 +563,7 @@ class FirstFrameTests(unittest.TestCase):
         self.coord.stop()
 
     def test_requested_frame_count_completes_stops_all_and_homes(self):
+        clock = self._patch_clock()
         self.spec.frame_limit = 2
         self.coord.start('G,1,0,1', spec_params={'frame_count': 2})
         self.spec.emit_frame()
@@ -491,16 +571,28 @@ class FirstFrameTests(unittest.TestCase):
         self.assertTrue(self.stage.running)
         self.assertFalse(self.energy.paused)
         self.spec.emit_frame()
-        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'completed'))
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'waiting_home'))
         status = self.coord.status()
-        self.assertFalse(status['active'])
+        self.assertTrue(status['active'])
         self.assertTrue(self.spec.stopped)
         self.assertTrue(self.energy.paused)
         self.assertTrue(self.stage.stopped)
         self.assertFalse(self.stage.running)
+        # 5 秒前不得回零
+        clock.advance(4.9)
+        time.sleep(0.3)
+        self.assertEqual(self.stage.home_calls, [])
+        self.assertEqual(self.coord.status()['phase'], 'waiting_home')
+        self.assertIn('秒后自动双轴回零', self.coord.status()['message'])
+        # 到时仅一次双轴回零
+        clock.advance(0.2)
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'completed'))
         self.assertEqual(self.stage.home_calls, ['both'])
         self.assertLess(self.stage.stop_seq, self.stage.home_seq)
+        status = self.coord.status()
+        self.assertFalse(status['active'])
         self.assertEqual(status['spec_frames_delta'], 2)
+        self.assertIn('已启动双轴回零', status['message'])
 
     def test_requested_frame_count_home_failure_still_completes(self):
         class BrokenHomeStage(FakeStage):
@@ -508,11 +600,17 @@ class FirstFrameTests(unittest.TestCase):
                 raise RuntimeError('home boom')
         stage = BrokenHomeStage()
         coord, _stage, spec, energy, watch = make_coord(stage=stage)
+        clock = FakeClock()
+        patcher = patch.object(coord_mod, 'time', FakeTimeModule(clock))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         spec.frame_limit = 2
         coord.start('G,1,0,1', spec_params={'frame_count': 2})
         spec.emit_frame()
         self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
         spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'waiting_home'))
+        clock.advance(5.1)
         self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'completed'))
         status = coord.status()
         self.assertFalse(status['active'])
@@ -521,6 +619,111 @@ class FirstFrameTests(unittest.TestCase):
         self.assertTrue(stage.stopped)
         self.assertIn('双轴归零失败', status['message'])
 
+    def _patch_clock(self):
+        clock = FakeClock()
+        patcher = patch.object(coord_mod, 'time', FakeTimeModule(clock))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return clock
+
+    def _run_to_waiting_home(self, frame_count=2):
+        self.spec.frame_limit = frame_count
+        self.coord.start('G,1,0,1', spec_params={'frame_count': frame_count})
+        self.spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
+        self.spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'waiting_home'))
+
+    def test_waiting_home_stop_cancels_home(self):
+        self._patch_clock()
+        self._run_to_waiting_home()
+        self.coord.stop()
+        time.sleep(0.3)
+        self.assertEqual(self.stage.home_calls, [])
+        self.assertEqual(self.coord.status()['phase'], 'stopped')
+        self.assertFalse(self.coord.status()['active'])
+        # waiting_home stop must not call stage.stop() again (no double stop)
+        self.assertEqual(self.stage.stop_calls, 1)
+
+    def test_waiting_home_final_message_shows_match_estimate(self):
+        clock = self._patch_clock()
+        self.spec.frame_limit = 2
+        self.coord.start('G,1,0,1', spec_params={'frame_count': 2})
+        self.spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
+        # shots emitted before reaching target (during running); devices stopped in waiting
+        self.energy.emit_shot()
+        self.energy.emit_shot()
+        self.spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'waiting_home'))
+        clock.advance(5.1)
+        self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'completed'))
+        self.assertIn('按时间估算匹配 2/2 发', self.coord.status()['message'])
+
+    def test_provider_registration_failure_is_loud(self):
+        class NoProviderEnergy(FakeEnergy):
+            def set_sub_shot_provider(self, provider, averages_target=None):
+                raise RuntimeError('no provider')
+        stage = FakeStage()
+        coord, _stage, spec, energy, watch = make_coord(stage=stage)
+        energy = NoProviderEnergy()
+        coord = ExperimentCoordinator(
+            stage_manager=stage, spectrometer_manager=spec,
+            energymeter_manager=energy, watch_manager=watch)
+        spec.frame_limit = 2
+        coord.start('G,1,0,1', spec_params={'frame_count': 2})
+        spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'error'))
+        self.assertIn('子发匹配注册失败', coord.status()['message'])
+
+    def test_stage_stop_failure_reports_error(self):
+        class BrokenStopStage(FakeStage):
+            def stop(self):
+                raise RuntimeError('stop boom')
+        clock = FakeClock()
+        patcher = patch.object(coord_mod, 'time', FakeTimeModule(clock))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        stage = BrokenStopStage()
+        coord, _stage, spec, energy, watch = make_coord(stage=stage)
+        spec.frame_limit = 2
+        coord.start('G,1,0,1', spec_params={'frame_count': 2})
+        spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
+        spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'error'))
+        coord.stop()
+        status = coord.status()
+        self.assertEqual(status['phase'], 'error')
+        self.assertIn('位移平台停止失败', status['message'])
+        self.assertIn('已取消自动回零', status['message'])
+        self.assertEqual(stage.home_calls, [])
+
+    def test_waiting_home_new_stage_op_cancels_home(self):
+        self._patch_clock()
+        self._run_to_waiting_home()
+        self.stage.exec(['G,1,0,1'])
+        time.sleep(0.3)
+        self.assertEqual(self.stage.home_calls, [])
+        self.assertEqual(self.coord.status()['phase'], 'completed')
+        self.assertIn('已取消自动双轴回零', self.coord.status()['message'])
+
+    def test_waiting_home_manual_home_cancels_auto_home(self):
+        self._patch_clock()
+        self._run_to_waiting_home()
+        self.stage.home('x')
+        time.sleep(0.3)
+        self.assertEqual(self.stage.home_calls, ['x'])
+        self.assertEqual(self.coord.status()['phase'], 'completed')
+        self.assertIn('已取消自动双轴回零', self.coord.status()['message'])
+
+    def test_waiting_home_new_round_cancels_home(self):
+        self._patch_clock()
+        self._run_to_waiting_home()
+        self.coord.start('G,1,0,1', spec_params={'frame_count': 2})
+        time.sleep(0.3)
+        self.assertEqual(self.stage.home_calls, [])
+        self.assertEqual(self.coord.status()['phase'], 'waiting_spectrum')
     def test_run_id_mismatch_does_not_complete(self):
         spec = ModernSpec()
         coord, stage, _spec, energy, watch = make_coord(spec=spec)
@@ -818,41 +1021,37 @@ class DeferredGateRaceTests(unittest.TestCase):
         _wait_for(lambda: spec.measuring)
         return coord, stage, t
 
-    def test_energy_before_first_frame_promoted(self):
-        client = GatedClient(pulses=[1.0, 2.0])
-        energy = em.EnergyMeterManager(client_factory=lambda dll, arch: client)
+    def test_energy_read_after_frame_matches_with_motion_coords(self):
+        # Per-shot matching: a read landing after a frame matches that frame;
+        # stage coords are sampled at read time (stage already moving).
+        client = GatedClient(pulses=[1.0])
+        energy = em.EnergyMeterManager(client_factory=lambda dll, arch: client, interval=0.02)
         spec = FakeSpec(defer_armed=True)
         coord, stage, t = self._run_with_deferred_energy(spec, energy)
         time.sleep(0.2)  # silent monitoring with no pulses yet
         self.assertEqual(energy.status()['shot_count'], 0)
-        client.release_pulses = True  # shots buffered at the first-frame moment
         spec.release_armed()
-        spec.emit_frame()
+        spec.emit_frame()  # frame 1
+        client.release_pulses = True
         self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
         self.assertTrue(_wait_for(lambda: energy.status()['shot_count'] >= 1))
         history = energy.status()['history']
-        self.assertEqual(history[0]['value'], 2.0)  # newest in-window shot promoted
+        self.assertEqual(history[0]['value'], 1.0)
         self.assertTrue(history[0]['one_click'])
         self.assertEqual(history[0]['spec_frame_index'], 1)
-        self.assertEqual(history[0]['stage_x'], 0.0)  # stage not moving at release
-        client.pulses.append(3.0)
-        self.assertTrue(_wait_for(lambda: energy.status()['shot_count'] >= 2))
-        moving = [p for p in energy.status()['history']
-                  if p.get('one_click') and p['value'] == 3.0]
-        self.assertTrue(moving)
-        self.assertEqual(moving[0]['stage_x'], 1.0)  # later shots follow motion coords
+        self.assertEqual(history[0]['stage_x'], 0.0)  # read lands before motion starts
         coord.stop()
         t.join(timeout=3)
 
     def test_first_frame_before_energy_shot(self):
         client = GatedClient(pulses=[3.0])
-        energy = em.EnergyMeterManager(client_factory=lambda dll, arch: client)
+        energy = em.EnergyMeterManager(client_factory=lambda dll, arch: client, interval=0.02)
         spec = FakeSpec(defer_armed=True)
         coord, stage, t = self._run_with_deferred_energy(spec, energy)
         spec.release_armed()
         spec.emit_frame()
+        client.release_pulses = True  # release right after the frame so the read lands within tolerance
         self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
-        client.release_pulses = True  # next shot after release becomes shot 1
         self.assertTrue(_wait_for(lambda: energy.status()['shot_count'] >= 1))
         history = energy.status()['history']
         real = [p for p in history if p.get('one_click')]

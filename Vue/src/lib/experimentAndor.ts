@@ -1,6 +1,7 @@
 import { reactive, ref, watch } from 'vue'
 import { request, service } from './backend'
 import { ingestWatchedSpectrum } from './spectrumBrowser'
+import { requestAutoRsd } from './spectrumRsd'
 import type { SpectrumExport } from './experimentSpectrometer'
 import { coordinatorState } from './experimentCoordinator'
 
@@ -813,6 +814,8 @@ export async function andorSendToBrowser(name?: string) {
     for (const { info, selection, measurement } of data.documents) {
       ingestWatchedSpectrum(info, measurement, selection, { mode: 'append', keepView: true })
     }
+    // 本批所有文档导入成功后、返回前：请求一次性自动 RSD 分析（进入浏览后由主面板消费一次）。
+    requestAutoRsd(data.documents.map(({ info }) => info.document))
     andorState.notice = '已送入光谱浏览器：' + data.file + '（' + data.frame_count + ' 帧）'
     return data
   } catch (e) {

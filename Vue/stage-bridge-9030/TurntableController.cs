@@ -102,6 +102,8 @@ namespace SimLIBS.StageBridge
         private bool _homeCompleted;
         /// <summary>回零进行中标志（持锁同步置位，消除线程启动微窗口竞态）。</summary>
         private volatile bool _homing = false;
+        /// <summary>回零诊断记录：动作前后原始轴状态/IO/位置/耗时/启动相关驱动返回值，供现场诊断。</summary>
+        private volatile string _homeDiag = null;
         // ---- 软限位看门狗上次位置（float?，用于漂移判定的基线） ----
         private float? _guardPrevX;
         private float? _guardPrevY;
@@ -164,6 +166,17 @@ namespace SimLIBS.StageBridge
         private static void SleepWithCancel(CancellationToken ct, int ms)
         {
             if (ct.WaitHandle.WaitOne(ms)) ct.ThrowIfCancellationRequested();
+        }
+
+        private static string AxisName(ushort axis)
+        {
+            return axis == 0 ? "X" : "Y";
+        }
+
+        /// <summary>追加一条回零诊断记录（动作前后原始现场与驱动返回值）。</summary>
+        private void NoteDiag(string text)
+        {
+            _homeDiag = _homeDiag == null ? text : _homeDiag + " | " + text;
         }
 
         // ================= 初始化 / 退出（Form1.button1_Click） =================
@@ -332,11 +345,17 @@ namespace SimLIBS.StageBridge
                     _softLimitTripped = false;
                     _softLimitMessage = null;
                 }
+                short motorRet = 0, posRet = 0, startRunRet = 0;
                 lock (_dllLock)
                 {
-                    Native9030.SetAxisMotorOnOff_9030(_board_NO, axis, 0);
-                    Native9030.SetAxisPos_9030(_board_NO, axis, ToPulses(position));
-                    Native9030.StartAxis_9030(_board_NO, axis);
+                    motorRet = Native9030.SetAxisMotorOnOff_9030(_board_NO, axis, 0);
+                    posRet = Native9030.SetAxisPos_9030(_board_NO, axis, ToPulses(position));
+                    startRunRet = Native9030.StartAxis_9030(_board_NO, axis);
+                }
+                if (_homing)
+                {
+                    NoteDiag("下发 " + AxisName(axis) + " -> " + position.ToString("0.###") +
+                        "mm motor=" + motorRet + " setPos=" + posRet + " start=" + startRunRet);
                 }
             }
         }
@@ -412,6 +431,7 @@ namespace SimLIBS.StageBridge
                 _homeCts = new CancellationTokenSource();
                 _homeCompleted = false;
                 _homeError = null;
+                _homeDiag = null;
                 _homing = true;
                 // 回零抢占脚本后清空旧脚本暂停态与旧软限位标志，避免 UI 残余「已暂停」
                 _scriptSteps.Clear();
@@ -602,7 +622,9 @@ namespace SimLIBS.StageBridge
             float userAcc = axis == 0 ? _lastXAcc : _lastYAcc;
             short ioIndex = axis == 0 ? (short)1 : (short)4;
             float hitPos;
-            bool escaped = false;
+            NoteDiag("回零开始 " + AxisName(axis) +
+                " 动作前 pos=" + ReadAxisPos(axis).ToString("0.###") +
+                " state=" + ReadAxisState(axis) + " io=" + ReadIOBit(ioIndex));
             try
             {
                 SetAxisAcc(axis, 10);
@@ -624,28 +646,54 @@ namespace SimLIBS.StageBridge
 
                 // 脱离负限位：至少走 +1mm 脱离微动开关边缘，若 IO 仍为 1 最多再追加 2 次（总计 3mm）
                 int escapes = 0;
+                short escIo = ReadIOBit(ioIndex);   // 每次退让后只读取一次原始 IO
                 do
                 {
-                    MoveAxis(axis, ReadAxisPos(axis) + 1f, ct);
-                    WaitAxisStop(axis, ct);
+                    float escStart = ReadAxisPos(axis);
+                    float escTarget = escStart + 1f;
+                    MoveAxis(axis, escTarget, ct);
+                    WaitAxisStop(axis, escStart, escTarget, ct);
                     escapes++;
-                } while (ReadIOBit(ioIndex) == 1 && escapes < 3);
-                if (ReadIOBit(ioIndex) == 1)
+                    escIo = ReadIOBit(ioIndex);   // 退让后只读一次
+                } while (escIo == 1 && escapes < 3);
+                if (escIo == 1)
                 {
-                    // 仍未脱离：保留限位关闭状态，避免锁死
+                    // 仍未脱离：抛错退出，finally 会恢复限位保护，不会遗留限位关闭
                     AbortAxis(axis);
                     throw new InvalidOperationException(
-                        (axis == 0 ? "X" : "Y") + " 轴回零后负限位开关仍未脱离（IO=" + ReadIOBit(ioIndex) +
+                        (axis == 0 ? "X" : "Y") + " 轴回零后负限位开关仍未脱离（IO=" + escIo +
                         "，state=" + ReadAxisState(axis) + "），已停止");
+                }
+                if (escIo != 0)
+                {
+                    // IO 读数异常（如 -1）：不得视为释放，记录停轴前原始值、停轴报错
+                    short stPre = ReadAxisState(axis);
+                    float posPre = ReadAxisPos(axis);
+                    NoteDiag("退让后 IO 异常 io=" + escIo + " state=" + stPre + " pos=" + posPre.ToString("0.###"));
+                    AbortAxis(axis);
+                    throw new InvalidOperationException(
+                        (axis == 0 ? "X" : "Y") + " 轴退让后 IO 读数异常（IO=" + escIo +
+                        "，state=" + stPre + "，pos=" + posPre.ToString("0.###") +
+                        "），已安全停机，未误判为释放");
+                }
+                // 最终设零前确认 IO 释放、状态正常、未取消；读数异常不得视为释放
+                ct.ThrowIfCancellationRequested();
+                short finalState = ReadAxisState(axis);
+                if (finalState != 0)
+                {
+                    AbortAxis(axis);
+                    throw new InvalidOperationException(
+                        (axis == 0 ? "X" : "Y") + " 轴回零后状态异常（state=" + finalState +
+                        "），已安全停机");
                 }
                 setAxisLim(axis);
                 ZeroAxis(axis);   // 设当前位置为0
-                escaped = true;
+                NoteDiag("回零完成 " + AxisName(axis) + " pos=" + ReadAxisPos(axis).ToString("0.###"));
             }
             finally
             {
-                // 无论正常结束还是被取消，都恢复限位保护与用户参数
-                if (escaped || ct.IsCancellationRequested) setAxisLim(axis);
+                // 无论成功、失败还是取消，都恢复限位保护，避免失败留下限位关闭
+                try { setAxisLim(axis); } catch { /* 停机阶段忽略硬件异常 */ }
                 if (userAcc > 0)
                 {
                     SetAxisAcc(axis, userAcc);
@@ -658,24 +706,105 @@ namespace SimLIBS.StageBridge
             }
         }
 
-        /// <summary>等待轴停稳（state 不再为 1 表示运动中）。</summary>
-        private void WaitAxisStop(ushort axis, CancellationToken ct)
+        /// <summary>
+        /// 等待轴停稳：以下发前的起点/目标为依据。
+        /// 有界启动观察（1500ms），未启动即 AbortAxis 后报错退出，绝不落入正常停止判定；
+        /// 启动后有界停滞检测（state=1 且位置 2 秒无进展即安全停机报错）；
+        /// 正常停稳仅认 state==0，异常状态（如 -4）即 AbortAxis 报错退出；
+        /// 停稳后校验方向正确且到达目标（允许合理脉冲/位置误差），短动作在首次读数前结束也能正确判定。
+        /// 只有实际位移、方向正确、到达目标且正常停稳才返回，调用方再复核 IO 释放后才可清零。
+        /// </summary>
+        private void WaitAxisStop(ushort axis, float startPos, float target, CancellationToken ct)
         {
-            SleepWithCancel(ct, 300);
+            // 启动稍迟时不能先固定睡：运动尚未开始就会提前返回，调用方会误读现场。先有界确认启动。
+            var startup = Stopwatch.StartNew();
+            bool started = false;
+            while (startup.ElapsedMilliseconds < 1500)
+            {
+                ct.ThrowIfCancellationRequested();
+                short state = ReadAxisState(axis);
+                if (state == 1) { started = true; break; }
+                if (Math.Abs(ReadAxisPos(axis) - startPos) >= 0.01f) { started = true; break; }   // 位置已变化视为已启动
+                SleepWithCancel(ct, 20);
+            }
+            if (!started)
+            {
+                // 从未启动：不能当作已停稳，否则上层会在 IO=0 时误设零
+                NoteDiag("退让未启动 起点=" + startPos.ToString("0.###") + " 目标=" + target.ToString("0.###"));
+                AbortAxis(axis);   // 安全停机，防止迟启动指令在抛错后执行
+                throw new InvalidOperationException(
+                    AxisName(axis) + " 轴退让指令有界观察后仍无启动（起点 " + startPos.ToString("0.###") +
+                    "mm，目标 " + target.ToString("0.###") + "mm），未误判为停稳");
+            }
+            // 启动后等停稳：有界停滞检测
+            float lastPos = ReadAxisPos(axis);
+            var motion = Stopwatch.StartNew();
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
-                if (ReadAxisState(axis) != 1)
+                short state = ReadAxisState(axis);
+                float pos = ReadAxisPos(axis);
+                if (state != 1)
                 {
-                    return;
+                    if (state == 0)
+                    {
+                        break;   // 正常停稳（state==0）
+                    }
+                    // 异常状态（如 -4/-7）：非正常停止
+                    NoteDiag("退让异常停止 state=" + state + " pos=" + pos.ToString("0.###"));
+                    AbortAxis(axis);
+                    throw new InvalidOperationException(
+                        AxisName(axis) + " 轴退让异常停止（state=" + state +
+                        ", pos=" + pos.ToString("0.###") + "），已安全停机");
+                }
+                if (Math.Abs(pos - lastPos) >= 0.005f)
+                {
+                    lastPos = pos;
+                    motion.Restart();
+                }
+                else if (motion.ElapsedMilliseconds >= 2000)
+                {
+                    AbortAxis(axis);
+                    NoteDiag("退让停滞 停轴前 pos=" + pos.ToString("0.###"));
+                    throw new TimeoutException(
+                        AxisName(axis) + " 轴退让停滞（pos=" + pos.ToString("0.###") + "），已安全停机");
                 }
                 SleepWithCancel(ct, 50);
+            }
+            // 停稳后校验：必须有实际位移才算停稳，避免未动误判
+            float moved = Math.Abs(ReadAxisPos(axis) - startPos);
+            if (moved < 0.05f)
+            {
+                NoteDiag("退让无实际位移 moved=" + moved.ToString("0.###") + " 起点=" + startPos.ToString("0.###"));
+                AbortAxis(axis);
+                throw new InvalidOperationException(
+                    AxisName(axis) + " 轴退让实际位移不足（moved=" + moved.ToString("0.###") +
+                    "mm，起点 " + startPos.ToString("0.###") + "mm，目标 " + target.ToString("0.###") +
+                    "mm），未误判为停稳");
+            }
+            // 停稳后校验：方向正确且到达目标才算正常到位
+            float finalPos = ReadAxisPos(axis);
+            float tolerance = Math.Max(0.2f, Math.Abs(target - startPos) * 0.05f);
+            bool correctDir = target >= startPos
+                ? finalPos >= startPos - 0.01f
+                : finalPos <= startPos + 0.01f;
+            if (!correctDir || Math.Abs(finalPos - target) > tolerance)
+            {
+                NoteDiag("退让未到位 pos=" + finalPos.ToString("0.###") + " 起点=" + startPos.ToString("0.###") + " 目标=" + target.ToString("0.###"));
+                AbortAxis(axis);
+                throw new InvalidOperationException(
+                    AxisName(axis) + " 轴退让未到位（pos=" + finalPos.ToString("0.###") +
+                    "mm，起点 " + startPos.ToString("0.###") + "mm，目标 " + target.ToString("0.###") +
+                    "mm，tolerance=" + tolerance.ToString("0.###") + "mm），已安全停机");
             }
         }
 
         /// <summary>
         /// 向负方向安全探测物理负限位。按 maxBudgetMm 分小段推进（每段最多 20mm），
         /// 累计指令行程绝不超过 maxBudgetMm，杜绝盲推超限。
+        /// 每段为一次指令：有界启动观察后仍未启动、运动停滞、本段异常停止或未到目标即停稳，
+        /// 均记录停轴前现场、AbortAxis 安全停机并报错退出，绝不重复下发同一指令；
+        /// 只有本段正常完成（state==0 且到达目标）才进入下一段。
         /// 命中条件：X: IO1==1 或 state==-8；Y: IO4==1 或 state==-8。
         /// 命中后立即 AbortAxis 停稳并返回 true；预算耗尽未命中则 AbortAxis 停机保护并返回 false。
         /// </summary>
@@ -690,7 +819,6 @@ namespace SimLIBS.StageBridge
                 return true;
             }
             float remaining = maxBudgetMm;
-            int zeroMoveStreak = 0;
             while (remaining > 0.01f)
             {
                 ct.ThrowIfCancellationRequested();
@@ -699,81 +827,121 @@ namespace SimLIBS.StageBridge
                 float target = startPos - step;
                 MoveAxis(axis, target, ct);
 
-                // 启动等待：最多 200ms，每 20ms 检查；命中限位立即返回；一旦开始运动进入主轮询
+                // 有界启动观察：同一指令最多观察 STARTUP_WINDOW_MS，期间绝不重复下发。
+                // state==1 或位置开始变化才算启动；命中限位立即返回；
+                // 超时未启动时先 AbortAxis 停机保护，再按动作前捕获的原始现场报错。
+                const int STARTUP_WINDOW_MS = 1500;
                 bool started = false;
+                short errState = 0;    // 动作前原始 state（AbortAxis 之前捕获）
+                short errIo = 0;       // 动作前原始 io
+                float errPos = startPos;
                 var startup = Stopwatch.StartNew();
-                while (startup.ElapsedMilliseconds < 200)
+                while (startup.ElapsedMilliseconds < STARTUP_WINDOW_MS)
                 {
                     ct.ThrowIfCancellationRequested();
                     short state = ReadAxisState(axis);
                     short io = ReadIOBit(ioIndex);
+                    float pos = ReadAxisPos(axis);
                     if (io == 1 || state == -8)
                     {
                         AbortAxis(axis);
                         hitPos = ReadAxisPos(axis);
+                        NoteDiag("命中负限位 pos=" + hitPos.ToString("0.###") + " io=" + io + " state=" + state);
                         return true;
                     }
-                    if (state == 1 || Math.Abs(ReadAxisPos(axis) - startPos) >= 0.01f)
+                    if (state == 1 || Math.Abs(pos - startPos) >= 0.01f)
                     {
                         started = true;
+                        NoteDiag("启动确认 用时 " + startup.ElapsedMilliseconds + "ms state=" + state +
+                            " pos=" + pos.ToString("0.###"));
                         break;
                     }
+                    errState = state; errIo = io; errPos = pos;
                     SleepWithCancel(ct, 20);
                 }
                 if (!started)
                 {
-                    // 200ms 内未启动：计为零位移段
-                    zeroMoveStreak++;
-                    if (zeroMoveStreak >= 3)
-                    {
-                        string name = axis == 0 ? "X" : "Y";
-                        AbortAxis(axis);
-                        hitPos = ReadAxisPos(axis);
-                        throw new InvalidOperationException(
-                            name + " 轴回零探测连续 3 段零位移（state=" + ReadAxisState(axis) +
-                            ", io=" + ReadIOBit(ioIndex) + "），疑似控制卡未响应");
-                    }
-                    remaining -= step;   // 未运动，按指令步长扣减
-                    continue;
+                    // 同一指令有界观察后仍无启动：记录停轴前现场，安全停机报错退出，不重复下发
+                    NoteDiag("启动超时(" + STARTUP_WINDOW_MS + "ms) 停轴前现场 state=" + errState +
+                        " io=" + errIo + " pos=" + errPos.ToString("0.###"));
+                    hitPos = errPos;
+                    AbortAxis(axis);   // 安全停机
+                    throw new InvalidOperationException(
+                        AxisName(axis) + " 轴回零探测指令有界观察后仍无启动（state=" + errState +
+                        ", io=" + errIo + ", pos=" + errPos.ToString("0.###") +
+                        "），已安全停机，未盲目重发");
                 }
 
-                // 主运动轮询
+                // 主运动轮询：有界停滞检测，state 异常或位置无进展即安全停机报错退出
+                float lastPos = ReadAxisPos(axis);
+                var motion = Stopwatch.StartNew();
                 while (true)
                 {
                     ct.ThrowIfCancellationRequested();
                     short state = ReadAxisState(axis);
                     short io = ReadIOBit(ioIndex);
+                    float pos = ReadAxisPos(axis);
                     if (io == 1 || state == -8)
                     {
                         AbortAxis(axis);
                         hitPos = ReadAxisPos(axis);
+                        NoteDiag("命中负限位 pos=" + hitPos.ToString("0.###") + " io=" + io + " state=" + state);
                         return true;
                     }
                     if (state != 1)
                     {
-                        break;   // 本段走完但未触发物理限位
+                        if (state == 0)
+                        {
+                            // 正常停稳：校验是否到达本段目标
+                            float segPos = ReadAxisPos(axis);
+                            float segTol = Math.Max(0.2f, Math.Abs(target - startPos) * 0.05f);
+                            if (Math.Abs(segPos - target) > segTol)
+                            {
+                                NoteDiag("本段未到目标即停稳 pos=" + segPos.ToString("0.###") + " 目标=" + target.ToString("0.#####"));
+                                hitPos = segPos;
+                                AbortAxis(axis);
+                                throw new InvalidOperationException(
+                                    AxisName(axis) + " 轴回零探测本段未到目标即停稳（pos=" + segPos.ToString("0.###") +
+                                    "mm，目标 " + target.ToString("0.###") + "mm），已安全停机");
+                            }
+                            break;   // 本段正常完成
+                        }
+                        // 异常状态（如 -4/-7）：非正常停止
+                        NoteDiag("本段异常停止 state=" + state + " pos=" + pos.ToString("0.###"));
+                        hitPos = pos;
+                        AbortAxis(axis);
+                        throw new InvalidOperationException(
+                            AxisName(axis) + " 轴回零探测本段异常停止（state=" + state +
+                            ", pos=" + pos.ToString("0.###") + "），已安全停机");
+                    }
+                    if (Math.Abs(pos - lastPos) >= 0.005f)
+                    {
+                        lastPos = pos;
+                        motion.Restart();
+                    }
+                    else if (motion.ElapsedMilliseconds >= 2000)
+                    {
+                        // 有界停滞：state 仍为 1 但位置 2 秒无进展，安全停机报错退出
+                        NoteDiag("运动停滞 停轴前现场 state=" + state + " io=" + io + " pos=" + pos.ToString("0.###"));
+                        hitPos = pos;
+                        AbortAxis(axis);
+                        throw new InvalidOperationException(
+                            AxisName(axis) + " 轴回零探测运动停滞（state=" + state +
+                            ", io=" + io + ", pos=" + pos.ToString("0.###") +
+                            "），已安全停机，未盲目重发");
                     }
                     SleepWithCancel(ct, 20);
                 }
+                // 本段正常停稳：校验实际位移，无进展即安全停机报错退出，不重复下发
                 float moved = Math.Abs(ReadAxisPos(axis) - startPos);
                 if (moved < 0.05f)
                 {
-                    zeroMoveStreak++;
-                    if (zeroMoveStreak >= 3)
-                    {
-                        string name = axis == 0 ? "X" : "Y";
-                        AbortAxis(axis);
-                        hitPos = ReadAxisPos(axis);
-                        throw new InvalidOperationException(
-                            name + " 轴回零探测连续 3 段零位移（state=" + ReadAxisState(axis) +
-                            ", io=" + ReadIOBit(ioIndex) + "），疑似控制卡未响应");
-                    }
+                    AbortAxis(axis);
+                    throw new InvalidOperationException(
+                        AxisName(axis) + " 轴回零探测本段无进展（moved=" + moved.ToString("0.###") +
+                        "），已安全停机，未盲目重发");
                 }
-                else
-                {
-                    zeroMoveStreak = 0;
-                    remaining -= moved;
-                }
+                remaining -= moved;   // 正常完成一段后才进入下一段，行程预算不放宽
             }
             AbortAxis(axis);
             hitPos = ReadAxisPos(axis);
@@ -1158,8 +1326,9 @@ namespace SimLIBS.StageBridge
                     CancelAxisLim(0);
                     SleepWithCancel(ct, 500);
                     ZeroAxis(0);
-                    MoveAxis(0, 1, ct);
-                    WaitAxisStop(0, ct);
+                    float escStart = ReadAxisPos(0);
+                    MoveAxis(0, escStart + 1f, ct);
+                    WaitAxisStop(0, escStart, escStart + 1f, ct);
                     setAxisLim(0);
                     ZeroAxis(0);
 
@@ -1172,8 +1341,10 @@ namespace SimLIBS.StageBridge
                         return;
                     }
                     CancelAxisLim(0);
-                    MoveAxis(0, Math.Max(0f, rawXMax - 1f), ct);
-                    WaitAxisStop(0, ct);
+                    float backStart = ReadAxisPos(0);
+                    float backTarget = Math.Max(0f, rawXMax - 1f);
+                    MoveAxis(0, backTarget, ct);
+                    WaitAxisStop(0, backStart, backTarget, ct);
                     setAxisLim(0);
                     xMax = Math.Max(0f, (float)Math.Round(rawXMax - 1.0f, 1));
                 }
@@ -1192,8 +1363,9 @@ namespace SimLIBS.StageBridge
                     CancelAxisLim(1);
                     SleepWithCancel(ct, 500);
                     ZeroAxis(1);
-                    MoveAxis(1, 1, ct);
-                    WaitAxisStop(1, ct);
+                    float escStartY = ReadAxisPos(1);
+                    MoveAxis(1, escStartY + 1f, ct);
+                    WaitAxisStop(1, escStartY, escStartY + 1f, ct);
                     setAxisLim(1);
                     ZeroAxis(1);
 
@@ -1206,8 +1378,10 @@ namespace SimLIBS.StageBridge
                         return;
                     }
                     CancelAxisLim(1);
-                    MoveAxis(1, Math.Max(0f, rawYMax - 1f), ct);
-                    WaitAxisStop(1, ct);
+                    float backStartY = ReadAxisPos(1);
+                    float backTargetY = Math.Max(0f, rawYMax - 1f);
+                    MoveAxis(1, backTargetY, ct);
+                    WaitAxisStop(1, backStartY, backTargetY, ct);
                     setAxisLim(1);
                     yMax = Math.Max(0f, (float)Math.Round(rawYMax - 1.0f, 1));
                 }
@@ -1340,6 +1514,7 @@ namespace SimLIBS.StageBridge
                 { "homing", homing },
                 { "home_completed", homeCompleted },
                 { "home_error", homeError },
+                { "home_diag", _homeDiag },
                 { "calibrating", calibrating },
                 { "calibration_stage", calibrationStage },
                 { "calibration_error", calibrationError },

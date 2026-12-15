@@ -2130,5 +2130,140 @@ class VisaTimeoutRecoveryTests(unittest.TestCase):
         self.assertEqual(len(opened), 2)
 
 
+class PerShotMatchingTests(unittest.TestCase):
+    """逐发匹配：20个光谱子发两帧(各10发,间隔100ms)，能量在1..9与11号到达。
+    第10号缺失，第11号落第2帧第1发。验证首组9发、次帧1发。"""
+
+    def test_first_group_missing_one_shot_not_reported_as_10_of_10(self):
+        """20个光谱子发两帧，能量在1..9与11号到达，第10号缺失。"""
+        # 直接设置子发和能量缓存，验证匹配逻辑
+        base = time.monotonic()
+        # 帧1子发：t=base+0.00..0.09（10ms间隔）
+        sub_shots = []
+        for i in range(10):
+            sub_shots.append((base + i * 0.01, f'f1-s{i+1}', 1, i + 1))
+
+        # 能量读数：1..9号到达(值1..9)，10号缺失
+        # 能量时间戳与对应子发接近
+        energy_buffer = []
+        for i in range(9):
+            energy_buffer.append((base + i * 0.01 + 0.001, float(i + 1), '2026-12-15T08:00:00'))
+
+        energy = em.EnergyMeterManager()
+        energy._pending_sub_shots = list(sub_shots)
+        energy._deferred_buffer = list(energy_buffer)
+        energy._per_shot_matching = True
+        energy._averages_target = 10
+
+        # 匹配帧1的9条能量（帧1第10发缺失）
+        energy._match_buffered_to_sub_shots({'spec_run_id': 'test'})
+
+        status = energy.status()
+        self.assertEqual(status['shot_count'], 9)
+        history = status['history']
+
+        # 首组应为9条（frame_idx=1），第10号缺失
+        frame1_shots = [p for p in history if p.get('spec_frame_index') == 1]
+        frame2_shots = [p for p in history if p.get('spec_frame_index') == 2]
+        self.assertEqual(len(frame1_shots), 9, '首组应为9发，不得报10/10')
+        self.assertEqual(len(frame2_shots), 0, '次帧应无匹配（未调用sync）')
+
+        # 验证原始值逐一对应
+        frame1_values = [p['value'] for p in frame1_shots]
+        self.assertEqual(frame1_values, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
+
+        # 验证匹配依据为时间估算
+        for p in history:
+            self.assertEqual(p.get('match_basis'), 'time_estimate')
+            self.assertIsNotNone(p.get('spec_label'))
+
+    def test_averages_one_each_shot_matched(self):
+        """averages=1：每帧1发，逐发匹配。"""
+        base = time.monotonic()
+        # 5个子发，每帧1发，100ms间隔
+        sub_shots = []
+        for i in range(5):
+            sub_shots.append((base + i * 0.1, f'shot{i}', i + 1, 1))
+        # 5条能量读数，时间戳与子发接近
+        energy_buffer = []
+        for i in range(5):
+            energy_buffer.append((base + i * 0.1 + 0.001, float((i + 1) * 10.0), '2026-12-15T08:00:00'))
+
+        energy = em.EnergyMeterManager()
+        energy._pending_sub_shots = list(sub_shots)
+        energy._deferred_buffer = list(energy_buffer)
+        energy._per_shot_matching = True
+        energy._averages_target = 1
+
+        energy._match_buffered_to_sub_shots({'spec_run_id': 'test'})
+
+        history = energy.status()['history']
+        self.assertEqual(len(history), 5)
+        values = [p['value'] for p in history]
+        self.assertEqual(values, [10.0, 20.0, 30.0, 40.0, 50.0])
+        for i, p in enumerate(history):
+            self.assertEqual(p['spec_frame_index'], i + 1)
+            self.assertEqual(p['spec_sub_shot_index'], 1)
+
+
+class MatchingEdgeCaseTests(unittest.TestCase):
+    def test_per_shot_timeout_skips_zero(self):
+        client = em.MockEnergyMeterClient(pulses=[])
+        orig_request = client.request
+        def timeout_request(cmd, args=None, timeout=None):
+            if cmd == "measure":
+                return {"timeout": True}
+            return orig_request(cmd, args, timeout)
+        client.request = timeout_request
+        energy = em.EnergyMeterManager(client_factory=lambda dll, arch: client)
+        energy._per_shot_matching = True
+        energy._sub_shot_provider = lambda: []
+        energy.start_deferred(clear_history=True)
+        energy.release_deferred_gate()
+        deadline = time.time() + 2
+        while time.time() < deadline and len(energy.history) == 0:
+            time.sleep(0.02)
+        self.assertEqual(len(energy.history), 0)
+        self.assertIsNone(energy._last_no_pulse_time)
+
+    def test_sync_sub_shots_rejects_stale_stop_event(self):
+        import threading
+        n = em.EnergyMeterManager()
+        def stale():
+            n._stop_event.set()
+            n._stop_event = threading.Event()
+            return [(1.0, 1, 1, 1)]
+        n.set_sub_shot_provider(stale)
+        n.sync_sub_shots()
+        self.assertEqual(len(n._pending_sub_shots), 0)
+
+    def test_multi_candidate_rejection_single_spectrum(self):
+        base = time.monotonic()
+        energy = em.EnergyMeterManager()
+        energy._pending_sub_shots = [(base + 1.0, "s1", 1, 1)]
+        energy._deferred_buffer = [
+            (base + 0.990, 1.0, "2026-12-15T08:00:00"),
+            (base + 1.001, 2.0, "2026-12-15T08:00:00"),
+        ]
+        energy._per_shot_matching = True
+        energy._tolerance_map_cache = None
+        energy._match_buffered_to_sub_shots({"spec_run_id": "test"})
+        self.assertEqual(len(energy.history), 0)
+        self.assertEqual(len(energy._deferred_buffer), 2)
+
+    def test_tolerance_not_expanded_after_removal(self):
+        def feed(m, shots, times):
+            m.set_sub_shot_provider(lambda: shots)
+            m._deferred_buffer.extend(
+                (ts, idx + 1, "2026-12-15T08:00:00") for idx, ts in enumerate(times))
+            m.sync_sub_shots({"spec_run_id": "one"})
+        z = em.EnergyMeterManager()
+        feed(z, [(1.0, 1, 1, 1), (1.05, 2, 1, 2)], [1.0, 1.05])
+        feed(z, [(1.1, 3, 2, 1), (1.15, 4, 2, 2)], [1.1])
+        feed(z, [], [1.11])
+        labels = [p["spec_label"] for p in z.history]
+        self.assertEqual(labels, [1, 2, 3])
+
+
 if __name__ == '__main__':
     unittest.main()
