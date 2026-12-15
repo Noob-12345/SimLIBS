@@ -1,7 +1,7 @@
 ﻿import { createApp, nextTick } from 'vue'
 import App from './App.vue'
 
-declare global { interface Window { __SIMLIBS_BOOT__?: { step(node: 'module' | 'mounted' | 'fonts'): void; ready(): void; fail(): void; readonly phase: string; readonly progress: number; startedAt: number } } }
+declare global { interface Window { __SIMLIBS_BOOT__?: { step(node: 'module' | 'mounted' | 'fonts'): void; ready(): void; fail(): void; readonly phase: 'loading' | 'ready' | 'error'; readonly progress: number; startedAt: number } } }
 async function mountWorkbench() {
   try {
     window.__SIMLIBS_BOOT__?.step('module')

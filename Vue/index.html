@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
@@ -8,52 +8,78 @@
     <meta name="description" content="SimLIBS 光谱工作台 · 示意数据" />
     <title>SimLIBS · 光谱工作台</title>
     <style>
-      #app{opacity:0;transition:opacity .18s ease}
-      body[data-boot-ready=true] #app{opacity:1}
-      .startup{position:fixed;inset:0;z-index:100;display:grid;place-items:center;background:var(--bg,#f5f4f1);color:var(--text,#242933);font-family:var(--font-ui,"Microsoft YaHei UI","Microsoft YaHei","Segoe UI",system-ui,sans-serif);text-align:center;transition:opacity .18s ease}
+      :root{--panel:#fff}
+      :root[data-theme=dark]{--panel:#1a202a}
+      #app{opacity:0;transform:translateY(6px);transition:opacity .3s ease,transform .3s cubic-bezier(.22,1,.36,1)}
+      body[data-boot-ready=true] #app{opacity:1;transform:none}
+      .startup{position:fixed;inset:0;z-index:100;display:grid;place-items:center;padding:20px 16px;background:var(--bg,#f5f4f1);color:var(--text,#242933);font-family:var(--font-ui,"Microsoft YaHei UI","Microsoft YaHei","Segoe UI",system-ui,sans-serif);text-align:center;transition:opacity .24s cubic-bezier(.22,1,.36,1),transform .24s cubic-bezier(.22,1,.36,1)}
       :root[data-theme=dark] .startup{background:var(--bg,#11151c);color:var(--text,#e8edf4)}
-      .startup strong{display:block;font-size:24px;font-weight:600}
-      .startup-visual{position:relative;width:180px;height:180px;margin:22px auto 16px;color:var(--accent,#e5a327)}
+      .startup strong{display:block;font-size:26px;font-weight:700;letter-spacing:.04em}
+      .startup-visual{position:relative;width:180px;height:180px;margin:18px auto 14px;color:var(--accent,#e5a327)}
+      .startup-glow{position:absolute;inset:-36px;border-radius:50%;pointer-events:none;background:radial-gradient(circle at 50% 50%,color-mix(in srgb,var(--accent) 13%,transparent) 0%,color-mix(in srgb,var(--accent) 6%,transparent) 46%,transparent 72%)}
+      :root[data-theme=dark] .startup-glow{background:radial-gradient(circle at 50% 50%,color-mix(in srgb,var(--accent) 20%,transparent) 0%,color-mix(in srgb,var(--accent) 9%,transparent) 46%,transparent 74%)}
       .startup-ring{position:absolute;inset:0;width:180px;height:180px;transform:rotate(-90deg)}
-      .startup-ring circle{stroke-width:4.5;stroke-linecap:round;transition:stroke-dashoffset .18s ease}
+      .startup-ring circle{fill:none}
+      .startup-ring-track{stroke:color-mix(in srgb,currentColor 15%,transparent);stroke-width:4.5}
+      :root[data-theme=dark] .startup-ring-track{stroke:color-mix(in srgb,currentColor 18%,transparent)}
+      .startup-ring-ticks{stroke:color-mix(in srgb,currentColor 10%,transparent);stroke-width:2;stroke-linecap:round;stroke-dasharray:1 5.9}
+      #startup-ring{stroke-width:4.5;stroke-linecap:round;transition:stroke-dashoffset .28s cubic-bezier(.22,1,.36,1),stroke-width .26s ease}
+      .startup[data-phase=ready] #startup-ring{stroke-width:5.2}
+      .startup[data-phase=error] #startup-ring{transition:none}
       .startup-spectrum{position:absolute;left:16px;top:63px;width:148px;height:54px;overflow:visible}
-      .startup-spectrum path{stroke-width:3.2;stroke-linecap:round;stroke-linejoin:round;transform-origin:50% 40px;animation:rgb-spectrum-bounce 2.1s cubic-bezier(.34,1.4,.64,1) infinite}
+      .startup-baseline{stroke:color-mix(in srgb,currentColor 16%,transparent);stroke-width:1;stroke-linecap:round;stroke-dasharray:3 4}
+      .startup-spectrum path{stroke-width:3.2;stroke-linecap:round;stroke-linejoin:round;fill:none;transform-origin:50% 40px;animation:rgb-spectrum-breathe 2.4s cubic-bezier(.33,1,.6,1) infinite}
       .startup-spectrum .spectrum-r{color:#e53935;stroke:currentColor;animation-delay:0s}
-      .startup-spectrum .spectrum-g{color:#16a34a;stroke:currentColor;animation-delay:.7s}
-      .startup-spectrum .spectrum-b{color:#2563eb;stroke:currentColor;animation-delay:1.4s}
+      .startup-spectrum .spectrum-g{color:#16a34a;stroke:currentColor;animation-delay:.8s}
+      .startup-spectrum .spectrum-b{color:#2563eb;stroke:currentColor;animation-delay:1.6s}
       :root[data-theme=dark] .startup-spectrum .spectrum-r{color:#ff5353}
       :root[data-theme=dark] .startup-spectrum .spectrum-g{color:#22c55e}
       :root[data-theme=dark] .startup-spectrum .spectrum-b{color:#38bdf8}
       .startup p{font-size:13px;margin:0;color:var(--muted,#717680)}
-      .startup .startup-greeting{margin:12px 0 0;font-size:14px;font-weight:500;color:inherit}
+      .startup .startup-greeting{margin:10px 0 0;font-size:14px;font-weight:500;color:inherit}
       .startup button{margin-top:18px;min-height:36px;padding:7px 16px;border:1px solid var(--border,#ddd);border-radius:7px;background:var(--panel,#fff);color:inherit;font:inherit;cursor:pointer}
       .startup [hidden]{display:none!important}
-      .startup[data-phase=leaving]{opacity:0}
-      .startup[data-phase=error] .startup-spectrum path{animation:none;transform:none;opacity:.7;filter:none}
+      .startup[data-phase=leaving]{opacity:0;transform:scale(.985)}
+      .startup[data-phase=ready] .startup-spectrum path{animation:none;transform:translateY(0) scaleY(1);opacity:1;transition:transform .45s cubic-bezier(.22,1,.36,1),opacity .45s ease}
+      .startup[data-phase=error] .startup-spectrum path{animation:none;transform:none;opacity:.85}
       .startup[data-phase=error] .startup-ring circle{transition:none}
-      @keyframes rgb-spectrum-bounce{0%,100%{transform:translateY(0) scaleY(1);opacity:.32;filter:none}30%{transform:translateY(-6px) scaleY(1.12);opacity:1;filter:drop-shadow(0 0 5px currentColor)}60%{transform:translateY(0) scaleY(1);opacity:.32;filter:none}}
-      @media(prefers-reduced-motion:reduce){.startup,.startup-spectrum path,.startup-ring circle,#app{animation:none!important;transition:none!important}.startup-spectrum path{transform:none!important;opacity:.85!important;filter:none!important}}
+      @keyframes rgb-spectrum-breathe{0%,100%{transform:translateY(0) scaleY(1);opacity:.34}32%{transform:translateY(-5px) scaleY(1.1);opacity:1}64%{transform:translateY(0) scaleY(1);opacity:.34}}
+      @media(prefers-reduced-motion:reduce){.startup,.startup-spectrum path,.startup-ring circle,#app{animation:none!important;transition:none!important}.startup-spectrum path{transform:none!important;opacity:.85!important;filter:none!important}.startup[data-phase=leaving]{transition-delay:0ms}}
       :root[data-reduced-motion=true] .startup,:root[data-reduced-motion=true] .startup-spectrum path,:root[data-reduced-motion=true] .startup-ring circle,:root[data-reduced-motion=true] #app{animation:none!important;transition:none!important}
       :root[data-reduced-motion=true] .startup-spectrum path{transform:none!important;opacity:.85!important;filter:none!important}
+      @media(max-height:560px){.startup{padding:12px}.startup-visual{margin:12px auto 10px}.startup strong{font-size:22px}.startup .startup-greeting{margin:8px 0 0}.startup button{margin-top:12px}}
     </style>
+    <script>
+      (() => {
+        const palettes = { amber: { color: '#e5a327', dark: '#efbb58', text: '#94600d' }, ocean: { color: '#73b1e4', dark: '#83bff0', text: '#326a96' }, violet: { color: '#ac92da', dark: '#bda1ee', text: '#7250a0' }, forest: { color: '#80b9a1', dark: '#85c9ac', text: '#386b55' }, rose: { color: '#da92a0', dark: '#eea6b4', text: '#965367' } };
+        let mode = 'light', palette = 'amber', reducedMotion = false;
+        try { const p = JSON.parse(localStorage.getItem('simlibs-vue-preferences-v1') || '{}'); if (p.mode === 'light' || p.mode === 'dark' || p.mode === 'system') mode = p.mode; if (palettes[p.palette]) palette = p.palette; reducedMotion = p.reducedMotion === true; } catch {}
+        const root = document.documentElement, dark = mode === 'dark' || mode === 'system' && matchMedia('(prefers-color-scheme: dark)').matches, spec = palettes[palette];
+        root.dataset.theme = dark ? 'dark' : 'light'; root.dataset.reducedMotion = String(reducedMotion);
+        root.style.setProperty('--accent', spec.color); root.style.setProperty('--accent-text', dark ? spec.dark : spec.text);
+        root.style.setProperty('--accent-soft', 'color-mix(in srgb, ' + spec.color + ' ' + (dark ? '12%' : '11%') + ', var(--panel))');
+      })();
+    </script>
   </head>
   <body>
-    <div id="startup" class="startup" data-phase="loading" role="status" aria-live="polite"><div><strong>SimLIBS</strong><p id="startup-greeting" class="startup-greeting">夜深人静了，早点休息。</p><div id="startup-progress" class="startup-visual" role="progressbar" aria-label="界面初始化节点进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><svg class="startup-ring" viewBox="0 0 200 200" fill="none" aria-hidden="true"><circle id="startup-ring" cx="100" cy="100" r="86" pathLength="100" stroke="currentColor" stroke-width="4.5" stroke-linecap="round" stroke-dasharray="100" stroke-dashoffset="100" style="visibility:hidden" /></svg><svg class="startup-spectrum" viewBox="0 -14 180 70" fill="none" aria-hidden="true"><path class="spectrum-r" d="M4 40h20l7-16 8 22 12-32 11 26h22l8-14 8 14h24l7-22 8 22h21" /><path class="spectrum-g" d="M4 40h16l8-24 9 24 10-18 10 18h26l9-34 11 34h20l8-16 8 16h21" /><path class="spectrum-b" d="M4 40h24l9-28 10 28 8-12 8 12h20l7-20 7 20h22l9-36 10 36h22" /></svg></div><p id="startup-message">正在准备工作台</p><button id="startup-retry" type="button" hidden>重新载入</button></div></div>
+    <div id="startup" class="startup" data-phase="loading" role="status" aria-live="polite"><div><strong>SimLIBS</strong><p id="startup-greeting" class="startup-greeting">夜深人静了，早点休息。</p><div id="startup-progress" class="startup-visual" role="progressbar" aria-label="界面初始化节点进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span class="startup-glow" aria-hidden="true"></span><svg class="startup-ring" viewBox="0 0 200 200" fill="none" aria-hidden="true"><circle class="startup-ring-track" cx="100" cy="100" r="86" /><circle class="startup-ring-ticks" cx="100" cy="100" r="76" /><circle id="startup-ring" cx="100" cy="100" r="86" pathLength="100" stroke="currentColor" stroke-width="4.5" stroke-linecap="round" stroke-dasharray="100" stroke-dashoffset="100" style="visibility:hidden" /></svg><svg class="startup-spectrum" viewBox="0 -14 180 70" fill="none" aria-hidden="true"><line class="startup-baseline" x1="8" y1="40" x2="172" y2="40" /><path class="spectrum-r" d="M4 40 C4.5 40.0 6.0 40.0 7 40 C8.0 40.0 9.0 40.0 10 39.99 C11.0 40.0 12.0 40.0 13 39.93 C14.0 39.9 15.0 39.9 16 39.52 C17.0 39.2 18.0 38.9 19 37.8 C20.0 36.7 21.0 35.2 22 32.96 C23.0 30.7 24.0 27.2 25 24.39 C26.0 21.6 27.0 17.7 28 16.04 C29.0 14.4 30.0 13.7 31 14.53 C32.0 15.4 33.0 18.6 34 21.24 C35.0 23.9 36.0 27.9 37 30.44 C38.0 33.0 39.0 35.2 40 36.62 C41.0 38.1 42.0 38.6 43 39.17 C44.0 39.7 45.0 39.7 46 39.86 C47.0 40.0 48.0 40.0 49 39.98 C50.0 40.0 51.0 40.0 52 39.93 C53.0 39.8 54.0 39.9 55 39.48 C56.0 39.1 57.0 38.6 58 37.46 C59.0 36.3 60.0 34.3 61 32.51 C62.0 30.7 63.0 27.8 64 26.58 C65.0 25.4 66.0 24.8 67 25.41 C68.0 26.0 69.0 28.6 70 30.38 C71.0 32.2 72.0 34.7 73 36.15 C74.0 37.6 75.0 38.5 76 39.07 C77.0 39.7 78.0 39.7 79 39.86 C80.0 40.0 81.0 40.0 82 39.95 C83.0 39.9 84.0 40.0 85 39.7 C86.0 39.4 87.0 39.3 88 38.41 C89.0 37.5 90.0 36.4 91 34.26 C92.0 32.1 93.0 28.8 94 25.61 C95.0 22.4 96.0 17.6 97 15.03 C98.0 12.4 99.0 10.0 100 10 C101.0 10.0 102.0 12.4 103 15.03 C104.0 17.6 105.0 22.4 106 25.61 C107.0 28.8 108.0 32.1 109 34.26 C110.0 36.4 111.0 37.5 112 38.41 C113.0 39.3 114.0 39.4 115 39.7 C116.0 40.0 117.0 39.9 118 39.94 C119.0 40.0 120.0 40.0 121 39.83 C122.0 39.7 123.0 39.6 124 38.88 C125.0 38.1 126.0 37.1 127 35.39 C128.0 33.7 129.0 30.6 130 28.46 C131.0 26.3 132.0 23.3 133 22.49 C134.0 21.7 135.0 22.5 136 23.89 C137.0 25.3 138.0 28.8 139 31.01 C140.0 33.2 141.0 35.6 142 36.96 C143.0 38.4 144.0 38.9 145 39.36 C146.0 39.8 147.0 39.9 148 39.7 C149.0 39.5 150.0 39.3 151 38.3 C152.0 37.3 153.0 35.3 154 33.67 C155.0 32.0 156.0 29.1 157 28.47 C158.0 27.8 159.0 28.6 160 29.77 C161.0 31.0 162.0 34.0 163 35.59 C164.0 37.1 165.0 38.4 166 39.07 C167.0 39.8 168.0 39.8 169 39.91 C170.0 40.1 171.0 40.0 172 40 C173.0 40.0 174.5 40.0 175 40" /><path class="spectrum-g" d="M4 40 C4.5 40.0 6.0 40.0 7 40 C8.0 40.0 9.0 40.0 10 40 C11.0 40.0 12.0 40.0 13 40 C14.0 40.0 15.0 40.0 16 40 C17.0 40.0 18.0 40.0 19 40 C20.0 40.0 21.0 40.0 22 40 C23.0 40.0 24.0 40.0 25 40 C26.0 40.0 27.0 40.0 28 39.99 C29.0 40.0 30.0 40.0 31 39.85 C32.0 39.7 33.0 39.7 34 39.01 C35.0 38.4 36.0 37.4 37 35.9 C38.0 34.4 39.0 31.6 40 29.74 C41.0 27.8 42.0 25.1 43 24.44 C44.0 23.8 45.0 24.4 46 25.68 C47.0 26.9 48.0 30.1 49 32.01 C50.0 33.9 51.0 36.1 52 37.29 C53.0 38.5 54.0 39.0 55 39.43 C56.0 39.8 57.0 39.8 58 39.78 C59.0 39.7 60.0 39.7 61 39.1 C62.0 38.5 63.0 37.9 64 36.36 C65.0 34.8 66.0 32.5 67 29.7 C68.0 26.9 69.0 22.7 70 19.8 C71.0 16.9 72.0 13.5 73 12.57 C74.0 11.6 75.0 12.4 76 14.19 C77.0 16.0 78.0 20.2 79 23.19 C80.0 26.2 81.0 30.0 82 32.42 C83.0 34.8 84.0 36.5 85 37.63 C86.0 38.8 87.0 39.1 88 39.49 C89.0 39.9 90.0 39.9 91 39.92 C92.0 40.0 93.0 40.0 94 39.9 C95.0 39.8 96.0 39.8 97 39.24 C98.0 38.6 99.0 38.0 100 36.28 C101.0 34.6 102.0 31.7 103 29.01 C104.0 26.3 105.0 22.0 106 20.31 C107.0 18.6 108.0 17.7 109 18.6 C110.0 19.5 111.0 23.3 112 25.89 C113.0 28.5 114.0 32.2 115 34.36 C116.0 36.5 117.0 37.7 118 38.63 C119.0 39.5 120.0 39.6 121 39.8 C122.0 40.0 123.0 40.0 124 39.97 C125.0 40.0 126.0 40.0 127 39.83 C128.0 39.6 129.0 39.6 130 38.88 C131.0 38.1 132.0 37.1 133 35.39 C134.0 33.7 135.0 30.6 136 28.46 C137.0 26.3 138.0 23.3 139 22.49 C140.0 21.7 141.0 22.5 142 23.89 C143.0 25.3 144.0 28.8 145 31.01 C146.0 33.2 147.0 35.6 148 36.96 C149.0 38.4 150.0 38.9 151 39.36 C152.0 39.8 153.0 39.9 154 39.72 C155.0 39.6 156.0 39.4 157 38.44 C158.0 37.5 159.0 35.7 160 34.2 C161.0 32.7 162.0 30.0 163 29.43 C164.0 28.8 165.0 29.5 166 30.63 C167.0 31.7 168.0 34.5 169 35.95 C170.0 37.4 171.0 38.5 172 39.15 C173.0 39.8 174.5 39.8 175 39.91" /><path class="spectrum-b" d="M4 40 C4.5 40.0 6.0 40.0 7 40 C8.0 40.0 9.0 40.0 10 40 C11.0 40.0 12.0 40.0 13 40 C14.0 40.0 15.0 40.0 16 40 C17.0 40.0 18.0 40.0 19 40 C20.0 40.0 21.0 40.0 22 40 C23.0 40.0 24.0 40.0 25 40 C26.0 40.0 27.0 40.0 28 40 C29.0 40.0 30.0 40.0 31 40 C32.0 40.0 33.0 40.0 34 40 C35.0 40.0 36.0 40.0 37 40 C38.0 40.0 39.0 40.0 40 39.99 C41.0 40.0 42.0 40.0 43 39.89 C44.0 39.8 45.0 39.7 46 39.25 C47.0 38.8 48.0 38.1 49 36.92 C50.0 35.8 51.0 33.7 52 32.31 C53.0 30.9 54.0 28.8 55 28.33 C56.0 27.8 57.0 28.3 58 29.26 C59.0 30.2 60.0 32.6 61 34 C62.0 35.4 63.0 37.0 64 37.94 C65.0 38.8 66.0 39.2 67 39.34 C68.0 39.5 69.0 39.3 70 38.68 C71.0 38.0 72.0 37.1 73 35.4 C74.0 33.7 75.0 31.1 76 28.49 C77.0 25.9 78.0 22.1 79 20.03 C80.0 17.9 81.0 16.0 82 16 C83.0 16.0 84.0 17.9 85 20.03 C86.0 22.1 87.0 25.9 88 28.49 C89.0 31.1 90.0 33.7 91 35.4 C92.0 37.1 93.0 38.0 94 38.73 C95.0 39.5 96.0 39.6 97 39.74 C98.0 39.9 99.0 39.9 100 39.83 C101.0 39.7 102.0 39.7 103 39.17 C104.0 38.6 105.0 38.1 106 36.62 C107.0 35.2 108.0 33.0 109 30.44 C110.0 27.9 111.0 23.9 112 21.24 C113.0 18.6 114.0 15.4 115 14.53 C116.0 13.7 117.0 14.4 118 16.04 C119.0 17.7 120.0 21.6 121 24.39 C122.0 27.2 123.0 30.7 124 32.96 C125.0 35.2 126.0 36.7 127 37.8 C128.0 38.9 129.0 39.2 130 39.51 C131.0 39.8 132.0 39.9 133 39.78 C134.0 39.7 135.0 39.6 136 39 C137.0 38.4 138.0 37.4 139 35.9 C140.0 34.4 141.0 31.7 142 29.73 C143.0 27.8 144.0 25.1 145 24.31 C146.0 23.5 147.0 24.1 148 24.81 C149.0 25.5 150.0 27.8 151 28.42 C152.0 29.0 153.0 28.8 154 28.32 C155.0 27.9 156.0 26.0 157 25.83 C158.0 25.7 159.0 26.2 160 27.4 C161.0 28.6 162.0 31.3 163 33 C164.0 34.7 165.0 36.5 166 37.63 C167.0 38.7 168.0 39.1 169 39.51 C170.0 39.9 171.0 39.9 172 39.94 C173.0 40.0 174.5 40.0 175 40" /></svg></div><p id="startup-message">正在载入模块…</p><button id="startup-retry" type="button" hidden>重新载入</button></div></div>
     <div id="app" inert aria-hidden="true" aria-busy="true"></div>
     <script>
       (() => {
-        const hour=new Date().getHours();document.getElementById('startup-greeting').textContent=hour>=6&&hour<11?'早上好，开启新的一天。':hour>=11&&hour<14?'午安，记得适时休息。':hour>=14&&hour<18?'下午好，愿今天进展顺利。':'夜深人静了，早点休息。';
-        const root=document.documentElement, splash=document.getElementById('startup'), app=document.getElementById('app'), message=document.getElementById('startup-message'), retry=document.getElementById('startup-retry');
-        try { const p=JSON.parse(localStorage.getItem('simlibs-vue-preferences-v1')||'{}'); root.dataset.theme=p.mode==='dark'||p.mode==='system'&&matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';root.dataset.reducedMotion=String(p.reducedMotion===true); } catch {}
-        let phase='loading',initialized=false,finishTimer,fadeTimer;const startedAt=performance.now();
-        const progressbar=document.getElementById('startup-progress'),ring=document.getElementById('startup-ring'),nodes=['module','mounted','fonts'];let completed=0,progress=0;
-        const renderProgress=value=>{progress=value;progressbar.setAttribute('aria-valuenow',String(value));ring.style.visibility=value?'visible':'hidden';ring.style.strokeDashoffset=String(100-value);};
-        const step=node=>{if(phase!=='loading'||initialized||completed>=nodes.length||nodes[completed]!==node)return;completed++;renderProgress(completed*25);};
-        const fail=()=>{if(phase!=='loading')return;phase='error';clearTimeout(watchdog);clearTimeout(finishTimer);clearTimeout(fadeTimer);splash.dataset.phase='error';message.textContent='界面未能载入，请重新载入。';retry.hidden=false;};
-        const watchdog=setTimeout(fail,8000);
-        const ready=()=>{if(initialized||phase!=='loading'||completed!==nodes.length)return;initialized=true;phase='ready';renderProgress(100);clearTimeout(watchdog);const reduced=root.dataset.reducedMotion==='true'||matchMedia('(prefers-reduced-motion: reduce)').matches;const remaining=Math.max(0,(reduced?140:900)-(performance.now()-startedAt))+1000;finishTimer=setTimeout(()=>{if(phase!=='ready')return;splash.dataset.phase='leaving';document.body.dataset.bootReady='true';fadeTimer=setTimeout(()=>{app.removeAttribute('inert');app.removeAttribute('aria-hidden');app.setAttribute('aria-busy','false');splash.remove();},reduced?0:180);},remaining);};
-        retry.addEventListener('click',()=>location.reload());window.addEventListener('error',fail);window.addEventListener('unhandledrejection',fail);
-        window.__SIMLIBS_BOOT__={step,ready,fail,get phase(){return phase;},get progress(){return progress;},startedAt};
+        const hour = new Date().getHours();
+        document.getElementById('startup-greeting').textContent = hour >= 6 && hour < 11 ? '早上好，开启新的一天。' : hour >= 11 && hour < 14 ? '午安，记得适时休息。' : hour >= 14 && hour < 18 ? '下午好，愿今天进展顺利。' : '夜深人静了，早点休息。';
+        const root = document.documentElement, splash = document.getElementById('startup'), app = document.getElementById('app'), message = document.getElementById('startup-message'), retry = document.getElementById('startup-retry');
+        let phase = 'loading', initialized = false, finishTimer, fadeTimer; const startedAt = performance.now();
+        const progressbar = document.getElementById('startup-progress'), ring = document.getElementById('startup-ring'), nodes = ['module', 'mounted', 'fonts']; let completed = 0, progress = 0;
+        const messages = { module: '正在挂载界面…', mounted: '正在加载字体…', fonts: '正在完成渲染…' };
+        message.textContent = '正在载入模块…';
+        const renderProgress = value => { progress = value; progressbar.setAttribute('aria-valuenow', String(value)); ring.style.visibility = value ? 'visible' : 'hidden'; ring.style.strokeDashoffset = String(100 - value); };
+        const step = node => { if (phase !== 'loading' || initialized || completed >= nodes.length || nodes[completed] !== node) return; completed++; renderProgress(completed * 25); if (messages[node]) message.textContent = messages[node]; };
+        const fail = () => { if (phase !== 'loading') return; phase = 'error'; clearTimeout(watchdog); clearTimeout(finishTimer); clearTimeout(fadeTimer); splash.dataset.phase = 'error'; message.textContent = '界面未能载入，请重新载入。'; retry.hidden = false; };
+        const watchdog = setTimeout(fail, 8000);
+        const ready = () => { if (initialized || phase !== 'loading' || completed !== nodes.length) return; initialized = true; phase = 'ready'; splash.dataset.phase = 'ready'; renderProgress(100); message.textContent = '准备就绪'; clearTimeout(watchdog); const reduced = root.dataset.reducedMotion === 'true' || matchMedia('(prefers-reduced-motion: reduce)').matches; const hold = reduced ? Math.max(0, 80 - (performance.now() - startedAt)) + 60 : Math.max(0, 420 - (performance.now() - startedAt)) + 220; finishTimer = setTimeout(() => { if (phase !== 'ready') return; splash.dataset.phase = 'leaving'; document.body.dataset.bootReady = 'true'; fadeTimer = setTimeout(() => { app.removeAttribute('inert'); app.removeAttribute('aria-hidden'); app.setAttribute('aria-busy', 'false'); splash.remove(); }, reduced ? 0 : 240); }, hold); };
+        retry.addEventListener('click', () => location.reload()); window.addEventListener('error', fail); window.addEventListener('unhandledrejection', fail);
+        window.__SIMLIBS_BOOT__ = { step, ready, fail, get phase() { return phase; }, get progress() { return progress; }, startedAt };
       })();
     </script>
     <script type="module" src="/src/main.ts"></script>
