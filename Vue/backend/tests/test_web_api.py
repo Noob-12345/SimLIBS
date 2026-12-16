@@ -121,5 +121,16 @@ class WebAPITests(unittest.TestCase):
         self.assertEqual(backend._jobs['job']['status'],'cancelled')
         self.assertTrue(queue.closed);self.assertTrue(persist.called)
 
+
+    def test_conversion_request_output_dir_whitelist(self):
+        req=backend_api.ConversionRequest.from_api({'documents':['a'*32],'target':'csv','output_dir':'C:/out'})
+        self.assertEqual((req.output_dir,req.output_dirs),('C:/out',None))
+        req=backend_api.ConversionRequest.from_api({'documents':['a'*32],'target':'csv','merge':True,'output_dir':'C:/out'})
+        self.assertEqual((req.merge,req.output_dir),(True,'C:/out'))
+        req=backend_api.ConversionRequest.from_api({'documents':['a'*32],'target':'csv','output_dirs':{'a'*32:'D:/x'}})
+        self.assertEqual(req.output_dirs,{'a'*32:'D:/x'})
+        for body in ({'documents':['a'*32],'target':'csv','output_dir':'relative'},{'documents':['a'*32],'target':'csv','output_dir':'a\x00b'},{'documents':['a'*32],'target':'csv','output_dirs':{'b'*32:'D:/x'}},{'documents':['a'*32],'target':'csv','merge':True,'output_dirs':{'a'*32:'D:/x'}},{'documents':['a'*32],'target':'csv','output_dir':'D:/x','output_dirs':{'a'*32:'D:/y'}}):
+            with self.assertRaises(backend_api.ApiError):backend_api.ConversionRequest.from_api(body)
+
 if __name__=='__main__':unittest.main()
 

@@ -98,6 +98,35 @@ class ConversionTests(unittest.TestCase):
             self.assertEqual(m['status'],'cancelled');self.assertEqual(len(m['files']),1);self.assertEqual(m['files'][0]['status'],'cancelled')
             self.assertEqual(m['files'][0]['error'],'用户取消，未执行')
 
+    def test_per_source_outputs_and_manifest_dirs(self):
+        a=source(name='a.csv');b=source(raw=b'wave,c\n400,5\n401,6\n',name='b.csv',options={'start':2,'x':0,'y':[1],'unit':'nm'})
+        with tempfile.TemporaryDirectory() as temp:
+            dir_a=Path(temp)/'a';dir_b=Path(temp)/'b'
+            manifest=execute_conversion([a,b],'csv',Path(temp)/'ignored',lambda *a,**k:None,lambda:False,manifest_output=Path(temp)/'manifest',per_source_outputs=[str(dir_a),str(dir_b)])
+            m=json.loads(Path(manifest).read_text(encoding='utf-8'))
+            self.assertEqual(m['output_dirs'],[str(dir_a.resolve()),str(dir_b.resolve())])
+            self.assertEqual(m['output_dir'],f'{dir_a.resolve()} 等 2 个目录')
+            self.assertEqual([p.name for p in dir_a.iterdir()],['01-a.csv'])
+            self.assertEqual([p.name for p in dir_b.iterdir()],['02-b.csv'])
+            self.assertEqual(m['files'][0]['output_dir'],str(dir_a.resolve()))
+            self.assertEqual(m['files'][1]['output_dir'],str(dir_b.resolve()))
+            self.assertEqual(Path(manifest).parent,Path(temp)/'manifest')
+        with tempfile.TemporaryDirectory() as temp:
+            manifest=execute_conversion([a],'csv',Path(temp)/'out',lambda *a,**k:None,lambda:False,manifest_output=Path(temp)/'manifest')
+            m=json.loads(Path(manifest).read_text(encoding='utf-8'))
+            self.assertEqual(m['output_dirs'],[str((Path(temp)/'out').resolve())])
+            self.assertEqual(m['output_dir'],str((Path(temp)/'out').resolve()))
+        with tempfile.TemporaryDirectory() as temp:
+            out=Path(temp)/'merged'
+            manifest=execute_conversion([a,b],'csv',out,lambda *a,**k:None,lambda:False,manifest_output=Path(temp)/'manifest',merge=True)
+            m=json.loads(Path(manifest).read_text(encoding='utf-8'))
+            self.assertEqual(m['output_dir'],str(out.resolve()))
+            self.assertEqual(m['output_dirs'],[str(out.resolve())])
+            self.assertTrue(list(out.glob('*-merged.csv')))
+        with self.assertRaises(ValueError):execute_conversion([a,b],'csv',Path(tempfile.mkdtemp()),lambda *a,**k:None,lambda:False,per_source_outputs=[str(Path(tempfile.mkdtemp()))])
+        with self.assertRaises(ValueError):execute_conversion([a,b],'csv',Path(tempfile.mkdtemp()),lambda *a,**k:None,lambda:False,per_source_outputs=['relative/dir'])
+        with self.assertRaises(ValueError):execute_conversion([a,b],'csv',Path(tempfile.mkdtemp()),lambda *a,**k:None,lambda:False,manifest_output=Path(temp)/'m',merge=True,per_source_outputs=[str(Path(tempfile.mkdtemp()))])
+
     def test_binary_original_profiles_roundtrip_and_unsupported_fail(self):
         from simlibs_ui.spectrum_sif import decode
         if not REF.exists():self.skipTest('public fixtures unavailable')

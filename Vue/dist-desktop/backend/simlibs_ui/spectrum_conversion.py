@@ -247,15 +247,37 @@ def convert_merge(sources, target, output):
                 nodes=details['nodes'],curves=len(columns),unit=unit,writer_profile=profile,status='completed')
 
 
-def execute_conversion(sources, target, output, emit, cancelled, manifest_output=None, merge=False):
+def _validate_output_dir(value, name='输出目录'):
+    if not isinstance(value, str) or not value.strip(): raise ValueError(f'{name}须为非空字符串')
+    if any(ord(ch) < 32 for ch in value): raise ValueError(f'{name}不得包含控制字符或 NUL')
+    if not Path(value).is_absolute(): raise ValueError(f'{name}须为绝对路径')
+    return value
+
+
+def execute_conversion(sources, target, output, emit, cancelled, manifest_output=None, merge=False, per_source_outputs=None):
     """One immutable manifest per job; publish each file and partial state. User output never receives JSON sidecars."""
     from .storage import write_json
     target_format(target)
     if not isinstance(sources, list) or not 1 <= len(sources) <= MAX_FILES: raise ValueError('转换需选择1 到 100 个文件')
+    if merge and per_source_outputs is not None: raise ValueError('merge 模式不能使用 per_source_outputs')
     output = Path(output).resolve(); output.mkdir(parents=True, exist_ok=True)
     manifest_root = Path(manifest_output).resolve() if manifest_output is not None else output
     manifest_root.mkdir(parents=True, exist_ok=True)
-    manifest = dict(kind='conversion',target=target,output_dir=str(output),requested=1 if merge else len(sources),merge=bool(merge),files=[],status='running')
+    if merge:
+        output_dirs = [str(output)]
+    elif per_source_outputs is not None:
+        if not isinstance(per_source_outputs, list) or len(per_source_outputs) != len(sources):
+            raise ValueError('逐文件输出目录须与 sources 等长')
+        output_dirs = []
+        for item in per_source_outputs:
+            _validate_output_dir(item)
+            directory = Path(item).resolve(); directory.mkdir(parents=True, exist_ok=True)
+            output_dirs.append(str(directory))
+    else:
+        output_dirs = [str(output)] * len(sources)
+    manifest = dict(kind='conversion',target=target,requested=1 if merge else len(sources),merge=bool(merge),files=[],status='running')
+    manifest['output_dirs'] = list(dict.fromkeys(output_dirs))
+    manifest['output_dir'] = manifest['output_dirs'][0] if len(manifest['output_dirs']) == 1 else f"{manifest['output_dirs'][0]} 等 {len(manifest['output_dirs'])} 个目录"
     path = manifest_root / 'manifest.json'; write_json(path, manifest)
     if merge:
         emit('progress',current=0,total=1,current_file=f'合并 {len(sources)} 个文件',completed=0,failed=0,message=f'合并转化 1/1 · {len(sources)} 个文件 → {target.upper()}')
@@ -264,14 +286,16 @@ def execute_conversion(sources, target, output, emit, cancelled, manifest_output
         else:
             try: result = convert_merge(sources, target, output)
             except Exception as error: result = dict(input_name=','.join(s['name'] for s in sources),status='failed',error=str(error),target=target,merge=True)
+        result['output_dir'] = output_dirs[0]
         manifest['files'].append(result); write_json(path, manifest)
         emit('progress',current=1,total=1,current_file=result.get('input_name',''),completed=sum(f.get('status') == 'completed' for f in manifest['files']),failed=sum(f.get('status') == 'failed' for f in manifest['files']),message=f"{result.get('input_name','')}：{result['status']}")
     else:
         for index, source in enumerate(sources, 1):
             if cancelled(): break
             emit('progress',current=index-1,total=len(sources),current_file=source['name'],completed=sum(f.get('status') == 'completed' for f in manifest['files']),failed=sum(f.get('status') == 'failed' for f in manifest['files']),message=f'文件转化 {index}/{len(sources)} · {source["name"]} → {target.upper()}')
-            try: result = convert_one(source, target, output, index)
+            try: result = convert_one(source, target, output_dirs[index-1], index)
             except Exception as error: result = dict(input_name=source['name'],input_sha256=source['sha256'],status='failed',error=str(error),target=target)
+            result['output_dir'] = output_dirs[index-1]
             manifest['files'].append(result); write_json(path, manifest)
             emit('progress',current=index,total=len(sources),current_file=source['name'],completed=sum(f.get('status') == 'completed' for f in manifest['files']),failed=sum(f.get('status') == 'failed' for f in manifest['files']),message=f'{source["name"]}：{result["status"]}')
     if not merge and len(manifest['files']) < len(sources):

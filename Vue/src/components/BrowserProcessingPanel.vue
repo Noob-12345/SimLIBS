@@ -7,14 +7,20 @@ import { readFile, stat } from '@tauri-apps/plugin-fs'
 import ChoiceSelect from './ChoiceSelect.vue'
 import {
   spectrumBrowser as state,
+  selectPeakForAnalysis,
   runProcessing,
   cancelProcessing,
   clearProcessing,
   setProcessingTarget,
+  ALL_PROCESSING_TARGET,
+  isAllProcessingTarget,
+  setAllProcessingView,
+  setTargetProcessingView,
   resetProcessingStage,
   commitProcessingStage,
   revertProcessingStage,
   isProcessingStageDirty,
+  saveActiveProcessingProfile,
   type ProcessingStage
 } from '../lib/spectrumBrowser'
 
@@ -45,6 +51,8 @@ const STAGE_META: Record<ProcessingStage, { code: string; label: string; title: 
 const page = ref(0)
 const pageSize = 12
 const id = useId()
+const guidePulseStage = ref<ProcessingStage | null>(null)
+function isGuideStage(stage: ProcessingStage){ return guidePulseStage.value === stage }
 const paramsDeckId = useId()
 const efficiencyInput = ref<HTMLInputElement>()
 const bgOrderInput = ref<HTMLInputElement | null>(null)
@@ -77,8 +85,19 @@ const result = computed(() => state.processingResult)
 const rows = computed(() => result.value?.peaks.slice(page.value * pageSize, (page.value + 1) * pageSize) ?? [])
 // Curve targets span every loaded file; value is docKey:curveId and the first
 // colon always splits it because document keys are uuid hex without colons.
-const targetOptions = computed(() => state.docs.flatMap(doc => doc.spectrum.curves.map(c => ({ value: doc.key + ':' + c.id, label: doc.name + ' · ' + c.label }))))
-const targetValue = computed(() => state.target ? state.target.docKey + ':' + state.target.curve : '')
+const curveTargets = computed(() => state.docs.flatMap(doc => doc.spectrum.curves.map(c => ({ value: doc.key + ':' + c.id, label: doc.name + ' · ' + c.label }))))
+// 「全部光谱」批量目标固定排在列表最顶部：一次处理所有已加载文件的每条曲线。
+const targetOptions = computed(() => curveTargets.value.length
+  ? [{ value: ALL_PROCESSING_TARGET, label: '全部光谱（共 ' + state.docs.length + ' 文件 / ' + curveTargets.value.length + ' 曲线）' }, ...curveTargets.value]
+  : curveTargets.value)
+const targetValue = computed(() => isAllProcessingTarget() ? ALL_PROCESSING_TARGET : (state.target ? state.target.docKey + ':' + state.target.curve : ''))
+const batchProgress = computed(() => isAllProcessingTarget() ? state.processingBatchProgress : null)
+const previewLabel = computed(() => {
+  const res = result.value
+  if (!res?.docKey) return ''
+  const doc = state.docs.find(d => d.key === res.docKey)
+  return doc ? doc.name + ' · ' + res.curve : res.curve
+})
 const resultOrphan = computed(() => !!result.value && !!result.value.docKey && !state.docs.some(d => d.key === result.value!.docKey))
 
 const hasUnsavedChanges = computed(() => STAGES.some(stage => isCommitted(stage) && isProcessingStageDirty(stage)))
@@ -106,12 +125,21 @@ function stageCaption(stage: ProcessingStage): string {
 }
 const wavelets = ['mexh', 'morl', 'gaus1', 'gaus2'].map(value => ({ value, label: value }))
 const efficiencyDiagnostic = computed(() => state.processingResult?.efficiency_diagnostic)
-const views = computed(() => [
-  { value: 'original', label: '原始测量曲线' },
-  ...(result.value?.background ? [{ value: 'background', label: '估计背景' }, { value: 'corrected', label: '扣背景曲线' }] : []),
-  ...(result.value?.efficiency_corrected ? [{ value: 'efficiencyCorrected', label: '效率校正曲线' }] : []),
-  ...(result.value?.corrected_xs ? [{ value: 'driftCorrected', label: '漂移校正曲线' }] : [])
-])
+const views = computed(() => {
+  const res = result.value
+  if (res?.background && res?.corrected) {
+    // 去背景完成后只提供两种显示：扣背景曲线 / 背景+原始光谱。
+    return [
+      { value: 'corrected', label: '扣背景曲线' },
+      { value: 'backgroundWithOriginal', label: '背景+原始光谱' }
+    ]
+  }
+  return [
+    { value: 'original', label: '原始测量曲线' },
+    ...(res?.efficiency_corrected ? [{ value: 'efficiencyCorrected', label: '效率校正曲线' }] : []),
+    ...(res?.corrected_xs ? [{ value: 'driftCorrected', label: '漂移校正曲线' }] : [])
+  ]
+})
 
 function encodeBase64(bytes: Uint8Array): string {
   let binary = ''
@@ -213,11 +241,13 @@ function saveStage(stage: ProcessingStage) {
   commitProcessingStage(stage)
   stageErrors[stage] = ''
   autoRun()
+  saveActiveProcessingProfile()
 }
 
 function revertStage(stage: ProcessingStage) {
   revertProcessingStage(stage)
   stageErrors[stage] = ''
+  saveActiveProcessingProfile()
 }
 
 function isReducedMotionPreferred(): boolean {
@@ -237,17 +267,28 @@ async function revealAndFocusStage(stage: ProcessingStage) {
 }
 
 function toggleStage(stage: ProcessingStage) {
+  // Never record an enable on an empty target: pick the active file's first
+  // curve so the stage lands on a real (file, curve) pair.
+  if (!state.target) {
+    const doc = state.docs.find(d => d.key === state.activeKey) ?? state.docs[0]
+    const curve = doc?.spectrum.curves[0]
+    if (doc && curve) setProcessingTarget(doc.key + ':' + curve.id)
+  }
   if (state.enabledStages[stage]) {
     const wasCommitted = isCommitted(stage)
     state.enabledStages[stage] = false
     stageErrors[stage] = ''
     if (state.focusedStage === stage) state.focusedStage = null
     if (!committedCount.value) {
-      clearProcessing()
+      clearProcessing('current')
+      saveActiveProcessingProfile()
       return
     }
     if (wasCommitted) {
+      // Other committed stages remain: recompute now from the remaining set.
+      autoRun()
     }
+    saveActiveProcessingProfile()
     return
   }
 
@@ -262,6 +303,7 @@ function toggleStage(stage: ProcessingStage) {
   }
 
   autoRun()
+  saveActiveProcessingProfile()
 }
 
 function confirmStage(stage: ProcessingStage) {
@@ -276,13 +318,15 @@ function confirmStage(stage: ProcessingStage) {
   if (state.focusedStage === stage) state.focusedStage = null
   commitProcessingStage(stage)
   autoRun()
+  saveActiveProcessingProfile()
 }
 
 function cancelStage(stage: ProcessingStage) {
   state.enabledStages[stage] = false
   stageErrors[stage] = ''
   if (state.focusedStage === stage) state.focusedStage = null
-  if (!committedCount.value) clearProcessing()
+  if (!committedCount.value) clearProcessing('current')
+  saveActiveProcessingProfile()
 }
 
 function resetStage(stage: ProcessingStage) {
@@ -352,11 +396,15 @@ function clearEfficiencyFile() {
   stageErrors.ec = isCommitted('ec') ? '请先选择包含波长与效率系数的 CSV / XLSX 标定文件' : ''
 }
 
+// Switching the target only swaps the saved state; results are restored
+// instantly and no backend request is re-triggered for the new target.
+function changeView(view: string) {
+  if (isAllProcessingTarget()) setAllProcessingView(view)
+  else if (state.target) setTargetProcessingView(state.target.docKey, state.target.curve, view)
+}
+
 function onTargetChange(value: string) {
   setProcessingTarget(value)
-  if (committedCount.value > 0) {
-    autoRun()
-  }
 }
 
 watch(() => [state.processing.order, state.processing.max_iter, state.processing.epsilon], () => { stageErrors.bg = '' }, { flush: 'sync' })
@@ -366,12 +414,32 @@ watch(
   { flush: 'sync' }
 )
 watch(() => [state.processing.calibration_element, state.processing.max_degree, state.processing.tolerance], () => { stageErrors.dc = '' }, { flush: 'sync' })
+// Target switch: drop stale per-stage errors and reset the peak table page.
+watch(() => state.target, () => {
+  for (const stage of STAGES) stageErrors[stage] = ''
+  page.value = 0
+})
+watch(() => state.pfGuidePulse, () => {
+  if (!state.pfGuidePulse) return
+  state.processingExpanded = true
+  guidePulseStage.value = 'pf' as ProcessingStage
+  nextTick(() => {
+    const tile = document.querySelector('.mode-tile[data-stage="pf"]') as HTMLElement | null
+    if (tile) {
+      tile.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      setTimeout(() => { guidePulseStage.value = null }, 1600)
+    } else { guidePulseStage.value = null }
+  })
+})
 </script>
 <template>
   <section class="panel processing-panel">
     <button type="button" class="processing-heading" :aria-controls="id" :aria-expanded="state.processingExpanded" @click="state.processingExpanded = !state.processingExpanded">
       <h2>光谱预处理</h2>
-      <span v-if="state.processingPending">处理中…</span>
+      <span v-if="batchProgress && state.processingPending">处理中 {{ batchProgress.done }}/{{ batchProgress.total }}</span>
+      <span v-else-if="batchProgress && !state.processingPending && !state.processingError && batchProgress.done >= batchProgress.total">全部已处理 · {{ batchProgress.done }}/{{ batchProgress.total }}</span>
+      <span v-else-if="batchProgress && !state.processingPending && !state.processingError">批量完成 · {{ batchProgress.done }}/{{ batchProgress.total }}</span>
+      <span v-else-if="state.processingPending">处理中…</span>
       <span v-else-if="pendingSetupCount > 0" class="heading-pending-tag">待确认 {{ pendingSetupCount }}</span>
       <span v-else-if="state.processingError" class="error-text">处理失败</span>
       <span v-else-if="result && isCommitted('pf')">{{ result.peaks.length }} 峰</span>
@@ -389,7 +457,8 @@ watch(() => [state.processing.calibration_element, state.processing.max_degree, 
             v-for="stage in STAGES"
             :key="stage"
             type="button"
-            :class="['mode-tile', 'tile-' + stage, { 'tile-pending': isPendingSetup(stage), 'tile-active': isCommitted(stage) }]"
+            :data-stage="stage"
+            :class="['mode-tile', 'tile-' + stage, { 'tile-pending': isPendingSetup(stage), 'tile-active': isCommitted(stage), 'tile-guide-pulse': isGuideStage(stage) }]"
             :aria-pressed="isEnabled(stage)"
             :disabled="state.processingPending"
             @click="toggleStage(stage)"
@@ -534,17 +603,19 @@ watch(() => [state.processing.calibration_element, state.processing.max_degree, 
 
         <div class="processing-actions">
           <button v-if="state.processingPending" type="button" class="btn" @click="cancelProcessing">取消处理</button>
-          <button type="button" class="btn" @click="state.processingView = 'original'">恢复原始视图</button>
+<button type="button" class="btn" @click="state.target && (isAllProcessingTarget() ? setAllProcessingView('original') : setTargetProcessingView(state.target.docKey, state.target.curve, 'original'))">恢复原始视图</button>
         </div>
-        <p v-if="state.processingPending" class="hint" role="status">正在自动处理当前曲线…</p>
+        <p v-if="batchProgress && state.processingPending" class="hint" role="status">正在批量处理 {{ batchProgress.done }} / {{ batchProgress.total }} 条曲线（{{ batchProgress.currentName }}）…</p>
+        <p v-else-if="state.processingPending" class="hint" role="status">正在自动处理当前曲线…</p>
         <p v-if="state.processingError" class="error-text" role="alert">{{ state.processingError }}</p>
 
         <template v-if="result">
-          <ChoiceSelect v-model="state.processingView" label="主图／概览显示" :options="views" />
+<ChoiceSelect :model-value="state.processingView" label="主图／概览显示" :options="views" @update:model-value="changeView" />
           <p v-if="hasUnsavedChanges" class="hint">有未保存的参数修改，点击对应卡片「保存并应用」后生效。</p>
           <p v-if="resultOrphan" class="hint">所属文件已移除；结果仅保留显示，重新选择曲线后更新。</p>
           <details>
             <summary>{{ !isCommitted('pf') && isCommitted('dc') ? '漂移校正诊断与处理来源' : '峰表与处理来源' }}</summary>
+            <p v-if="isAllProcessingTarget() && previewLabel" class="hint">当前预览曲线：{{ previewLabel }}</p>
             <p class="hint">输入曲线 {{ result.curve }} · {{ result.source.unit }} · SHA256 {{ result.source.sha256.slice(0, 12) }}…</p>
             <template v-if="!isCommitted('pf') && isCommitted('dc') && result.drift_model">
               <div class="processing-table">
@@ -565,14 +636,15 @@ watch(() => [state.processing.calibration_element, state.processing.max_degree, 
             <template v-else>
               <div class="processing-table">
                 <table>
-                  <thead><tr><th>原节点</th><th>位置</th><th v-if="result.drift_model">校正后位置</th><th>处理输入强度</th><th>原始强度</th></tr></thead>
+                  <thead><tr><th>原节点</th><th>位置</th><th v-if="result.drift_model">校正后位置</th><th>处理输入强度</th><th>原始强度</th><th>操作</th></tr></thead>
                   <tbody>
-                    <tr v-for="(p, i) in rows" :key="i">
+                    <tr v-for="(p, i) in rows" :key="i" :class="{ 'peak-row-selected': state.selectedPeak && state.selectedPeak.index === p.index }">
                       <td>{{ p.index + 1 }}</td>
                       <td>{{ p.x.toPrecision(7) }}</td>
                       <td v-if="result.drift_model">{{ p.corrected_x !== undefined ? p.corrected_x.toPrecision(7) : '—' }}</td>
                       <td>{{ p.intensity.toPrecision(7) }}</td>
                       <td>{{ p.original_intensity.toPrecision(7) }}</td>
+                      <td class="peak-actions"><button type="button" class="btn sm" @click.stop="selectPeakForAnalysis(result.docKey!, result.curve, p.index)">分析</button></td>
                     </tr>
                   </tbody>
                 </table>
@@ -725,4 +797,10 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;color:var(--muted
 :root[data-reduced-motion=true] .params-deck-chevron,
 :root[data-reduced-motion=true] .stage-param-card,
 :root[data-reduced-motion=true] .ec-upload-drop{transition:none}
+@media(prefers-reduced-motion:reduce){.tile-guide-pulse{animation:none}}
+:root[data-reduced-motion=true] .tile-guide-pulse{animation:none}
+.peak-row-selected{background:color-mix(in srgb,var(--accent) 12%,transparent)!important}
+.peak-actions{width:1%;white-space:nowrap}
+.mode-tile.is-guide-pulse,.tile-guide-pulse{animation:tile-guide 1.5s ease-out 1}
+@keyframes tile-guide{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--accent) 55%,transparent)}100%{box-shadow:0 0 0 10px transparent}}
 </style>
