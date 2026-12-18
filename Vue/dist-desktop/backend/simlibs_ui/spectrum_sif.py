@@ -126,8 +126,6 @@ def decode(data):
             return result if 2 <= len(result) <= 8 and np.isfinite(result).all() else None
         except ValueError: return None
     default_cal = coefficients(calibration) or coefficients(old_calibration)
-    # Multi-dimensional Mechelle coefficients are not a wavelength polynomial.
-    if 'Mechelle' in spectrograph: default_cal = None
     per_cal = {}
     if user.startswith(b'Calibration data for'):
         matches = list(re.finditer(rb'Calibration[ _]data[ _]for[ _]frame[ _]+(\d+)\s*[:=]?\s*', user))
@@ -139,21 +137,70 @@ def decode(data):
             raise ValueError('SIF逐帧校准布局不完整/无法解释，不回退默认校准')
     unit_text = axis_name.decode('utf-8','replace')
     declared_nm = unit_text.strip().lower() in ('wavelength','wavelength (nm)','wavelength / nm','nm')
+    is_mechelle = 'mechelle' in spectrograph.lower()
+    detector_width, detector_height = dimensions
+    strict_axes = (unit_text.strip() == 'Wavelength'
+                   and data_type.decode('utf-8','replace').strip() == 'Counts'
+                   and image_axis.decode('utf-8','replace').strip() == 'Pixel number')
+    # Narrow vendor-verified profile: single frame, single full-width track,
+    # no binning, 1-based start, detector height 1, exact 65567/65540 header
+    # and the three known axis names. Nothing about brand, width or coefficients.
+    proven_layout = (version == 65567 and calibration_version == 65540 and frames == 1
+                     and len(rois) == 1 and detector_height == 1
+                     and rois[0]['height'] == 1 and rois[0]['width'] == detector_width
+                     and rois[0]['x0'] == 1 and rois[0]['y0'] == 1 and rois[0]['x1'] == detector_width
+                     and rois[0]['xbin'] == 1 and rois[0]['ybin'] == 1 and strict_axes)
+
+    def _is_identity(cal):
+        return len(cal) >= 2 and cal[0] == 0 and cal[1] == 1 and all(c == 0 for i, c in enumerate(cal) if i >= 2)
+
+    def _usable(cal, pixels):
+        """Validate finite/identity/unit/strictly-increasing/positive once."""
+        if cal is None or not declared_nm or _is_identity(cal):
+            return None
+        x = np.polynomial.polynomial.polyval(pixels, cal)
+        if not np.isfinite(x).all() or not (np.diff(x) > 0).all() or not x.min() > 0:
+            return None
+        return x
+
+    def decide_calibration(f, roi):
+        """Return (cal, applied, reason, x) for one frame/ROI."""
+        pixels = roi['x0']+np.arange(roi['width'])*roi['xbin']+(roi['xbin']-1)/2
+        if is_mechelle:
+            if not proven_layout:
+                return None, False, 'Mechelle profile not in proven single-track no-binning layout; pixel axis', pixels
+            # Only trust the vendor-verified current header coefficients.
+            cal = coefficients(calibration)
+            if cal is None or len(cal) != 4 or not np.isfinite(cal).all():
+                return cal, False, 'Mechelle proven layout but header calibration missing or malformed; pixel axis', pixels
+            x = _usable(cal, pixels)
+            if x is None:
+                return cal, False, 'Mechelle proven layout but header calibration unusable; pixel axis', pixels
+            return cal, True, 'vendor-verified header calibration (4 coefficients, low to high)', x
+        # Non-Mechelle: keep existing multi-frame and per-frame semantics.
+        cal = per_cal.get(f, default_cal)
+        if cal is None:
+            return None, False, 'no calibration coefficients in header; pixel axis', pixels
+        x = _usable(cal, pixels)
+        if x is None:
+            if not declared_nm:
+                return cal, False, 'axis unit is not nm; pixel axis', pixels
+            if _is_identity(cal):
+                return cal, False, 'calibration is identity; pixel axis', pixels
+            return cal, False, 'calibration polynomial not usable; pixel axis', pixels
+        return cal, True, 'ROI pixel-bin centres; polynomial coefficient order low to high', x
     streams = []
     for f in range(frames):
         base = 0
         for r,roi in enumerate(rois):
-            pixels = roi['x0']+np.arange(roi['width'])*roi['xbin']+(roi['xbin']-1)/2
-            cal = per_cal.get(f,default_cal)
-            x = np.polynomial.polynomial.polyval(pixels,cal) if cal and declared_nm else pixels
-            calibrated = bool(cal and declared_nm and (np.diff(x)>0).all() and x.min()>0 and cal != [0.,1.,0.,0.])
+            cal, applied, reason, x = decide_calibration(f, roi)
             for track in range(roi['height']):
                 start=base+track*roi['width'];y=values[f,start:start+roi['width']].astype(float)
                 streams.append(dict(id=f'{f}:{r}:{track}',label=f'帧 {f+1} · ROI {r+1} · 轨道 {track+1}',
-                    x=x if calibrated else pixels,unit='nm' if calibrated else 'pixel',curves={'counts':y},
+                    x=x,unit='nm' if applied else 'pixel',curves={'counts':y},
                     metadata=dict(frame=f,roi=r,track=track,timestamp=timestamps[f],region=roi,calibration=cal,
                                   original_axis=unit_text,original_image_axis=image_axis.decode('utf-8','replace'),
-                                  calibration_applied=calibrated,calibration_note='ROI pixel-bin centres; polynomial coefficient order low to high' if calibrated else 'No proven nm calibration; pixel axis; nm references disabled')))
+                                  calibration_applied=applied,calibration_note=reason)))
             base += roi['width']*roi['height']
     return dict(format='Andor SIF',frames=streams,metadata=dict(version=version,frames=frames,rois=rois,
         detector=detector,exposure_seconds=exposure,cycle_seconds=cycle,detector_temperature=detector_temp,
