@@ -19,7 +19,6 @@ import math
 import operator
 import os
 import queue
-import random
 import sys
 import threading
 import time
@@ -185,7 +184,7 @@ def ad_to_voltage(ad_value, gain=1):
 
 
 def voltage_to_ad(voltage, gain=1):
-    """电压 -> 24 位 AD 值（用于 Mock 仿真），负电压映射到高段。"""
+    """电压 -> 24 位 AD 值，负电压映射到高段。"""
     scaled = voltage / 10.0 * AD_RESOLUTION * gain
     ad = int(round(scaled))
     if ad < 0:
@@ -824,87 +823,12 @@ class SerialDAQ280(_BaseDAQ):
                 self._deliver(ad1, ad2)
 
 
-class MockDAQ280(_BaseDAQ):
-    """无硬件仿真驱动：生成带轻微噪声的正弦 24 位 AD 字节流。"""
-
-    def __init__(self, port="mock", config=None, seed=7):
-        _BaseDAQ.__init__(self, port, config)
-        self._rng = random.Random(seed)
-        self._dual = False
-        self._channel = 1
-        self._rate = 100.0
-
-    def open(self):
-        self._t0 = time.time()
-
-    def close(self):
-        self.stop()
-
-    def _send_interrupt(self):
-        pass
-
-    def _mock_voltage(self, t, which):
-        if self._dual:
-            freq = 0.35 if which == 1 else 0.22
-            phase = 0.0 if which == 1 else math.pi / 3.0
-        else:
-            freq = 0.30 if self._channel == 1 else 0.18
-            phase = 0.0 if self._channel == 1 else math.pi / 2.0
-        v = 2.5 + 1.8 * math.sin(2.0 * math.pi * freq * t + phase)
-        v += self._rng.uniform(-0.02, 0.02)
-        if v < 0.05:
-            v = 0.05
-        if v > 4.95:
-            v = 4.95
-        return v
-
-    def _mock_chunk(self, t):
-        gain = self._gain
-        ad1 = voltage_to_ad(self._mock_voltage(t, 1), gain)
-        if self._dual:
-            ad2 = voltage_to_ad(self._mock_voltage(t, 2), gain)
-            return bytes(((ad1 >> 16) & 0xFF, (ad1 >> 8) & 0xFF, ad1 & 0xFF,
-                          (ad2 >> 16) & 0xFF, (ad2 >> 8) & 0xFF, ad2 & 0xFF))
-        return bytes(((ad1 >> 16) & 0xFF, (ad1 >> 8) & 0xFF, ad1 & 0xFF))
-
-    def poll_once(self, channel, filter_samples, gain):
-        t = time.time() - self._t0
-        ad = voltage_to_ad(self._mock_voltage(t, channel), gain)
-        return ad_to_voltage(ad, gain)
-
-    def start_continuous(self, dual, channel, rate_or_filter, gain):
-        self._dual = bool(dual)
-        self._channel = channel
-        self._gain = gain
-        self._rate = float(rate_or_filter)
-        self._parser = StreamParser(dual=self._dual)
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._gen_loop, daemon=True)
-        self._thread.start()
-
-    def _gen_loop(self):
-        interval = 1.0 / self._rate if self._rate > 0 else 0.01
-        next_t = 0.0
-        while not self._stop.is_set():
-            now = time.time() - self._t0
-            if now >= next_t:
-                chunk = self._mock_chunk(next_t)
-                for ad1, ad2 in self._parser.feed(chunk):
-                    self._deliver(ad1, ad2)
-                next_t += interval
-                if next_t < now - 5 * interval:
-                    next_t = now
-            else:
-                time.sleep(min(0.005, max(0.0, next_t - now)))
-
-
 # ---------------------------------------------------------------------------
 # 配置与 CSV 记录
 # ---------------------------------------------------------------------------
 
 DEFAULT_CONFIG = {
     "port": "",
-    "mock": False,
     "mode": "single_cont",
     "channel": 1,
     "rate": 98.1543,
@@ -982,6 +906,8 @@ class DisplacementConfig(object):
                 data = json.loads(self._path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             data = {}
+        if isinstance(data, dict):
+            data.pop("mock", None)
         self._cfg = _merge(DEFAULT_CONFIG, data if isinstance(data, dict) else {})
 
     def _save(self):
@@ -999,6 +925,7 @@ class DisplacementConfig(object):
     def update_config(self, patch):
         if not isinstance(patch, dict):
             raise DisplacementError("配置补丁必须是对象")
+        patch = {k: v for k, v in patch.items() if k != "mock"}
         with self._lock:
             merged = _merge(self._cfg, patch)
             # 若仅切换采集模式且未显式传入 rate，自动将不兼容的旧速率调整为新模式默认档
@@ -1188,7 +1115,6 @@ class DisplacementManager(object):
         self._last_measured_rate = None
         self.connected = False
         self.running = False
-        self.mock = False
         self.port = ""
         self.transport = "none"
         self.mode = "single_cont"
@@ -1216,7 +1142,6 @@ class DisplacementManager(object):
             return {
                 "connected": self.connected,
                 "running": self.running,
-                "mock": self.mock,
                 "port": self.port,
                 "transport": self.transport,
                 "mode": self.mode,
@@ -1301,13 +1226,11 @@ class DisplacementManager(object):
         self._broadcast()
         return self.status()
 
-    def start(self, port=None, mock=None, mode=None, channel=None, rate=None,
+    def start(self, port=None, mode=None, channel=None, rate=None,
              filter=None, smooth_window=None):
         overrides = {}
         if port is not None:
             overrides["port"] = str(port)
-        if mock is not None:
-            overrides["mock"] = bool(mock)
         if mode is not None:
             overrides["mode"] = mode
         if channel is not None:
@@ -1328,17 +1251,14 @@ class DisplacementManager(object):
         gain = cfg.get("gain", 1)
         dual = mode == "dual_cont"
         rate_or_filter = cfg["filter"] if mode == "single_poll" else cfg["rate"]
-        use_mock = bool(cfg.get("mock"))
         port = (cfg.get("port") or "").strip()
 
         with self._lifecycle_lock:
             if self.running:
                 raise DisplacementError("采集已在运行")
-            driver = MockDAQ280(port="mock", config=cfg) if use_mock else None
-            if not use_mock:
-                if not port:
-                    raise DisplacementError("未配置串口端口")
-                driver = SerialDAQ280(port=port, config=cfg)
+            if not port:
+                raise DisplacementError("未配置串口端口")
+            driver = SerialDAQ280(port=port, config=cfg)
             try:
                 driver.open()
             except Exception as exc:
@@ -1356,8 +1276,7 @@ class DisplacementManager(object):
             with self._lock:
                 self.connected = True
                 self.running = True
-                self.mock = use_mock
-                self.port = port or "mock"
+                self.port = port
                 self.mode = mode
                 self.channel = channel
                 self.rate = cfg["rate"]
@@ -1649,21 +1568,18 @@ def probe_daq280_displacement(manager=None, config=None):
         try:
             state = mgr.status()
             if state.get("connected") or state.get("running"):
-                is_mock_session = bool(state.get("mock"))
                 return {
                     "id": "displacement",
                     "name": "位移传感器（松下 HG-C1100 / DAQ-280G）",
-                    "state": "warning" if is_mock_session else "ok",
+                    "state": "ok",
                     "ready": True,
                     "configured": True,
-                    "driver": "mock" if is_mock_session else (state.get("transport") or "serial"),
+                    "driver": state.get("transport") or "serial",
                     "devices": [],
-                    "summary": ("模拟模式运行中（未接入真实 USB DAQ-280G，%s）" % state.get("mode", ""))
-                    if is_mock_session else ("位移传感器已连接并采集（%s，%s）" % (
-                        state.get("mode", ""), state.get("port", ""))),
-                    "guidance": "当前为离线模拟会话；如需真实采集请停止模拟并接入 USB DAQ-280G。"
-                    if is_mock_session else "位移传感器会话已建立；实时采集由 DisplacementManager 维护。",
-                    "evidence": ["DisplacementManager 正在运行（%s）" % ("Mock" if is_mock_session else state.get("port", ""))],
+                    "summary": "位移传感器已连接并采集（%s，%s）" % (
+                        state.get("mode", ""), state.get("port", "")),
+                    "guidance": "位移传感器会话已建立；实时采集由 DisplacementManager 维护。",
+                    "evidence": ["DisplacementManager 正在运行（%s）" % state.get("port", "")],
                     "last_error": state.get("last_error"),
                 }
         except Exception as exc:
@@ -1704,7 +1620,7 @@ def probe_daq280_displacement(manager=None, config=None):
     else:
         state, ready = "error", False
         summary = "未检测到已连接的 USB DAQ-280G 位移采集器"
-        guidance = "请通过 USB 连接松下位移传感器采集器（安装 FTDI CDM 驱动）后重新检测；如需无硬件测试，可在位移传感器控制页开启「模拟模式 (Mock)」。"
+        guidance = "请通过 USB 连接松下位移传感器采集器（安装 FTDI CDM 驱动）后重新检测。"
 
     if daq_devices:
         evidence.append("检测到 %d 个 USB 串口：%s" % (
