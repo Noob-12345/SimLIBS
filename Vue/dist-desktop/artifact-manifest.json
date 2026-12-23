@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-23T15:56:57.260Z",
+  "collectedAt": "2026-12-23T16:58:54.847Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -11,15 +11,15 @@
       "kind": "windows-x64-application",
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
-      "bytes": 5362176,
-      "sha256": "29ff32448fe0997336c66a9b5f214097acbc91e269e692487d183f8c85b51a51"
+      "bytes": 5363200,
+      "sha256": "c5a9b981148208f97fe37824dfee8d79c63fd59e0e8862d381de5f9e479415c9"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6324060,
-      "sha256": "a5ed2145ad475e2051af74682022156f672e2216d6a575d1238bd790feec4d80"
+      "bytes": 6332393,
+      "sha256": "382d9c4318933f210f3144e9a3a534e28f5a3fa02ed3f8aed0f36bfc5e6ff07f"
     },
     {
       "kind": "python-backend-resource",
@@ -90,8 +90,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_coordinator.py",
-      "bytes": 55131,
-      "sha256": "2023810e3f257760552d3490ab4bb7bd5ab4b1872c53ea230643a1a6030cdac1"
+      "bytes": 64236,
+      "sha256": "95c156b05edc35f564e3f4a67bfb54a9f996a1a34a63fe11a5c253166076ed14"
     },
     {
       "kind": "python-backend-resource",
@@ -102,14 +102,20 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_displacement.py",
-      "bytes": 63635,
-      "sha256": "d67ad39a6e89a947f9ea0d590de2eae59fc3e457619af8f6f3015327d210e743"
+      "bytes": 67862,
+      "sha256": "3573f7b9391bbc511831e7e03658408a207e8edca0ae03463e389700b82c3d88"
     },
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_energymeter.py",
       "bytes": 121193,
       "sha256": "efc142e9a9f39d8e897266286b9f11284fb1bd582e6724683862540fa9285b63"
+    },
+    {
+      "kind": "python-backend-resource",
+      "file": "backend/simlibs_ui/experiment_export.py",
+      "bytes": 27760,
+      "sha256": "e0adc5d60791f1004ef21cc6da0fbb656f63145e08733a46c134fccb126d8baa"
     },
     {
       "kind": "python-backend-resource",
@@ -312,8 +318,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/web/server.py",
-      "bytes": 61047,
-      "sha256": "eadb8305e1c2d2480160a7b0ff14e06588a2a787495d740395a269828ecc3af7"
+      "bytes": 62983,
+      "sha256": "b3bcb346099ba305d67d85bb247c3570f4e2dec7811f403c6a73ee5010007356"
     },
     {
       "kind": "python-backend-resource",
