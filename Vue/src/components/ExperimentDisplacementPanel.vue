@@ -120,6 +120,7 @@
  })
 
  const portOptions = computed(() => displacementState.ports.map(p => ({ device: p.device, label: p.device + ' · ' + p.description })))
+ const showMissingDraftPort = computed(() => Boolean(displacementDraft.port) && !portOptions.value.some(p => p.device === displacementDraft.port))
 
  // ---- 实时读数 ----
  const ch1Alarm = computed(() => displacementState.alarm || displacementState.ch1.alarm || displacementState.ch1.overvoltage)
@@ -332,7 +333,7 @@
              <span class="disp-dir-row">
                <select v-model="displacementDraft.port" aria-label="COM 端口" :disabled="displacementDraft.mock || displacementState.portsLoading">
                  <option v-if="portOptions.length === 0 && !displacementDraft.port" value="" disabled>未检测到端口</option>
-                 <option v-if="displacementDraft.port && !portOptions.some(p => p.device === displacementDraft.port)" :value="displacementDraft.port">{{ displacementDraft.port }}（未检测到）</option>
+                 <option v-if="showMissingDraftPort" :value="displacementDraft.port">{{ displacementDraft.port }}（未检测到）</option>
                  <option v-for="p in portOptions" :key="p.device" :value="p.device">{{ p.label }}</option>
                </select>
                <button type="button" class="disp-mini-btn" :disabled="displacementState.portsLoading" title="刷新端口列表" aria-label="刷新端口列表" @click="onRefreshPorts">
@@ -505,7 +506,7 @@
              <span class="disp-dir-row">
                <select v-model="displacementDraft.port" aria-label="COM 端口" :disabled="displacementDraft.mock || displacementState.portsLoading">
                  <option v-if="portOptions.length === 0 && !displacementDraft.port" value="" disabled>未检测到端口</option>
-                 <option v-if="displacementDraft.port && !portOptions.some(p => p.device === displacementDraft.port)" :value="displacementDraft.port">{{ displacementDraft.port }}（未检测到）</option>
+                 <option v-if="showMissingDraftPort" :value="displacementDraft.port">{{ displacementDraft.port }}（未检测到）</option>
                  <option v-for="p in portOptions" :key="p.device" :value="p.device">{{ p.label }}</option>
                </select>
                <button type="button" class="disp-mini-btn" :disabled="displacementState.portsLoading" title="刷新端口列表" aria-label="刷新端口列表" @click="onRefreshPorts">
