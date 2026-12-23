@@ -181,7 +181,7 @@ export const displacementState = reactive({
   history: [] as DisplacementHistoryPoint[],
   lastError: null as string | null,
   config: { ...DEFAULT_DISPLACEMENT_CONFIG, sensor: { ch1: { ...DEFAULT_SENSOR_CHANNEL }, ch2: { ...DEFAULT_SENSOR_CHANNEL }, dual_formula: 'ch1 + ch2' } } as DisplacementConfigData,
-  options: { single_cont_rates: SINGLE_CONT_RATES, dual_cont_rates: DUAL_CONT_RATES, filter_samples: FILTER_SAMPLES, smooth_windows: SMOOTH_WINDOWS },
+  options: { single_cont_rates: SINGLE_CONT_RATES, dual_cont_rates: DUAL_CONT_RATES, filter_samples: FILTER_SAMPLES, smooth_windows: SMOOTH_WINDOWS, time_windows: TIME_WINDOWS },
   streamConnected: false,
   busy: false,
   portsLoading: false,
@@ -301,6 +301,9 @@ function fillDraftFromConfig(config: DisplacementConfigData) {
   displacementDraft.rate = config.rate
   displacementDraft.filter = config.filter
   displacementDraft.smoothWindow = config.smooth_window
+  if (Number.isFinite(config.time_window_s) && config.time_window_s >= 1 && config.time_window_s <= 300) {
+    displacementDraft.timeWindowSec = config.time_window_s
+  }
   displacementDraft.outputDir = config.output_dir || ''
   displacementDraft.sensor.ch1 = { ...config.sensor.ch1 }
   displacementDraft.sensor.ch2 = { ...config.sensor.ch2 }
@@ -316,6 +319,7 @@ if (loaded) {
   displacementDraft.rate = loaded.rate
   displacementDraft.filter = loaded.filter
   displacementDraft.smoothWindow = loaded.smoothWindow
+  displacementDraft.timeWindowSec = loaded.timeWindowSec
   displacementDraft.outputDir = loaded.outputDir
   displacementDraft.yAutoScale = loaded.yAutoScale
   displacementDraft.sensor.ch1 = loaded.sensor.ch1
@@ -338,7 +342,7 @@ function applyStatus(status: DisplacementStatus | null | undefined) {
   displacementState.filter = status.filter
   displacementState.gain = status.gain
   displacementState.smoothWindow = status.smooth_window
-  displacementState.timeWindowSec = status.time_window_s
+  displacementState.timeWindowSec = Number.isFinite(status.time_window_s) ? status.time_window_s : displacementState.timeWindowSec
   displacementState.measuredRateHz = status.measured_rate_hz
   displacementState.sampleCount = status.sample_count
   displacementState.ch1 = status.ch1

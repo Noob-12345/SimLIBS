@@ -857,8 +857,8 @@ DEFAULT_CONFIG = {
     "gain": 1,
     "output_dir": "recordings",
     "smooth_window": 1,
-    "sensor": {
     "time_window_s": 30,
+    "sensor": {
         "ch1": {
             "vout_min": 0.0,
             "vout_max": 5.0,
@@ -1263,7 +1263,8 @@ class DisplacementManager(object):
         windowed = [p for p in history if float(p.get("t", 0.0)) >= floor_t]
         if len(windowed) <= _STATUS_HISTORY_MAX:
             return windowed
-        bucket_count = _STATUS_HISTORY_MAX
+        # 每个桶最多输出 min/max 2 个点，预留首尾端点，保证总数 <= _STATUS_HISTORY_MAX 且覆盖完整 [t0, t1]。
+        bucket_count = max(1, (_STATUS_HISTORY_MAX - 2) // 2)
         span = max(1e-9, float(windowed[-1].get("t", 0.0)) - float(windowed[0].get("t", 0.0)))
         bucket_span = span / bucket_count
         buckets = [[] for _ in range(bucket_count)]

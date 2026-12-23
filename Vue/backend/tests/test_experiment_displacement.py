@@ -616,6 +616,18 @@ class DisplacementTimeWindowTests(unittest.TestCase):
         self.assertEqual(len(manager._history), 2)
         self.assertAlmostEqual(manager._history[0]['t_abs'], now - 20.0, places=3)
 
+    def test_downsampled_visible_history_spans_full_window(self):
+        self.assertIn('time_window_s', ed.DEFAULT_CONFIG)
+        self.assertNotIn('time_window_s', ed.DEFAULT_CONFIG['sensor'])
+        manager, _ = self._manager(time_window_s=60)
+        manager.update_config({'time_window_s': 60})
+        self._seed_history(manager, 2400, 60.0)
+        visible = manager.status()['history']
+        self.assertLessEqual(len(visible), ed._STATUS_HISTORY_MAX)
+        self.assertGreater(len(visible), 100)
+        self.assertAlmostEqual(visible[0]['t'], manager._history[0]['t'], places=4)
+        self.assertAlmostEqual(visible[-1]['t'], manager._history[-1]['t'], places=4)
+
 
 if __name__ == '__main__':
     unittest.main()

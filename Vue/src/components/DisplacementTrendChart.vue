@@ -459,17 +459,17 @@ function draw() {
   ctx.font = '11px sans-serif'
   const maxTicks = Math.max(2, plotW < 150 ? 2 : Math.floor(plotW / 90))
   const windowSpan = t1 - t0
+  const tickStep = niceStep(windowSpan, maxTicks + 1)
+  const xDecimals = tickDecimals(tickStep)
   const formatTimeTick = (ts: number) => {
     if (ts >= 1e9) {
       return new Date(ts * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
     }
-    const rounded = Math.round(ts)
-    if (Math.abs(ts - rounded) < 1e-9) return rounded + 's'
-    return ts.toFixed(1) + 's'
+    if (xDecimals === 0) return Math.round(ts) + 's'
+    return formatTick(ts, xDecimals) + 's'
   }
   ctx.strokeStyle = 'rgba(140,145,155,.16)'
   ctx.lineWidth = 1
-  const tickStep = niceStep(windowSpan, maxTicks + 1)
   const firstTick = Math.ceil(t0 / tickStep - 1e-9) * tickStep
   for (let ts = firstTick; ts <= t1 + tickStep * 1e-6; ts += tickStep) {
     const rawX = scales.xAt(ts)
@@ -585,6 +585,11 @@ onBeforeUnmount(() => {
 })
 watch(() => [props.points, props.dual, props.autoScale, props.fixedMin, props.fixedMax, props.upperLimit, props.lowerLimit, props.tareCh1, props.tareCh2], render, { deep: true })
 watch(() => [props.autoScale, props.fixedMin, props.fixedMax], () => { yView.value = null; render() })
+watch(() => props.windowSeconds, () => {
+  endDrag()
+  xView.value = { following: true, span: configuredWindowSeconds() }
+  render()
+})
 </script>
 
 <template>
