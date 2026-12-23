@@ -136,6 +136,25 @@ export async function stopOneClickAcquisition() {
   }
 }
 
+// \u5bfc\u51fa\u4e00\u952e\u91c7\u96c6\u5b9e\u9a8c\u6570\u636e\uff083 \u8868 .xlsx \u5de5\u4f5c\u7c3f\uff09\uff1a\u76f4\u63a5\u6293\u53d6\u4e8c\u8fdb\u5236\u9644\u4ef6\u6d41\u3002
+export async function exportOneClickData(): Promise<{ filename: string; blob: Blob }> {
+  if (!service.connected) await ensureCoordinatorConnected()
+  const response = await fetch(service.endpoint + '/api/experiment/one-click/export', {
+    method: 'POST',
+    headers: { 'X-SimLIBS-Token': service.token, 'Content-Type': 'application/json' },
+    body: '{}',
+    signal: AbortSignal.timeout(180000),
+  })
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}))
+    throw new Error(data.error?.message || '\u5bfc\u51fa\u670d\u52a1 HTTP ' + response.status)
+  }
+  const disposition = response.headers.get('Content-Disposition') || ''
+  const match = disposition.match(/filename="?([^";]+)"?/)
+  const filename = match?.[1] || 'SimLIBS-experiment-' + new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14) + '.xlsx'
+  return { filename, blob: await response.blob() }
+}
+
 // ---- SSE 实时流消费（fetch + ReadableStream，禁用 EventSource）----
 
 let streamController: AbortController | undefined

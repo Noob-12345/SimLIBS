@@ -75,6 +75,13 @@ class ExperimentCoordinator:
         self._sub_shot_offset = 0
         self._last_stage_x = None
         self._last_stage_y = None
+        # 一键采集位移传感器标准差：运动时间线 + 轮询回退样本 + 最终统计。
+        self._displacement_motion_timeline = []
+        self._displacement_polled_samples = []
+        self._last_displacement_stats = None
+        self._owned_displacement_run_id = None
+        self._motion_prev_x = None
+        self._motion_prev_y = None
 
     def subscribe(self):
         q = _CoordinatorQueue()
@@ -111,6 +118,7 @@ class ExperimentCoordinator:
                 'use_spectrometer': self._use_spec,
                 'trigger_source': self._trigger_source,
                 'last_error': self._last_error,
+                'displacement_stats': self._last_displacement_stats,
             }
 
     def start(self, stage_script, spec_params=None, energy_params=None,
@@ -207,6 +215,12 @@ class ExperimentCoordinator:
             self._sub_shot_offset = 0
             self._last_stage_x = None
             self._last_stage_y = None
+            self._displacement_motion_timeline = []
+            self._displacement_polled_samples = []
+            self._last_displacement_stats = None
+            self._owned_displacement_run_id = None
+            self._motion_prev_x = None
+            self._motion_prev_y = None
 
         if (use_energymeter and self._energy is not None
                 and hasattr(self._energy, 'set_sub_shot_provider')):
@@ -348,6 +362,7 @@ class ExperimentCoordinator:
             self._safe_stop_energy(drain=False)
             self._stop_spec_if_owned()
             self._release_energy_phase()
+            self._finalize_displacement_stats()
             self._phase = 'stopped'
             self._active = False
             self._ended_at = time.time()
@@ -689,6 +704,172 @@ class ExperimentCoordinator:
         if isinstance(y, (int, float)) and not isinstance(y, bool):
             self._last_stage_y = float(y)
 
+    # -- 一键采集位移传感器标准差 -------------------------------------------------
+
+    def _stage_axis_moving(self, st):
+        """返回 (x_moving, y_moving) 布尔：有 x_state/y_state 用状态位，
+        缺失时用相邻两次位置差 abs(dx)/abs(dy) > 1e-4 判定。"""
+        x_state = st.get('x_state')
+        y_state = st.get('y_state')
+        x_pos = st.get('x_pos')
+        y_pos = st.get('y_pos')
+        x_moving = None
+        y_moving = None
+        if isinstance(x_state, (int, float)) and not isinstance(x_state, bool):
+            x_moving = bool(int(x_state) == 1)
+        else:
+            prev = self._motion_prev_x
+            if (isinstance(x_pos, (int, float)) and not isinstance(x_pos, bool)
+                    and isinstance(prev, (int, float)) and not isinstance(prev, bool)):
+                x_moving = abs(float(x_pos) - float(prev)) > 1e-4
+            else:
+                x_moving = False
+        if isinstance(y_state, (int, float)) and not isinstance(y_state, bool):
+            y_moving = bool(int(y_state) == 1)
+        else:
+            prev = self._motion_prev_y
+            if (isinstance(y_pos, (int, float)) and not isinstance(y_pos, bool)
+                    and isinstance(prev, (int, float)) and not isinstance(prev, bool)):
+                y_moving = abs(float(y_pos) - float(prev)) > 1e-4
+            else:
+                y_moving = False
+        return x_moving, y_moving
+
+    def _record_displacement_motion(self, now, st=None):
+        """running 阶段每次轮询记录一次运动时间线 (t_abs, x_moving, y_moving)，
+        并记录位移传感器当前读数作为回退样本（供无 get_history_range 的桩/测试使用）。"""
+        if self._stage is None:
+            return
+        if st is None:
+            st = self._stage_read_status_safe()
+        if not isinstance(st, dict):
+            return
+        x_moving, y_moving = self._stage_axis_moving(st)
+        x_pos = st.get('x_pos')
+        y_pos = st.get('y_pos')
+        if isinstance(x_pos, (int, float)) and not isinstance(x_pos, bool):
+            self._motion_prev_x = float(x_pos)
+        if isinstance(y_pos, (int, float)) and not isinstance(y_pos, bool):
+            self._motion_prev_y = float(y_pos)
+        x_pos_val = float(x_pos) if isinstance(x_pos, (int, float)) and not isinstance(x_pos, bool) else None
+        y_pos_val = float(y_pos) if isinstance(y_pos, (int, float)) and not isinstance(y_pos, bool) else None
+        with self._lock:
+            self._displacement_motion_timeline.append(
+                (float(now), x_pos_val, y_pos_val, bool(x_moving), bool(y_moving)))
+        if self._displacement is not None:
+            try:
+                dst = self._displacement.status()
+                ch1 = dst.get('ch1') or {}
+                d1 = ch1.get('distance_mm')
+                if (isinstance(d1, (int, float)) and not isinstance(d1, bool)
+                        and math.isfinite(d1)):
+                    with self._lock:
+                        self._displacement_polled_samples.append(
+                            (float(now), round(float(d1), 6)))
+            except Exception:
+                pass
+
+    @staticmethod
+    def _axis_state_at(t, timeline):
+        """timeline 已按 t 升序；用 bisect_right 取该时刻之前最近一次运动状态。
+        时间线条目为 (t_abs, x_pos, y_pos, x_moving, y_moving)；兼容旧的 3 元组。"""
+        import bisect
+        if not timeline:
+            return False, False
+        idx = bisect.bisect_right([item[0] for item in timeline], t)
+        if idx == 0:
+            return False, False
+        item = timeline[idx - 1]
+        if len(item) >= 5:
+            return bool(item[3]), bool(item[4])
+        return bool(item[1]), bool(item[2])
+
+    @staticmethod
+    def _stats_from_values(vals):
+        vals = [float(v) for v in vals
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+                and math.isfinite(v)]
+        n = len(vals)
+        if n == 0:
+            return {'count': 0, 'std_mm': None, 'mean_mm': None,
+                    'min_mm': None, 'max_mm': None}
+        mean = sum(vals) / n
+        if n >= 2:
+            var = sum((v - mean) ** 2 for v in vals) / (n - 1)
+            std = math.sqrt(var)
+        else:
+            std = None
+        return {'count': n, 'std_mm': std, 'mean_mm': mean,
+                'min_mm': min(vals), 'max_mm': max(vals)}
+
+    def _compute_displacement_stats(self, samples, timeline):
+        """samples: [(t_abs, distance_mm), ...]; timeline: [(t_abs, x_moving, y_moving), ...]。
+        总体=全部样本；X 轴=x_moving 且非 y_moving；Y 轴=y_moving 且非 x_moving。"""
+        tl = sorted(timeline, key=lambda item: item[0])
+        overall_vals = [d for (_t, d) in samples]
+        x_vals = []
+        y_vals = []
+        for (t, d) in samples:
+            x_moving, y_moving = self._axis_state_at(t, tl)
+            if x_moving and not y_moving:
+                x_vals.append(d)
+            if y_moving and not x_moving:
+                y_vals.append(d)
+        return {
+            'overall': self._stats_from_values(overall_vals),
+            'x': self._stats_from_values(x_vals),
+            'y': self._stats_from_values(y_vals),
+        }
+
+    def _finalize_displacement_stats(self, end_ts=None):
+        """running 阶段结束时调用一次：拉取整段位移历史并计算总体/X/Y 标准差。"""
+        if self._displacement is None:
+            return
+        with self._lock:
+            if self._last_displacement_stats is not None:
+                return
+            start_ts = self._stage_started_at
+            if start_ts is None:
+                return
+            if end_ts is None:
+                end_ts = time.time()
+            try:
+                samples = []
+                getter = getattr(self._displacement, 'get_history_range', None)
+                if callable(getter):
+                    samples = list(getter(start_ts, end_ts))
+                if not samples:
+                    samples = list(self._displacement_polled_samples)
+            except Exception:
+                samples = list(self._displacement_polled_samples)
+            samples = [(float(t), float(d)) for (t, d) in samples
+                       if isinstance(t, (int, float)) and not isinstance(t, bool)
+                       and isinstance(d, (int, float)) and not isinstance(d, bool)
+                       and math.isfinite(t) and math.isfinite(d)
+                       and start_ts - 1e-6 <= float(t) <= float(end_ts) + 1e-6]
+            timeline = list(self._displacement_motion_timeline)
+            stats = self._compute_displacement_stats(samples, timeline)
+            stats['spec_run_id'] = self._owned_spec_run_id
+            self._last_displacement_stats = stats
+            self._owned_displacement_run_id = self._owned_spec_run_id
+
+    def get_displacement_stats(self, spec_run_id=None):
+        with self._lock:
+            stats = self._last_displacement_stats
+            if stats is None:
+                return None
+            if spec_run_id is None:
+                return stats
+            return stats if stats.get('spec_run_id') == spec_run_id else None
+
+    def get_motion_timeline(self):
+        """返回一键采集 running 阶段记录的运动时间线副本。
+
+        条目为 (t_abs, x_pos, y_pos, x_moving, y_moving)，供导出时把位移采样
+        与位移台位置/运动轴对齐。"""
+        with self._lock:
+            return list(self._displacement_motion_timeline)
+
     def _loop(self):
         my_epoch = self._epoch
         stage_started = False
@@ -877,6 +1058,7 @@ class ExperimentCoordinator:
                                     self._ended_at = time.time()
                                     self._last_error = '光谱仪异常停止：%s' % err
                                     self._message = self._last_error
+                            self._finalize_displacement_stats()
                             self._broadcast()
                             return
                     spec_delta = self._spec_frame_count() - self._base_spec
@@ -1042,11 +1224,15 @@ class ExperimentCoordinator:
                                                      (self._spec_frames_delta, self._energy_shots_delta, match_text))
                             if self._auto_home_cancel is cancel_event:
                                 self._auto_home_cancel = None
+                            self._finalize_displacement_stats()
                             self._broadcast()
                         return
                     if not stage_started:
-                        if self._stage_running() or (grace_deadline is not None
-                                                     and time.monotonic() >= grace_deadline):
+                        st_pre = self._stage_read_status_safe()
+                        self._record_displacement_motion(now, st_pre)
+                        if st_pre is not None and (st_pre.get('script_running')
+                                or (grace_deadline is not None
+                                    and time.monotonic() >= grace_deadline)):
                             stage_started = True
                         else:
                             time.sleep(0.02)
@@ -1054,6 +1240,7 @@ class ExperimentCoordinator:
                     st = self._stage_read_status_safe()
                     if st is not None:
                         self._update_stage_cache(st)
+                        self._record_displacement_motion(now, st)
                         if not st.get('script_running'):
                             if st.get('homing'):
                                 # 平台进入回零：停止光谱仪与能量计并退出，绝不 stage.stop()
@@ -1066,6 +1253,7 @@ class ExperimentCoordinator:
                                         self._active = False
                                         self._ended_at = time.time()
                                 self._message = '位移平台正在回零，已停止联合采集'
+                                self._finalize_displacement_stats()
                                 self._broadcast()
                                 return
                             if st.get('script_paused'):
@@ -1081,6 +1269,7 @@ class ExperimentCoordinator:
                                         self._active = False
                                         self._ended_at = time.time()
                                 self._message = '位移平台被软限位/急停打断，已停止联合采集'
+                                self._finalize_displacement_stats()
                                 self._broadcast()
                                 return
                             self._stop_spec_if_owned()
@@ -1103,6 +1292,7 @@ class ExperimentCoordinator:
                                     self._ended_at = time.time()
                                     self._message = '一键联合采集完成（光谱 +%d 帧 · 能量计 +%d 发）' % (
                                         self._spec_frames_delta, self._energy_shots_delta)
+                            self._finalize_displacement_stats()
                             self._broadcast()
                             return
                     time.sleep(0.02)

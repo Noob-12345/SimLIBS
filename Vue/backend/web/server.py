@@ -69,6 +69,7 @@ from simlibs_ui.experiment_device_configs import DEVICE_SETTINGS, scan_device_co
 from simlibs_ui.experiment_coordinator import (
     COORDINATOR_CLOSE_SENTINEL, CoordinatorError, ExperimentCoordinator,
 )
+from simlibs_ui.experiment_export import XLSX_MEDIA_TYPE, build_one_click_export_xlsx
 
 EXPERIMENT_COORDINATOR = ExperimentCoordinator(
     stage_manager=STAGE_MANAGER,
@@ -210,6 +211,23 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             raise ApiError(400, f"请求体不是合法 JSON：{exc}", "validation")
 
+    def _serve_one_click_export(self) -> None:
+        """POST/GET /api/experiment/one-click/export：导出 3 表 .xlsx 工作簿。
+
+        采集进行中或无数据可导出时返回 JSON 400；成功返回二进制附件流。"""
+        status = EXPERIMENT_COORDINATOR.status()
+        active_phases = ('pre_roll', 'waiting_spectrum', 'running', 'waiting_home')
+        if status.get('active') or status.get('busy') or status.get('phase') in active_phases:
+            raise ApiError(400, '采集进行中，暂时无法导出实验数据', 'export_busy')
+        try:
+            filename, raw = build_one_click_export_xlsx(
+                EXPERIMENT_COORDINATOR, SPECTROMETER_MANAGER, ENERGYMETER_MANAGER,
+                STAGE_MANAGER, DISPLACEMENT_MANAGER)
+        except ValueError as exc:
+            raise ApiError(400, str(exc), 'export_empty')
+        self._send(200, raw, XLSX_MEDIA_TYPE,
+                  {'Content-Disposition': f'attachment; filename="{filename}"'})
+
     # ---- 路由 ----
     def do_GET(self) -> None:  # noqa: N802
         if not self._authorized(): return
@@ -268,6 +286,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._displacement_stream()
             elif parts == ['api', 'experiment', 'one-click', 'status']:
                 self._json(EXPERIMENT_COORDINATOR.status())
+            elif parts == ['api', 'experiment', 'one-click', 'export']:
+                self._serve_one_click_export()
             elif parts == ['api', 'experiment', 'one-click', 'stream']:
                 self._one_click_stream()
             elif parts == ['api', 'experiment', 'device-configs']:
@@ -546,8 +566,17 @@ class Handler(BaseHTTPRequestHandler):
             self._json(SPECTROMETER_MANAGER.status())
         elif parts == ['api', 'experiment', 'spectrometer', 'send-to-browser']:
             try:
-                self._json(SPECTROMETER_MANAGER.send_to_browser(
-                    SPECTRUM_BROWSER, name=body.get('name'), all_frames=body.get('all_frames', False)))
+                result = SPECTROMETER_MANAGER.send_to_browser(
+                    SPECTRUM_BROWSER, name=body.get('name'), all_frames=body.get('all_frames', False))
+                displacement_stats = EXPERIMENT_COORDINATOR.get_displacement_stats(
+                    spec_run_id=SPECTROMETER_MANAGER.run_id)
+                if displacement_stats is not None:
+                    result['displacement_stats'] = displacement_stats
+                    for item in result.get('documents') or []:
+                        info = item.get('info') if isinstance(item, dict) else None
+                        if isinstance(info, dict):
+                            info.setdefault('metadata', {})['displacement_stats'] = displacement_stats
+                self._json(result)
             except SpectrometerError as exc:
                 raise ApiError(400, str(exc), 'validation')
         elif parts == ['api', 'experiment', 'spectrometer', 'save-raw8']:
@@ -745,6 +774,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, str(exc), 'coordinator_error')
         elif parts == ['api', 'experiment', 'one-click', 'stop']:
             self._json(EXPERIMENT_COORDINATOR.stop())
+        elif parts == ['api', 'experiment', 'one-click', 'export']:
+            self._serve_one_click_export()
         elif parts == ['api', 'experiment', 'device-configs']:
             avantes_ini_dir = body.get('avantes_ini_dir')
             thorlabs_config_dir = body.get('thorlabs_config_dir')

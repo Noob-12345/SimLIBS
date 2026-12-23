@@ -45,7 +45,7 @@ export async function saveDemoFile(filename: string, content: string | Blob, mim
       return { status: 'browser-download' }
     }
     const extension = filename.split('.').pop()?.toLowerCase()
-    if (!extension || !['csv', 'json', 'png', 'gif', 'zip'].includes(extension)) throw new Error('仅支持 CSV、JSON、PNG、GIF、ZIP 保存')
+    if (!extension || !['csv', 'json', 'png', 'gif', 'zip', 'xlsx'].includes(extension)) throw new Error('仅支持 CSV、JSON、PNG、GIF、ZIP、XLSX 保存')
     const directory = savedPreferences.value.outputDirectory
     const directoryError = outputDirectoryIssue(directory)
     if (directoryError) throw new Error(directoryError)

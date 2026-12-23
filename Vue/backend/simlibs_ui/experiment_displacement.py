@@ -1212,6 +1212,111 @@ class DisplacementManager(object):
                 },
             }
 
+    def get_history_range(self, start_ts, end_ts=None):
+        """返回 [start_ts, end_ts] 内所有有限 CH1 采样 (t_abs, 已归零距离_mm)。
+
+        线程安全；用于一键采集结束时按位移传感器整段历史计算标准差。
+        d1 为传感器原始距离（电压换算），减去 self._tare[1] 得到相对零点距离。
+        """
+        with self._lock:
+            try:
+                start = float(start_ts)
+            except (TypeError, ValueError):
+                return []
+            if end_ts is None:
+                end = float("inf")
+            else:
+                try:
+                    end = float(end_ts)
+                except (TypeError, ValueError):
+                    end = float("inf")
+            tare = float(self._tare.get(1, 0.0) or 0.0)
+            out = []
+            for point in self._history:
+                t_abs = point.get("t_abs")
+                if t_abs is None:
+                    continue
+                try:
+                    t_abs = float(t_abs)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(t_abs):
+                    continue
+                if t_abs < start - 1e-9 or t_abs > end + 1e-9:
+                    continue
+                d1 = point.get("d1")
+                if d1 is None:
+                    continue
+                try:
+                    d1 = float(d1)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(d1):
+                    continue
+                out.append((t_abs, d1 - tare))
+            return out
+
+    def get_history_range_full(self, start_ts, end_ts=None):
+        """返回 [start_ts, end_ts] 内所有有限采样 (t_abs, d1_tared, d1_raw,
+        v1, d2_tared, v2, formula)。
+
+        线程安全；供一键采集导出 Sheet 3 使用：d1/d2 为电压换算的原始距离，
+        d1_tared/d2_tared 减去各自归零量，v1/v2 为原始电压，formula 为双通道公式。"""
+        with self._lock:
+            try:
+                start = float(start_ts)
+            except (TypeError, ValueError):
+                return []
+            if end_ts is None:
+                end = float("inf")
+            else:
+                try:
+                    end = float(end_ts)
+                except (TypeError, ValueError):
+                    end = float("inf")
+            tare1 = float(self._tare.get(1, 0.0) or 0.0)
+            tare2 = float(self._tare.get(2, 0.0) or 0.0)
+            out = []
+            for point in self._history:
+                t_abs = point.get("t_abs")
+                if t_abs is None:
+                    continue
+                try:
+                    t_abs = float(t_abs)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(t_abs):
+                    continue
+                if t_abs < start - 1e-9 or t_abs > end + 1e-9:
+                    continue
+                d1 = point.get("d1")
+                v1 = point.get("v1")
+                d2 = point.get("d2")
+                v2 = point.get("v2")
+                formula = point.get("formula")
+                d1_raw = None
+                d1_tared = None
+                if d1 is not None:
+                    try:
+                        d1_raw = float(d1)
+                        if math.isfinite(d1_raw):
+                            d1_tared = d1_raw - tare1
+                    except (TypeError, ValueError):
+                        d1_raw = None
+                        d1_tared = None
+                d2_raw = None
+                d2_tared = None
+                if d2 is not None:
+                    try:
+                        d2_raw = float(d2)
+                        if math.isfinite(d2_raw):
+                            d2_tared = d2_raw - tare2
+                    except (TypeError, ValueError):
+                        d2_raw = None
+                        d2_tared = None
+                out.append((t_abs, d1_tared, d1_raw, v1, d2_tared, d2_raw, v2, formula))
+            return out
+
     def _channel_reading(self, channel):
         voltage = None
         raw = None

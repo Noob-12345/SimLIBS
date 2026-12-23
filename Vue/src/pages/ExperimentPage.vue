@@ -16,7 +16,8 @@ import {
   refreshExperimentStatus,
 } from '../lib/experiment'
 import { checkRuntime, openRuntimeDiagnostics, recheckRuntime, runtime, service, type ExperimentDeviceDiagnostic } from '../lib/backend'
-import { coordinatorState, ensureCoordinatorConnected, startOneClickAcquisition, stopOneClickAcquisition, type OneClickStartPayload } from '../lib/experimentCoordinator'
+import { coordinatorState, ensureCoordinatorConnected, exportOneClickData, startOneClickAcquisition, stopOneClickAcquisition, type OneClickStartPayload } from '../lib/experimentCoordinator'
+import { saveDemoFile } from '../lib/fileAccess'
 import { specDraft, specMeasurePayload, specRunBlockedForStart, specState } from '../lib/experimentSpectrometer'
 import { assessExposureRisk, clearExposureWarning, exposureWarning, raiseExposureWarning, acknowledgeAndClear } from '../lib/spectrometerExposure'
 const exposureAckButton = ref<HTMLButtonElement | null>(null)
@@ -589,6 +590,7 @@ const oneClickDeltaText = computed(() => {
   return parts.join('  ')
 })
 const oneClickError = computed(() => coordinatorState.error || coordinatorState.lastError)
+const exporting = ref(false)
 
 function dismissOverlay(key: string) { dismissedMasks.add(key) }
 
@@ -703,6 +705,29 @@ async function onStartOneClick() {
 }
 function onStopOneClick() { void stopOneClickAcquisition() }
 
+const exportDisabled = computed(() => exporting.value
+  || coordinatorState.active || coordinatorState.busy
+  || (specState.framesAcquired === 0 && energyState.shotCount === 0 && !coordinatorState.endedAt))
+
+async function onExportExperimentData() {
+  if (exportDisabled.value) return
+  exporting.value = true
+  state.notice = ''
+  state.error = ''
+  try {
+    const { filename, blob } = await exportOneClickData()
+    const result = await saveDemoFile(filename, blob, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    if (result.status === 'saved') state.notice = '已保存 ' + result.bytes.toLocaleString() + ' 字节：' + result.path
+    else if (result.status === 'cancelled') state.notice = '已取消保存，未写入文件'
+    else if (result.status === 'browser-download') state.notice = '开发辅助：已请求浏览器下载'
+    else if (result.status === 'failed') { state.error = result.message }
+  } catch (e) {
+    state.error = e instanceof Error ? e.message : '导出失败'
+  } finally {
+    exporting.value = false
+  }
+}
+
 onMounted(() => {
   void ensureExperimentConnected().catch((e) => { state.error = e instanceof Error ? e.message : '连接失败' })
   void ensureCoordinatorConnected()
@@ -792,6 +817,9 @@ onMounted(() => {
             <button type="button" class="btn sm ghost" title="返回实验总览" @click="openModule('hub')"><AppIcon name="arrow" :size="14" />返回</button>
             <h2>联合实验工作台</h2>
             <button type="button" class="btn sm" :class="oneClickStoppable ? 'danger' : 'primary'" :disabled="!oneClickStoppable && oneClickStartBlocked" :title="!oneClickStoppable && oneClickStartBlocked ? oneClickBlockedReason : ''" @click="oneClickStoppable ? onStopOneClick() : onStartOneClick()">{{ oneClickStopLabel }}</button>
+            <button type="button" class="btn sm ghost" :disabled="exportDisabled" :title="exportDisabled ? '采集进行中或暂无可导出数据' : '导出 Spectrometer / EnergyMeter / StageAndDisplacement 三表 .xlsx'" @click="onExportExperimentData">
+              <AppIcon name="download" :size="14" />{{ exporting ? '导出中…' : '导出实验数据' }}
+            </button>
           </div>
           <div class="workbench-controlbar-row is-secondary">
             <div class="workbench-controlbar-devices" role="group" aria-label="设备连接管理">
