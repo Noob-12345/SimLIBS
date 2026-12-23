@@ -223,6 +223,22 @@ def moving_average(values, window=1):
     return sum(tail) / float(len(tail))
 
 
+def _bucket_extrema(bucket):
+    # 返回一个时间桶内按 d1 的最小/最大点（按时间顺序），保留尖峰与谷值。
+    by_time = sorted(bucket, key=lambda p: float(p.get("t", 0.0)))
+    if not by_time:
+        return []
+    low = min(by_time, key=lambda p: (float(p.get("d1", 0.0)), float(p.get("t", 0.0))))
+    high = max(by_time, key=lambda p: (float(p.get("d1", 0.0)), float(p.get("t", 0.0))))
+    if low is high:
+        return [low]
+    if float(low.get("t", 0.0)) <= float(high.get("t", 0.0)):
+        return [low, high]
+    return [high, low]
+
+
+
+
 class StreamParser(object):
     """流式解析器：维护残余字节缓冲，保证 3/6 字节对齐。"""
 
@@ -309,6 +325,11 @@ def evaluate_formula(expr, ch1, ch2, v1, v2):
 
 
 SMOOTH_WINDOWS = (1, 5, 10, 20, 50)
+# 可选时间窗口（秒）：下拉菜单固定档位，与前端 TIME_WINDOWS 保持一致。
+TIME_WINDOWS = [5, 10, 30, 60, 120, 300]
+TIME_WINDOW_MIN = 1.0
+TIME_WINDOW_MAX = 300.0
+TIME_WINDOW_DEFAULT = 30.0
 
 
 def _sorted_rates(table):
@@ -836,6 +857,7 @@ DEFAULT_CONFIG = {
     "gain": 1,
     "output_dir": "recordings",
     "smooth_window": 1,
+    "time_window_s": 30,
     "sensor": {
         "ch1": {
             "vout_min": 0.0,
@@ -972,6 +994,15 @@ class DisplacementConfig(object):
             raise DisplacementError("平滑窗口必须为整数")
         if smooth not in SMOOTH_WINDOWS:
             raise DisplacementError("平滑窗口必须为 %s 之一" % (SMOOTH_WINDOWS,))
+        time_window = cfg.get("time_window_s", TIME_WINDOW_DEFAULT)
+        try:
+            time_window = float(time_window)
+        except (TypeError, ValueError):
+            raise DisplacementError("时间窗口必须为数字")
+        if not math.isfinite(time_window):
+            raise DisplacementError("时间窗口必须为有限数字")
+        time_window = min(TIME_WINDOW_MAX, max(TIME_WINDOW_MIN, time_window))
+        cfg["time_window_s"] = time_window
         sensor = cfg.get("sensor")
         if not isinstance(sensor, dict):
             raise DisplacementError("sensor 配置缺失")
@@ -1062,9 +1093,13 @@ class CSVRecorder(object):
 
 _DISPLACEMENT_QUEUE_MAX = 16
 _PUMP_INTERVAL = 0.05
-_WAVE_WINDOW_SECONDS = 5.0
-_WAVE_POINTS_PER_PUMP = 12
-_HISTORY_MAX = 600
+# 波形滚动缓冲保留上限：最长 300 s，避免较早数据被过早推出。
+_MAX_WAVE_WINDOW_SECONDS = 300.0
+_WAVE_POINTS_PER_PUMP = 6
+# 内部历史缓冲：120 点/秒 × 300 s = 36000 点
+_HISTORY_MAX = 36000
+# 单次 status() 下发的 history 上限，保证 SSE 帧轻量。
+_STATUS_HISTORY_MAX = 800
 _RATE_WINDOW_SECONDS = 0.75
 
 
@@ -1123,6 +1158,7 @@ class DisplacementManager(object):
         self.filter = DEFAULT_CONFIG["filter"]
         self.gain = 1
         self.smooth_window = 1
+        self.time_window_s = TIME_WINDOW_DEFAULT
         self.formula = None
         self.formula_error = None
         self.alarm = False
@@ -1151,6 +1187,7 @@ class DisplacementManager(object):
                 "gain": self.gain,
                 "smooth_window": self.smooth_window,
                 "measured_rate_hz": self._measured_rate(),
+                "time_window_s": self.time_window_s,
                 "sample_count": len(self._history),
                 "ch1": ch1,
                 "ch2": ch2,
@@ -1163,7 +1200,7 @@ class DisplacementManager(object):
                     "count": self.recorder.count if self.recorder is not None else 0,
                     "output_dir": self.recording_dir,
                 },
-                "history": list(self._history),
+                "history": self._visible_history_locked(),
                 "last_error": self.last_error,
                 "config": cfg,
                 "options": {
@@ -1171,6 +1208,7 @@ class DisplacementManager(object):
                     "dual_cont_rates": _sorted_rates(DUAL_CONT_RATES),
                     "filter_samples": _sorted_filters(),
                     "smooth_windows": list(SMOOTH_WINDOWS),
+                    "time_windows": list(TIME_WINDOWS),
                 },
             }
 
@@ -1210,6 +1248,44 @@ class DisplacementManager(object):
             "overvoltage": overvoltage,
         }
 
+    def _visible_history_locked(self):
+        # 按当前时间窗口截取可见历史，并做有界下采样。
+        # 内部缓冲保留最长 300 s；status() 只下发最近 time_window_s 秒的
+        # 波形，且点数不超过 _STATUS_HISTORY_MAX，保证 SSE 帧保持轻量。
+        history = self._history
+        if not history:
+            return []
+        newest_t = history[-1].get("t")
+        if newest_t is None or not math.isfinite(float(newest_t)):
+            newest_t = history[-1].get("t_abs", 0.0)
+        window = max(1.0, float(self.time_window_s or TIME_WINDOW_DEFAULT))
+        floor_t = float(newest_t) - window - 1e-6
+        windowed = [p for p in history if float(p.get("t", 0.0)) >= floor_t]
+        if len(windowed) <= _STATUS_HISTORY_MAX:
+            return windowed
+        # 每个桶最多输出 min/max 2 个点，预留首尾端点，保证总数 <= _STATUS_HISTORY_MAX 且覆盖完整 [t0, t1]。
+        bucket_count = max(1, (_STATUS_HISTORY_MAX - 2) // 2)
+        span = max(1e-9, float(windowed[-1].get("t", 0.0)) - float(windowed[0].get("t", 0.0)))
+        bucket_span = span / bucket_count
+        buckets = [[] for _ in range(bucket_count)]
+        for point in windowed:
+            idx = int((float(point.get("t", 0.0)) - float(windowed[0].get("t", 0.0))) / bucket_span)
+            if idx < 0:
+                idx = 0
+            elif idx >= bucket_count:
+                idx = bucket_count - 1
+            buckets[idx].append(point)
+        out = []
+        for bucket in buckets:
+            if bucket:
+                out.extend(_bucket_extrema(bucket))
+        if out and windowed:
+            if float(out[0].get("t", 0.0)) - float(windowed[0].get("t", 0.0)) > 1e-9:
+                out.insert(0, windowed[0])
+            if float(out[-1].get("t", 0.0)) - float(windowed[-1].get("t", 0.0)) < -1e-9:
+                out.append(windowed[-1])
+        return out[:_STATUS_HISTORY_MAX]
+
     def list_ports(self):
         return list_serial_ports()
 
@@ -1221,14 +1297,17 @@ class DisplacementManager(object):
         with self._lock:
             cfg = self._config.get_config()
             self.smooth_window = cfg.get("smooth_window", 1)
+            self.time_window_s = cfg.get("time_window_s", TIME_WINDOW_DEFAULT)
             if self._driver is not None:
                 self._driver._cfg = cfg
         self._broadcast()
         return self.status()
 
     def start(self, port=None, mode=None, channel=None, rate=None,
-             filter=None, smooth_window=None):
+             filter=None, smooth_window=None, time_window_s=None):
         overrides = {}
+        if time_window_s is not None:
+            overrides["time_window_s"] = time_window_s
         if port is not None:
             overrides["port"] = str(port)
         if mode is not None:
@@ -1283,6 +1362,7 @@ class DisplacementManager(object):
                 self.filter = cfg["filter"]
                 self.gain = gain
                 self.smooth_window = cfg.get("smooth_window", 1)
+                self.time_window_s = cfg.get("time_window_s", TIME_WINDOW_DEFAULT)
                 self.last_error = None
             if mode == "single_poll":
                 self._poll_thread = threading.Thread(
@@ -1461,7 +1541,7 @@ class DisplacementManager(object):
                 "v2": sample.v2 if sample.dual else None,
                 "formula": sample.formula,
             })
-        cutoff = time.time() - _WAVE_WINDOW_SECONDS
+        cutoff = time.time() - _MAX_WAVE_WINDOW_SECONDS
         while self._history and self._history[0].get("t_abs", 0.0) < cutoff:
             self._history.popleft()
         sample = samples[-1]
