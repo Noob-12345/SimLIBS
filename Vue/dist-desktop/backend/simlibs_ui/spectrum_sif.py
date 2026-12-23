@@ -142,10 +142,10 @@ def decode(data):
     strict_axes = (unit_text.strip() == 'Wavelength'
                    and data_type.decode('utf-8','replace').strip() == 'Counts'
                    and image_axis.decode('utf-8','replace').strip() == 'Pixel number')
-    # Narrow vendor-verified profile: single frame, single full-width track,
-    # no binning, 1-based start, detector height 1, exact 65567/65540 header
-    # and the three known axis names. Nothing about brand, width or coefficients.
-    proven_layout = (version == 65567 and calibration_version == 65540 and frames == 1
+    # Narrow vendor-verified profile: single-track full-width 1D spectrum
+    # (single-frame or multi-frame kinetic series), no binning, 1-based start,
+    # detector height 1, exact 65567/65540 header and the three known axis names.
+    proven_layout = (version == 65567 and calibration_version == 65540 and frames >= 1
                      and len(rois) == 1 and detector_height == 1
                      and rois[0]['height'] == 1 and rois[0]['width'] == detector_width
                      and rois[0]['x0'] == 1 and rois[0]['y0'] == 1 and rois[0]['x1'] == detector_width

@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-23T15:47:21.518Z",
+  "collectedAt": "2026-12-23T15:56:57.260Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -12,14 +12,14 @@
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
       "bytes": 5362176,
-      "sha256": "e4311e912da393c5e34737ff1df4ac18fb6110dbe6488e13b3d1dbf0902a9e6a"
+      "sha256": "29ff32448fe0997336c66a9b5f214097acbc91e269e692487d183f8c85b51a51"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6324529,
-      "sha256": "04d19b6d95b30311bae37af72c6daa4f62fb7a50283867cf2de98c17726e54bc"
+      "bytes": 6324060,
+      "sha256": "a5ed2145ad475e2051af74682022156f672e2216d6a575d1238bd790feec4d80"
     },
     {
       "kind": "python-backend-resource",
@@ -264,8 +264,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/spectrum_sif.py",
-      "bytes": 11661,
-      "sha256": "a52000ac1f7403e8c354bf3c94648f0ca91aeee489dd463400db239ba03db990"
+      "bytes": 11660,
+      "sha256": "47c419cee328ef83f4f71a3f7b0081c1c652912e1671543eb62871b0ef571923"
     },
     {
       "kind": "python-backend-resource",
