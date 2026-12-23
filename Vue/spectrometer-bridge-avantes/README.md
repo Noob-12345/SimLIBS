@@ -65,8 +65,8 @@ stdin/stdout 均为 UTF-8 **JSON Lines**（每行一个 JSON 对象），支持�
   （软件触发：Mode=0/Source=internal；硬件触发：Mode=1/Source=external），
   避免硬件触发时采集不启动；采集间隙可用 set_trigger 切换。
 - **缓存最近帧**：poll_scan 成功时缓存 scope 数据，read_latest 供实时浏览页
-- **16-bit 高分辨率 ADC**：connect 在 AVS_Activate 成功后立即调用 AVS_UseHighResAdc(handle, true)，启用 16-bit 全量程 ADC（0..65,535 counts，与 AvaSoft 8 一致，替代旧 14-bit 0..16,383.75）；DLL 未导出该符号或返回负值时优雅降级为 14-bit，并在响应中回传 high_res_adc / high_res_adc_error 供上层判定饱和阈值。
   立即展示最近已采到的光谱（无需等待新帧）。
+- **16-bit 高分辨率 ADC**：connect 在 AVS_Activate 成功后立即调用 AVS_UseHighResAdc(handle, true)，启用 16-bit 全量程 ADC（0..65,535 counts，与 AvaSoft 8 一致，替代旧 14-bit 0..16,383.75）；DLL 未导出该符号或返回负值时优雅降级为 14-bit，并在响应中回传 high_res_adc / high_res_adc_error 供上层判定饱和阈值。
 - 每个响应带 id（请求 id 原样回显）与 ok 标志，失败时 ok:false +
   error 中文描述。
 - 进程不主动退出；stdin EOF（Python 关闭管道）即结束，

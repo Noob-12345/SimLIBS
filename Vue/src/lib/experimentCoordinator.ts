@@ -85,7 +85,7 @@ function applyStatus(status: OneClickStatus) {
       void ensureEnergyConnected(true)
     }
     if (status.phase !== prevPhase && (status.phase === 'waiting_home' || status.phase === 'completed' || status.phase === 'stopped' || status.phase === 'error')) {
-      void refreshEnergyStatus()
+      void refreshEnergyStatus().catch(() => { /* 连接失败时静默降级 */ })
     }
   }
 }
