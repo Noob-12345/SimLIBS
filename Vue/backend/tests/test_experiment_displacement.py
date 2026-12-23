@@ -2,6 +2,7 @@
 """位移传感器（松下 HG-C1100 / DAQ-280G）后端单元测试。纯 unittest，无 pytest。"""
 import csv
 import json
+import math
 import os
 import tempfile
 import sys
@@ -39,8 +40,61 @@ def _make_manager(mode='single_cont', **cfg):
     tmp = tempfile.mkdtemp()
     config = ed.DisplacementConfig(data_dir=tmp)
     extra = {'rate': 48.8448} if mode == 'dual_cont' else {}
-    config.update_config(dict({'mode': mode, 'mock': True, 'smooth_window': 1}, **extra, **cfg))
+    config.update_config(dict({'mode': mode, 'smooth_window': 1}, **extra, **cfg))
+    config.update_config({'port': 'COM9'})
     return ed.DisplacementManager(config=config), tmp
+
+class _FakeSerialDAQ(ed._BaseDAQ):
+    """无硬件测试桩：生成正弦 24 位 AD 字节流，替换真实 SerialDAQ280。"""
+
+    def __init__(self, port, config=None):
+        ed._BaseDAQ.__init__(self, port, config)
+        self._ser = None
+
+    def open(self):
+        self._t0 = time.time()
+
+    def close(self):
+        self.stop()
+
+    def _send_interrupt(self):
+        pass
+
+    def poll_once(self, channel, filter_samples, gain):
+        t = time.time() - self._t0
+        ad = ed.voltage_to_ad(2.5 + 0.1 * math.sin(t), gain)
+        return ed.ad_to_voltage(ad, gain)
+
+    def start_continuous(self, dual, channel, rate_or_filter, gain):
+        self._gain = gain
+        self._parser = ed.StreamParser(dual=dual)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._gen_loop, args=(dual, rate_or_filter), daemon=True)
+        self._thread.start()
+
+    def _gen_loop(self, dual, rate_or_filter):
+        interval = 1.0 / float(rate_or_filter) if rate_or_filter else 0.01
+        next_t = 0.0
+        while not self._stop.is_set():
+            now = time.time() - self._t0
+            if now >= next_t:
+                ad1 = ed.voltage_to_ad(2.5 + 0.1 * math.sin(next_t), self._gain)
+                if dual:
+                    ad2 = ed.voltage_to_ad(2.5 + 0.2 * math.cos(next_t), self._gain)
+                else:
+                    ad2 = None
+                chunk = bytes(((ad1 >> 16) & 0xFF, (ad1 >> 8) & 0xFF, ad1 & 0xFF))
+                if ad2 is not None:
+                    chunk += bytes(((ad2 >> 16) & 0xFF, (ad2 >> 8) & 0xFF, ad2 & 0xFF))
+                for a1, a2 in self._parser.feed(chunk):
+                    self._deliver(a1, a2)
+                next_t += interval
+                if next_t < now - 5 * interval:
+                    next_t = now
+            else:
+                time.sleep(min(0.005, max(0.0, next_t - now)))
+
 
 class ProtocolTests(unittest.TestCase):
 
@@ -169,25 +223,30 @@ class ConfigTests(unittest.TestCase):
 
 class ManagerTests(unittest.TestCase):
 
+    def setUp(self):
+        patcher = patch.object(ed, 'SerialDAQ280', _FakeSerialDAQ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _manager(self, mode='single_cont', **cfg):
         tmp = tempfile.mkdtemp()
         config = ed.DisplacementConfig(data_dir=tmp)
         extra = {'rate': 48.8448} if mode == 'dual_cont' else {}
-        config.update_config(dict({'mode': mode, 'mock': True, 'smooth_window': 1}, **extra, **cfg))
+        config.update_config(dict({'mode': mode, 'smooth_window': 1}, **extra, **cfg))
+        config.update_config({'port': 'COM9'})
         return ed.DisplacementManager(config=config), tmp
 
-    def test_mock_single_cont(self):
+    def test_single_cont(self):
         manager, _ = self._manager()
         self.addCleanup(manager.stop)
         manager.start()
         status = _wait_for(manager, 'sample_count', 3)
         self.assertTrue(status['running'])
-        self.assertTrue(status['mock'])
         self.assertEqual(status['mode'], 'single_cont')
         self.assertGreater(len(status['history']), 0)
         self.assertIsNotNone(status['ch1']['distance_mm'])
 
-    def test_mock_dual_cont(self):
+    def test_dual_cont(self):
         manager, _ = self._manager(mode='dual_cont')
         self.addCleanup(manager.stop)
         manager.start()
@@ -258,7 +317,7 @@ class ProbeTests(unittest.TestCase):
         ])
         self.assertIsNone(fake['recommended_port'])
         with patch.object(ed, 'list_serial_ports', return_value=fake):
-            result = ed.probe_daq280_displacement(config={'port': '', 'mock': False})
+            result = ed.probe_daq280_displacement(config={'port': ''})
         self.assertEqual(result['state'], 'error')
         self.assertFalse(result['ready'])
         self.assertEqual(result['devices'], [])
@@ -271,7 +330,7 @@ class ProbeTests(unittest.TestCase):
         ])
         self.assertEqual(fake['recommended_port'], 'COM5')
         with patch.object(ed, 'list_serial_ports', return_value=fake):
-            result = ed.probe_daq280_displacement(config={'port': '', 'mock': False})
+            result = ed.probe_daq280_displacement(config={'port': ''})
         self.assertEqual(result['state'], 'ok')
         self.assertTrue(result['ready'])
         self.assertEqual(len(result['devices']), 1)
@@ -280,7 +339,7 @@ class ProbeTests(unittest.TestCase):
     def test_configured_port_exists(self):
         fake = self._fake_ports([('COM5', 'USB Serial Port (COM5)', r'FTDIBUS\VID_0403+PID_6001')])
         with patch.object(ed, 'list_serial_ports', return_value=fake):
-            result = ed.probe_daq280_displacement(config={'port': 'COM5', 'mock': False})
+            result = ed.probe_daq280_displacement(config={'port': 'COM5'})
         self.assertEqual(result['id'], 'displacement')
         self.assertEqual(result['state'], 'ok')
         self.assertTrue(result['ready'])
@@ -288,37 +347,62 @@ class ProbeTests(unittest.TestCase):
     def test_configured_bluetooth_port_rejected(self):
         fake = self._fake_ports([('COM3', r'\Device\BthModem1', r'\Device\BthModem1')])
         with patch.object(ed, 'list_serial_ports', return_value=fake):
-            result = ed.probe_daq280_displacement(config={'port': 'COM3', 'mock': False})
+            result = ed.probe_daq280_displacement(config={'port': 'COM3'})
         self.assertEqual(result['state'], 'error')
         self.assertFalse(result['ready'])
 
     def test_configured_port_missing(self):
         fake = self._fake_ports([])
         with patch.object(ed, 'list_serial_ports', return_value=fake):
-            result = ed.probe_daq280_displacement(config={'port': 'COM999', 'mock': False})
+            result = ed.probe_daq280_displacement(config={'port': 'COM999'})
         self.assertEqual(result['state'], 'error')
         self.assertFalse(result['ready'])
 
-    def test_saved_mock_flag_does_not_fake_real_hardware(self):
-        fake = self._fake_ports([('COM3', r'\Device\BthModem1', r'\Device\BthModem1')])
-        with patch.object(ed, 'list_serial_ports', return_value=fake):
-            result = ed.probe_daq280_displacement(config={'port': '', 'mock': True})
-        self.assertEqual(result['state'], 'error')
-        self.assertFalse(result['ready'])
-
-    def test_manager_running_mock_reports_warning(self):
+    def test_manager_running_reports_ok(self):
         manager, _ = _make_manager()
         self.addCleanup(manager.stop)
-        manager.start()
+        with patch.object(ed, 'SerialDAQ280', _FakeSerialDAQ):
+            manager.start()
         _wait_for(manager, 'sample_count', 1)
         result = ed.probe_daq280_displacement(manager=manager)
-        self.assertEqual(result['state'], 'warning')
+        self.assertEqual(result['state'], 'ok')
         self.assertTrue(result['ready'])
 
     def test_probe_is_readonly(self):
         for _ in range(3):
-            result = ed.probe_daq280_displacement(config={'port': '', 'mock': False})
+            result = ed.probe_daq280_displacement(config={'port': ''})
             self.assertIsInstance(result, dict)
+
+
+class MockRemovalTests(unittest.TestCase):
+
+    def test_start_requires_port_even_with_stale_mock_config(self):
+        tmp = tempfile.mkdtemp()
+        config = ed.DisplacementConfig(data_dir=tmp)
+        config.update_config({'mock': True})
+        manager = ed.DisplacementManager(config=config)
+        self.addCleanup(manager.stop)
+        with self.assertRaises(ed.DisplacementError):
+            manager.start()
+
+    def test_config_ignores_stale_mock_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = ed.DisplacementConfig(data_dir=tmp)
+            data = config.update_config({'mock': True, 'port': 'COM4'})
+            self.assertNotIn('mock', data)
+            self.assertNotIn('mock', config.get_config())
+
+    def test_status_has_no_mock_field(self):
+        manager = ed.DisplacementManager()
+        self.assertNotIn('mock', manager.status())
+
+    def test_probe_guidance_has_no_mock_text(self):
+        ports = [ed._classify_serial_port('', '', '')]
+        fake = {'transport': 'none', 'ports': ports, 'recommended_port': None, 'warning': None}
+        with patch.object(ed, 'list_serial_ports', return_value=fake):
+            result = ed.probe_daq280_displacement(config={'port': ''})
+        self.assertNotIn('Mock', result['guidance'])
+        self.assertNotIn('模拟模式', result['guidance'])
 
 
 class ServerRouteTests(unittest.TestCase):
@@ -360,6 +444,8 @@ class ServerRouteTests(unittest.TestCase):
         cls.server.DISPLACEMENT_CONFIG = cls._isolated_config
         cls.server.DISPLACEMENT_MANAGER = cls._isolated_manager
         cls.handler = cls.server.Handler
+        cls._serial_patcher = patch.object(ed, 'SerialDAQ280', _FakeSerialDAQ)
+        cls._serial_patcher.start()
         cls.httpd = ThreadingHTTPServer(('127.0.0.1', 0), cls.handler)
         cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
         cls.thread.start()
@@ -367,6 +453,7 @@ class ServerRouteTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        cls._serial_patcher.stop()
         cls._isolated_manager.shutdown()
         cls.httpd.shutdown()
         cls.httpd.server_close()
@@ -414,14 +501,23 @@ class ServerRouteTests(unittest.TestCase):
 
     def test_post_start_stop(self):
         handler = self.handler
-        status, _, _ = self._direct(handler, '/api/experiment/displacement/start', {'mock': True, 'mode': 'single_cont'})
+        status, _, _ = self._direct(handler, '/api/experiment/displacement/start', {'port': 'COM9', 'mode': 'single_cont'})
         self.assertEqual(status['code'], 200)
         status, _, _ = self._direct(handler, '/api/experiment/displacement/stop', {})
         self.assertEqual(status['code'], 200)
 
+    def test_post_start_without_port_returns_400(self):
+        handler = self.handler
+        self._isolated_config.update_config({'port': ''})
+        try:
+            self._direct(handler, '/api/experiment/displacement/start', {'mock': True})
+            self.fail('未提供端口应返回 400')
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 400)
+
     def test_post_tare_and_recording(self):
         handler = self.handler
-        self._direct(handler, '/api/experiment/displacement/start', {'mock': True, 'mode': 'single_cont'})
+        self._direct(handler, '/api/experiment/displacement/start', {'port': 'COM9', 'mode': 'single_cont'})
         deadline = time.time() + 5
         while time.time() < deadline:
             st, _, _ = self._direct(handler, '/api/experiment/displacement/status')

@@ -697,7 +697,6 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 DISPLACEMENT_MANAGER.start(
                     port=body.get('port'),
-                    mock=body.get('mock'),
                     mode=body.get('mode'),
                     channel=body.get('channel'),
                     rate=body.get('rate'),

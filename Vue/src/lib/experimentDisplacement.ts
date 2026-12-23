@@ -15,7 +15,6 @@ export interface DisplacementSensorChannelConfig {
 
 export interface DisplacementConfigData {
   port: string
-  mock: boolean
   mode: DisplacementMode
   channel: 1 | 2
   rate: number
@@ -63,7 +62,6 @@ export interface DisplacementPortInfo {
 export interface DisplacementStatus {
   connected: boolean
   running: boolean
-  mock: boolean
   port: string
   transport: 'pyserial' | 'win32' | 'none'
   mode: DisplacementMode
@@ -98,7 +96,6 @@ export interface DisplacementStatus {
 
 export interface StartDisplacementOptions {
   port?: string
-  mock?: boolean
   mode?: DisplacementMode
   channel?: 1 | 2
   rate?: number
@@ -108,7 +105,6 @@ export interface StartDisplacementOptions {
 
 export interface DisplacementConfigPatch {
   port?: string
-  mock?: boolean
   mode?: DisplacementMode
   channel?: 1 | 2
   rate?: number
@@ -140,7 +136,6 @@ const DEFAULT_SENSOR_CHANNEL: DisplacementSensorChannelConfig = {
 
 export const DEFAULT_DISPLACEMENT_CONFIG: DisplacementConfigData = {
   port: '',
-  mock: false,
   mode: 'single_cont',
   channel: 1,
   rate: 98.1543,
@@ -159,7 +154,6 @@ export const DEFAULT_DISPLACEMENT_CONFIG: DisplacementConfigData = {
 export const displacementState = reactive({
   connected: false,
   running: false,
-  mock: false,
   port: '',
   transport: 'none' as 'pyserial' | 'win32' | 'none',
   mode: 'single_cont' as DisplacementMode,
@@ -193,7 +187,6 @@ export const displacementState = reactive({
 // 用户可编辑草稿：持久化到 localStorage，SSE 绝不覆盖用户草稿。
 export const displacementDraft = reactive({
   port: '' as string,
-  mock: false as boolean,
   mode: 'single_cont' as DisplacementMode,
   channel: 1 as 1 | 2,
   rate: 98.1543 as number,
@@ -212,7 +205,6 @@ const DISPLACEMENT_DRAFT_STORAGE_KEY = 'simlibs.displacement.draft.v1'
 
 interface DisplacementDraftSnapshot {
   port: string
-  mock: boolean
   mode: DisplacementMode
   channel: 1 | 2
   rate: number
@@ -247,7 +239,6 @@ function loadDisplacementDraftSnapshot(): DisplacementDraftSnapshot | null {
     const parsed = JSON.parse(raw) as Partial<DisplacementDraftSnapshot>
     return {
       port: typeof parsed.port === 'string' ? parsed.port : '',
-      mock: typeof parsed.mock === 'boolean' ? parsed.mock : false,
       mode: parsed.mode === 'single_cont' || parsed.mode === 'single_poll' || parsed.mode === 'dual_cont' ? parsed.mode : 'single_cont',
       channel: parsed.channel === 1 || parsed.channel === 2 ? parsed.channel : 1,
       rate: Number.isFinite(parsed.rate) && parsed.rate! > 0 ? parsed.rate! : 98.1543,
@@ -269,7 +260,6 @@ function saveDisplacementDraftSnapshot() {
   try {
     const snapshot: DisplacementDraftSnapshot = {
       port: displacementDraft.port,
-      mock: displacementDraft.mock,
       mode: displacementDraft.mode,
       channel: displacementDraft.channel,
       rate: displacementDraft.rate,
@@ -294,7 +284,6 @@ function fillDraftFromConfig(config: DisplacementConfigData) {
   if (hasLoadedDraft) return
   hasLoadedDraft = true
   displacementDraft.port = config.port || ''
-  displacementDraft.mock = !!config.mock
   displacementDraft.mode = config.mode
   displacementDraft.channel = config.channel
   displacementDraft.rate = config.rate
@@ -310,7 +299,6 @@ const loaded = loadDisplacementDraftSnapshot()
 if (loaded) {
   hasLoadedDraft = true
   displacementDraft.port = loaded.port
-  displacementDraft.mock = loaded.mock
   displacementDraft.mode = loaded.mode
   displacementDraft.channel = loaded.channel
   displacementDraft.rate = loaded.rate
@@ -330,7 +318,6 @@ function applyStatus(status: DisplacementStatus | null | undefined) {
   if (!status || typeof status !== 'object') return
   displacementState.connected = status.connected
   displacementState.running = status.running
-  displacementState.mock = status.mock
   displacementState.port = status.port
   displacementState.transport = status.transport
   displacementState.mode = status.mode
@@ -393,7 +380,6 @@ export async function startDisplacement(options?: StartDisplacementOptions): Pro
   try {
     const body: Record<string, unknown> = {}
     if (options?.port != null) body.port = options.port
-    if (options?.mock != null) body.mock = options.mock
     if (options?.mode != null) body.mode = options.mode
     if (options?.channel != null) body.channel = options.channel
     if (options?.rate != null) body.rate = options.rate

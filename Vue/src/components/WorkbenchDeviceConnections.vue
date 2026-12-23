@@ -135,8 +135,8 @@ function connectDevice(id?: string) {
   if (props.device === 'spectrometer' && id && devices.devices.some(d => d.id === id && d.available)) return run(() => selectSpectrometer(id))
   if (props.device === 'displacement') {
     return run(() => startDisplacement(id
-      ? { port: id, mock: false }
-      : { port: displacementDraft.port || displacement.port || undefined, mock: displacementDraft.mock }))
+      ? { port: id }
+      : { port: displacementDraft.port || displacement.port || undefined }))
   }
 }
 function release() {
@@ -183,7 +183,7 @@ function release() {
         <dl class="dc-meta">
           <dt>型号</dt><dd>松下 HG-C1100 · DAQ-280G</dd>
           <dt>端口</dt><dd>{{ displacement.port || '自动检测' }}</dd>
-          <dt>模式</dt><dd>{{ displacement.mock ? '模拟' : '真实串口' }}</dd>
+          <dt>接口</dt><dd>真实串口</dd>
         </dl>
         <span class="dc-match" :class="{ 'is-match': displacement.connected || displacement.running }">{{ displacement.connected || displacement.running ? '已连接' : '未连接' }}</span>
         <div v-if="!displacement.portsLoading && !displacement.ports.length" class="dc-probe">未检测到串口</div>

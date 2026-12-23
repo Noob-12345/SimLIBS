@@ -149,11 +149,11 @@
  })
 
  // ---- 按钮状态 ----
- const canStart = computed(() => !displacementState.busy && !displacementState.running && (displacementDraft.mock || Boolean(displacementDraft.port.trim())))
+const canStart = computed(() => !displacementState.busy && !displacementState.running && Boolean(displacementDraft.port.trim()))
  const startDisabledReason = computed(() => {
    if (displacementState.running) return '采集运行中'
    if (displacementState.busy) return '正在处理请求'
-   if (!displacementDraft.mock && !displacementDraft.port.trim()) return '请先选择 COM 端口或开启模拟模式'
+  if (!displacementDraft.port.trim()) return '请先选择 COM 端口'
    return ''
  })
  const canStop = computed(() => displacementState.running && !displacementState.busy)
@@ -270,7 +270,6 @@
  async function onStart() {
    await startDisplacement({
      port: displacementDraft.port,
-     mock: displacementDraft.mock,
      mode: displacementDraft.mode,
      channel: displacementDraft.channel,
      rate: displacementDraft.rate,
@@ -331,7 +330,7 @@
            <label class="ctl">
              COM 端口
              <span class="disp-dir-row">
-               <select v-model="displacementDraft.port" aria-label="COM 端口" :disabled="displacementDraft.mock || displacementState.portsLoading">
+              <select v-model="displacementDraft.port" aria-label="COM 端口" :disabled="displacementState.portsLoading">
                  <option v-if="portOptions.length === 0 && !displacementDraft.port" value="" disabled>未检测到端口</option>
                  <option v-if="showMissingDraftPort" :value="displacementDraft.port">{{ displacementDraft.port }}（未检测到）</option>
                  <option v-for="p in portOptions" :key="p.device" :value="p.device">{{ p.label }}</option>
@@ -340,9 +339,6 @@
                  <AppIcon name="refresh" :size="14" aria-hidden="true" />
                </button>
              </span>
-           </label>
-           <label class="ctl disp-check-ctl">
-             <input type="checkbox" v-model="displacementDraft.mock" /> 模拟模式 (Mock)
            </label>
            <label class="ctl">
              采集模式
@@ -504,7 +500,7 @@
            <label class="ctl">
              COM
              <span class="disp-dir-row">
-               <select v-model="displacementDraft.port" aria-label="COM 端口" :disabled="displacementDraft.mock || displacementState.portsLoading">
+              <select v-model="displacementDraft.port" aria-label="COM 端口" :disabled="displacementState.portsLoading">
                  <option v-if="portOptions.length === 0 && !displacementDraft.port" value="" disabled>未检测到端口</option>
                  <option v-if="showMissingDraftPort" :value="displacementDraft.port">{{ displacementDraft.port }}（未检测到）</option>
                  <option v-for="p in portOptions" :key="p.device" :value="p.device">{{ p.label }}</option>
@@ -514,7 +510,6 @@
                </button>
              </span>
            </label>
-           <label class="ctl disp-check-ctl"><input type="checkbox" v-model="displacementDraft.mock" /> Mock</label>
            <label class="ctl">
              模式
              <select v-model="displacementDraft.mode" aria-label="采集模式">

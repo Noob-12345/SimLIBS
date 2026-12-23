@@ -403,7 +403,7 @@ const energymeterUnavailable = computed(() => {
   const deviceState = energymeterDiagnostic.value?.state
   return deviceState === 'error' || deviceState === 'warning'
 })
-// 位移传感器 warning（如未接真实串口）不阻塞联合采集，用户可直接切 Mock 或选 COM 口
+// 位移传感器 warning（如未接真实串口）不阻塞联合采集，用户仍可选择 COM 口
 const displacementUnavailable = computed(() => displacementDiagnostic.value?.state === 'error')
 
 interface WorkbenchDeviceIssue { view: ExperimentView; label: string; cls: string; reason: string }
