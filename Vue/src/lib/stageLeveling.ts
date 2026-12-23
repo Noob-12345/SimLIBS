@@ -46,7 +46,7 @@ function round3(value: number): number {
   return Number(value.toFixed(3))
 }
 
-/** 纯函数：统计往返采样点的波动与倾斜。 */
+/** 纯函数：统计去程采样点的波动与倾斜（仅使用去程 xStart -> xTurn 的采样）。 */
 export function analyzeLevelingSamples(
   samples: LevelingSample[],
   tiltThresholdMm = 0.05,
@@ -108,7 +108,8 @@ export function analyzeLevelingSamples(
   const xTurn = route ? route.xTurn : maxX
   const detailText =
     '往返 X: ' + xStart.toFixed(3) + ' → ' + xTurn.toFixed(3) + ' → ' + xStart.toFixed(3) +
-    '；采样 ' + n + ' 点；均值 ' + mean.toFixed(3) + ' mm；标准差 ' + stdText + ' mm；' +
+    '；去程采样 ' + n + ' 点（已返程回起点）；均值 ' + mean.toFixed(3) + ' mm；' +
+    '标准差 ' + stdText + ' mm；' +
     '峰峰值 ' + peakToPeak.toFixed(3) + ' mm；左右差值 Δ ' + tiltDelta.toFixed(3) + ' mm；' +
     '点击可再次调平检测'
 
@@ -174,7 +175,7 @@ class LevelingCancelledError extends Error {}
 async function moveXAndSample(
   targetX: number,
   token: number,
-  samples: LevelingSample[],
+  samples: LevelingSample[] | null,
 ): Promise<void> {
   if (token !== activeRunToken) {
     throw new LevelingCancelledError('调平检测已中断')
@@ -196,7 +197,8 @@ async function moveXAndSample(
 
     const x = stageState.xPos
     const d = displacementState.ch1.distance_mm
-    if (typeof d === 'number' && Number.isFinite(x) && Number.isFinite(d)) {
+    // 仅去程记录采样；返程传 null，避免回程反向行程重复计入统计。
+    if (samples !== null && typeof d === 'number' && Number.isFinite(x) && Number.isFinite(d)) {
       samples.push({ x, d })
       levelingState.sampleCount = samples.length
     }
@@ -272,18 +274,18 @@ export async function runStageLeveling(desiredSpan?: number): Promise<void> {
   const samples: LevelingSample[] = []
 
   try {
-    // 去程
+    // 去程：先在起点采一个稳定点，再驶向 xTurn 并记录采样。
+    pushSteadySample(samples)
     await moveXAndSample(plan.xTurn, token, samples)
     await wait(120)
     if (token !== activeRunToken) throw new LevelingCancelledError('调平检测已中断')
     pushSteadySample(samples)
 
-    // 必返程
+    // 必返程：只做位置回程，不采样，避免回程反向行程重复计入统计。
     levelingState.phase = 'returning'
-    await moveXAndSample(xStart, token, samples)
+    await moveXAndSample(xStart, token, null)
     await wait(120)
     if (token !== activeRunToken) throw new LevelingCancelledError('调平检测已中断')
-    pushSteadySample(samples)
 
     const analysis = analyzeLevelingSamples(samples, 0.05, { xStart, xTurn: plan.xTurn })
     if ('error' in analysis) {
