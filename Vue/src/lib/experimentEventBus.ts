@@ -60,6 +60,10 @@ function stopBusStream() {
   busController?.abort()
   busController = undefined
   busRunning = false
+  if (busConnected) {
+    busConnected = false
+    notifyConnected(false)
+  }
 }
 
 function scheduleBusReconnect() {
@@ -81,7 +85,6 @@ function startBusStream() {
   if (totalSubscribers() <= 0) return
   if (busRunning) return
   busRunning = true
-  busBackoff = 1000
   const generation = ++busGeneration
   busController = new AbortController()
   void consumeBusStream(busController.signal, generation)
@@ -102,6 +105,7 @@ async function consumeBusStream(signal: AbortSignal, generation: number) {
       return
     }
     if (!response.ok || !response.body) throw new Error('实验事件总线 HTTP ' + response.status)
+    busBackoff = 1000
     busConnected = true
     notifyConnected(true)
     const reader = response.body.getReader()
