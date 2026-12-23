@@ -352,9 +352,9 @@ class ExperimentEvidenceTests(unittest.TestCase):
         stage = make_manager(mock=True, data_dir=self._tmp.name)
         stage.init()
         self.addCleanup(stage.shutdown)
-        evidence = rd.experiment_evidence(stage_manager=stage, spectrometer_probe=ok_probe, energymeter_probe=ok_probe)
+        evidence = rd.experiment_evidence(stage_manager=stage, spectrometer_probe=ok_probe, energymeter_probe=ok_probe, displacement_probe=ok_probe)
         self.assertEqual(evidence['state'], 'ok')
-        self.assertEqual(evidence['summary'], '位移平台正常 · 光谱仪正常 · 能量计正常')
+        self.assertEqual(evidence['summary'], '位移平台正常 · 光谱仪正常 · 能量计正常 · 位移传感器正常')
 
     def test_stage_error_wins(self):
         stage = make_manager(mock=False, exe_path=self.exe, data_dir=self._tmp.name,
@@ -375,9 +375,9 @@ class ExperimentEvidenceTests(unittest.TestCase):
         energymeter_probe = lambda: dict(state='ok', ready=True, configured=True,
                                         driver='none', dll_path=None, dll_found=False, devices=[],
                                         summary='能量计正常', guidance='', evidence=[])
-        evidence = rd.experiment_evidence(stage_manager=stage, spectrometer_probe=warning_probe, energymeter_probe=energymeter_probe)
+        evidence = rd.experiment_evidence(stage_manager=stage, spectrometer_probe=warning_probe, energymeter_probe=energymeter_probe, displacement_probe=ok_probe)
         self.assertEqual(evidence['state'], 'warning')
-        self.assertEqual(evidence['summary'], '位移平台未就绪 · 光谱仪未就绪 · 能量计正常')
+        self.assertEqual(evidence['summary'], '位移平台未就绪 · 光谱仪未就绪 · 能量计正常 · 位移传感器正常')
 
 
 class DiagnosticsRouteTests(unittest.TestCase):
@@ -437,7 +437,7 @@ class DiagnosticsRouteTests(unittest.TestCase):
 
     def test_inspect_runtime_passes_energymeter_probe(self):
         captured = {}
-        def fake_inspect(local, settings, stage_manager=None, spectrometer_probe=None, energymeter_probe=None):
+        def fake_inspect(local, settings, stage_manager=None, spectrometer_probe=None, energymeter_probe=None, displacement_probe=None):
             captured['energymeter_probe'] = energymeter_probe
             return dict(schema=1, checked_at='', interpreter={}, dependencies={}, local={}, online={},
                         experiment=rd.experiment_evidence(stage_manager=None, spectrometer_probe=None, energymeter_probe=energymeter_probe))
@@ -525,6 +525,25 @@ class EnergymeterConfigRouteTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as ctx:
             urlopen(request, timeout=10)
         self.assertEqual(ctx.exception.code, 401)
+
+
+class DisplacementEvidenceTests(unittest.TestCase):
+    def test_displacement_evidence_ok(self):
+        result = rd.displacement_evidence(probe=lambda: dict(state='ok', ready=True, configured=True, driver='win32', devices=[], summary='位移传感器正常', guidance='', evidence=[]))
+        self.assertEqual(result['id'], 'displacement')
+        self.assertEqual(result['state'], 'ok')
+        self.assertTrue(result['ready'])
+
+    def test_displacement_evidence_error(self):
+        result = rd.displacement_evidence(probe=lambda: dict(state='error', ready=False, configured=False, driver='none', devices=[], summary='位移传感器异常', guidance='', evidence=[]))
+        self.assertEqual(result['state'], 'error')
+        self.assertFalse(result['ready'])
+
+    def test_displacement_evidence_handles_exception(self):
+        result = rd.displacement_evidence(probe=lambda: (_ for _ in ()).throw(RuntimeError('位移探针失败')))
+        self.assertEqual(result['state'], 'error')
+        self.assertIn('位移传感器探针执行失败', result['summary'])
+
 
 if __name__ == '__main__':
     unittest.main()

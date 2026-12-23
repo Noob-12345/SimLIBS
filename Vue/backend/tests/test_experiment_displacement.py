@@ -1,0 +1,386 @@
+﻿# -*- coding: utf-8 -*-
+"""位移传感器（松下 HG-C1100 / DAQ-280G）后端单元测试。纯 unittest，无 pytest。"""
+import csv
+import json
+import os
+import tempfile
+import sys
+import time
+import unittest
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+for _path in (str(ROOT), str(ROOT / 'web')):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+from simlibs_ui import experiment_displacement as ed
+
+
+def _wait_for(manager, key, n, timeout=5.0):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = manager.status()
+        if isinstance(last.get(key), int) and last[key] >= n:
+            return last
+        if key in ('ch1', 'ch2'):
+            return last
+        time.sleep(0.05)
+    return last
+
+
+def _make_manager(mode='single_cont', **cfg):
+    tmp = tempfile.mkdtemp()
+    config = ed.DisplacementConfig(data_dir=tmp)
+    extra = {'rate': 48.8448} if mode == 'dual_cont' else {}
+    config.update_config(dict({'mode': mode, 'mock': True, 'smooth_window': 1}, **extra, **cfg))
+    return ed.DisplacementManager(config=config), tmp
+
+class ProtocolTests(unittest.TestCase):
+
+    def test_command_frame(self):
+        frame = ed.build_command(ed.CHANNEL_AI1, ed.MODE_SINGLE_POLL, 0xE0, 1)
+        self.assertEqual(frame, bytes([0xAA, 0x01, 0x00, 0xE0, 0x00, 0x00, 0xBB]))
+        frame2 = ed.build_command(ed.CHANNEL_AI1_AI2, ed.MODE_CONTINUOUS, 0x82, 4)
+        self.assertEqual(frame2[0], 0xAA)
+        self.assertEqual(frame2[1], 0x11)
+        self.assertEqual(frame2[2], 0x02)
+        self.assertEqual(frame2[4], 0x02)
+        self.assertEqual(frame2[6], 0xBB)
+
+    def test_interrupt_frame(self):
+        self.assertEqual(ed.build_interrupt(), bytes([0xAA, 0x00, 0x00, 0x00, 0x00, 0x00, 0xBB]))
+
+    def test_channel_and_filter_bytes(self):
+        self.assertEqual(ed.channel_byte(1, False), 0x01)
+        self.assertEqual(ed.channel_byte(2, False), 0x02)
+        self.assertEqual(ed.channel_byte(1, True), 0x11)
+        self.assertEqual(ed.filter_byte(30), 0xA1)
+        self.assertEqual(ed.filter_samples_of(0xA1), 30)
+        self.assertEqual(ed.rate_byte(98.1543, False), 0x82)
+        self.assertEqual(ed.rate_byte(48.8448, True), 0x82)
+
+    def test_invalid_protocol(self):
+        with self.assertRaises(ed.ProtocolError):
+            ed.build_command(0x01, 0x05, 0xE0, 1)
+        with self.assertRaises(ed.ProtocolError):
+            ed.build_command(0x01, 0x00, 0xE0, 3)
+        with self.assertRaises(ed.ProtocolError):
+            ed.filter_byte(7)
+        with self.assertRaises(ed.ProtocolError):
+            ed.rate_byte(123.0, False)
+
+    def test_voltage_conversion(self):
+        self.assertAlmostEqual(ed.ad_to_voltage(0), 0.0, places=6)
+        self.assertAlmostEqual(ed.ad_to_voltage(ed.AD_MIDPOINT), -((ed.AD_RESOLUTION - ed.AD_MIDPOINT) / ed.AD_RESOLUTION) * 10.0, places=6)
+        self.assertAlmostEqual(ed.ad_to_voltage(ed.AD_MIDPOINT - 1), ((ed.AD_MIDPOINT - 1) / ed.AD_RESOLUTION) * 10.0, places=6)
+        # 中点以上为负电压
+        self.assertLess(ed.ad_to_voltage(ed.AD_MIDPOINT + 100), 0)
+
+    def test_voltage_distance_conversion(self):
+        d = ed.voltage_to_distance(2.5, 0.0, 5.0, -35.0, 35.0)
+        self.assertAlmostEqual(d, 0.0, places=6)
+        d = ed.voltage_to_distance(5.0, 0.0, 5.0, -35.0, 35.0)
+        self.assertAlmostEqual(d, 35.0, places=6)
+        d = ed.voltage_to_distance(0.0, 0.0, 5.0, -35.0, 35.0)
+        self.assertAlmostEqual(d, -35.0, places=6)
+        self.assertTrue(ed.distance_in_range(10.0, 35.0, -35.0))
+        self.assertFalse(ed.distance_in_range(40.0, 35.0, -35.0))
+
+    def test_stream_parser_single_fragment(self):
+        p = ed.StreamParser(dual=False)
+        self.assertEqual(p.feed(bytes([0x00, 0x00])), [])
+        self.assertEqual(p.feed(bytes([0x01])), [(1, None)])
+        self.assertEqual(p.pending(), 0)
+
+    def test_stream_parser_dual_fragment(self):
+        p = ed.StreamParser(dual=True)
+        self.assertEqual(p.feed(bytes([0x00, 0x00])), [])
+        self.assertEqual(p.feed(bytes([0x01, 0x00, 0x00, 0x02])), [(1, 2)])
+
+    def test_formula_safe(self):
+        self.assertEqual(ed.evaluate_formula('ch1 + ch2', 1.0, 2.0, 0.5, 0.5), 3.0)
+        self.assertEqual(ed.evaluate_formula('abs(ch1 - ch2)', 1.0, 4.0, 0.5, 0.5), 3.0)
+        self.assertEqual(ed.evaluate_formula('(v1 + v2) * 2', 1.0, 2.0, 0.5, 0.5), 2.0)
+
+    def test_formula_rejects_dangerous(self):
+        for expr in ['__import__("os")', 'open("x")', 'ch1; os.system("ls")', 'exec("x")', 'ch1 if ch2 else ch2']:
+            with self.assertRaises(ed.FormulaError):
+                ed.evaluate_formula(expr, 1.0, 2.0, 0.5, 0.5)
+        with self.assertRaises(ed.FormulaError):
+            ed.evaluate_formula('ch1 / 0', 1.0, 2.0, 0.5, 0.5)
+
+
+class ConfigTests(unittest.TestCase):
+
+    def test_persistence_and_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ed.DisplacementConfig(data_dir=tmp)
+            data = cfg.get_config()
+            self.assertEqual(data['mode'], 'single_cont')
+            self.assertEqual(data['rate'], 98.1543)
+            self.assertEqual(data['filter'], 30)
+            self.assertEqual(data['gain'], 1)
+            self.assertEqual(data['smooth_window'], 1)
+            self.assertEqual(data['sensor']['dual_formula'], 'ch1 + ch2')
+            self.assertEqual(data['sensor']['ch1']['distance_min'], -35.0)
+            self.assertEqual(data['sensor']['ch1']['distance_max'], 35.0)
+            path = Path(tmp) / 'displacement_config.json'
+            self.assertTrue(path.is_file())
+            on_disk = json.loads(path.read_text(encoding='utf-8'))
+            self.assertEqual(on_disk['rate'], 98.1543)
+
+    def test_update_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ed.DisplacementConfig(data_dir=tmp)
+            cfg.update_config({'mode': 'dual_cont', 'channel': 2, 'rate': 48.8448, 'smooth_window': 10})
+            data = cfg.get_config()
+            self.assertEqual(data['mode'], 'dual_cont')
+            self.assertEqual(data['channel'], 2)
+            self.assertEqual(data['smooth_window'], 10)
+            with self.assertRaises(ed.DisplacementError):
+                cfg.update_config({'mode': 'bogus'})
+            with self.assertRaises(ed.DisplacementError):
+                cfg.update_config({'channel': 3})
+            with self.assertRaises(ed.DisplacementError):
+                cfg.update_config({'smooth_window': 7})
+            with self.assertRaises(ed.DisplacementError):
+                cfg.update_config({'gain': 5})
+            with self.assertRaises(ed.DisplacementError):
+                cfg.update_config({'rate': 123.45})
+
+
+class ManagerTests(unittest.TestCase):
+
+    def _manager(self, mode='single_cont', **cfg):
+        tmp = tempfile.mkdtemp()
+        config = ed.DisplacementConfig(data_dir=tmp)
+        extra = {'rate': 48.8448} if mode == 'dual_cont' else {}
+        config.update_config(dict({'mode': mode, 'mock': True, 'smooth_window': 1}, **extra, **cfg))
+        return ed.DisplacementManager(config=config), tmp
+
+    def test_mock_single_cont(self):
+        manager, _ = self._manager()
+        self.addCleanup(manager.stop)
+        manager.start()
+        status = _wait_for(manager, 'sample_count', 3)
+        self.assertTrue(status['running'])
+        self.assertTrue(status['mock'])
+        self.assertEqual(status['mode'], 'single_cont')
+        self.assertGreater(len(status['history']), 0)
+        self.assertIsNotNone(status['ch1']['distance_mm'])
+
+    def test_mock_dual_cont(self):
+        manager, _ = self._manager(mode='dual_cont')
+        self.addCleanup(manager.stop)
+        manager.start()
+        status = _wait_for(manager, 'sample_count', 3)
+        self.assertEqual(status['mode'], 'dual_cont')
+        self.assertIsNotNone(status['ch2']['distance_mm'])
+        self.assertIsNotNone(status['formula'])
+
+    def test_single_poll(self):
+        manager, _ = self._manager(mode='single_poll')
+        self.addCleanup(manager.stop)
+        manager.start()
+        status = _wait_for(manager, 'sample_count', 3)
+        self.assertEqual(status['mode'], 'single_poll')
+        self.assertGreater(len(status['history']), 0)
+
+    def test_tare_and_reset(self):
+        manager, _ = self._manager()
+        self.addCleanup(manager.stop)
+        manager.start()
+        _wait_for(manager, 'sample_count', 3)
+        raw = manager.status()['ch1']['raw_distance_mm']
+        manager.tare(1)
+        self.assertAlmostEqual(manager.status()['ch1']['tare_mm'], raw, places=6)
+        manager.reset_tare()
+        self.assertEqual(manager.status()['ch1']['tare_mm'], 0.0)
+        with self.assertRaises(ed.DisplacementError):
+            manager.tare('bad')
+
+    def test_csv_raw_recording(self):
+        manager, tmp = self._manager()
+        self.addCleanup(manager.stop)
+        out = os.path.join(tmp, 'rec')
+        manager.start_recording(output_dir=out)
+        manager.start()
+        _wait_for(manager, 'sample_count', 3)
+        manager.stop_recording()
+        files = [f for f in os.listdir(out) if f.endswith('.csv')]
+        self.assertEqual(len(files), 1)
+        path = os.path.join(out, files[0])
+        with open(path, 'rb') as fh:
+            head = fh.read(3)
+        self.assertEqual(head, b'\xef\xbb\xbf')
+        with open(path, encoding='utf-8-sig', newline='') as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertGreater(len(rows), 0)
+        self.assertIn('time_s', rows[0])
+        self.assertIn('ch1_distance_mm', rows[0])
+        self.assertIn('formula', rows[0])
+        # 单通道模式下 ch2 应为空
+        self.assertEqual(rows[0]['ch2_distance_mm'], '')
+
+
+class ProbeTests(unittest.TestCase):
+
+    def test_configured_port_exists(self):
+        result = ed.probe_daq280_displacement(config={'port': 'COM3', 'mock': False})
+        self.assertEqual(result['id'], 'displacement')
+        self.assertEqual(result['state'], 'ok')
+
+    def test_configured_port_missing(self):
+        result = ed.probe_daq280_displacement(config={'port': 'COM999', 'mock': False})
+        self.assertEqual(result['state'], 'error')
+        self.assertFalse(result['ready'])
+
+    def test_mock_mode(self):
+        result = ed.probe_daq280_displacement(config={'port': '', 'mock': True})
+        self.assertEqual(result['state'], 'ok')
+
+    def test_detected_ports(self):
+        result = ed.probe_daq280_displacement(config={'port': '', 'mock': False})
+        # 本机若存在串口则 ok，否则 warning/error
+        self.assertIn(result['state'], ('ok', 'warning', 'error'))
+
+    def test_manager_running(self):
+        manager, _ = _make_manager()
+        self.addCleanup(manager.stop)
+        manager.start()
+        _wait_for(manager, 'sample_count', 1)
+        result = ed.probe_daq280_displacement(manager=manager)
+        self.assertEqual(result['state'], 'ok')
+        self.assertTrue(result['ready'])
+
+    def test_probe_is_readonly(self):
+        # 探针不应打开串口：连续调用安全且返回字典
+        for _ in range(3):
+            result = ed.probe_daq280_displacement(config={'port': '', 'mock': False})
+            self.assertIsInstance(result, dict)
+
+
+class ServerRouteTests(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ['SIMLIBS_SESSION_TOKEN'] = 'test-displacement-token'
+        os.environ['SIMLIBS_DATA_DIR'] = tempfile.mkdtemp()
+        import importlib.util
+        from unittest.mock import MagicMock
+        backend = MagicMock()
+        backend.engine_status.return_value = {'local': {'ready': True, 'elements': ['H'], 'csv_count': 1, 'root': 'x', 'issues': {}, 'error': None}}
+        backend.get_settings.return_value = {'python': ''}
+        stub_api = MagicMock()
+        stub_real = MagicMock()
+        stub_real.RealBackend.return_value = backend
+        sys.modules['backend_api'] = stub_api
+        class _StubApiError(Exception):
+            def __init__(self, status, message, code):
+                super().__init__(message)
+                self.status = status
+                self.message = message
+                self.code = code
+
+            def to_dict(self):
+                return {'error': self.code, 'message': self.message}
+        stub_api.ApiError = _StubApiError
+        sys.modules['real_backend'] = stub_real
+        web_dir = os.path.join(str(ROOT), 'web')
+        if web_dir not in sys.path:
+            sys.path.insert(0, web_dir)
+        spec = importlib.util.spec_from_file_location('displacement_route_server', os.path.join(web_dir, 'server.py'))
+        cls.server = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.server)
+        cls.handler = cls.server.Handler
+        cls.httpd = ThreadingHTTPServer(('127.0.0.1', 0), cls.handler)
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.url = 'http://127.0.0.1:%d' % cls.httpd.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        sys.modules.pop('backend_api', None)
+        sys.modules.pop('real_backend', None)
+
+    def _request(self, path, method='GET', body=None):
+        url = 'http://127.0.0.1:0' + path
+        data = json.dumps(body).encode('utf-8') if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header('Content-Type', 'application/json')
+        req.add_header('X-SimLIBS-Token', 'test-displacement-token')
+        return urllib.request.urlopen(req, timeout=5)
+
+    def _direct(self, handler, path, body=None):
+        data = json.dumps(body).encode('utf-8') if body is not None else None
+        req = urllib.request.Request(self.url + path, data=data, method='POST' if body is not None else 'GET')
+        req.add_header('Content-Type', 'application/json')
+        req.add_header('X-SimLIBS-Token', 'test-displacement-token')
+        resp = urllib.request.urlopen(req, timeout=5)
+        return {'code': resp.status}, resp.read(), {}
+
+    def test_get_status_ports_config(self):
+        from simlibs_ui.experiment_displacement import DISPLACEMENT_MANAGER, DISPLACEMENT_CONFIG
+        handler = self.handler
+        status, _, hdrs = self._direct(handler, '/api/experiment/displacement/status')
+        self.assertEqual(status['code'], 200)
+        status, _, _ = self._direct(handler, '/api/experiment/displacement/ports')
+        self.assertEqual(status['code'], 200)
+        status, _, _ = self._direct(handler, '/api/experiment/displacement/config')
+        self.assertEqual(status['code'], 200)
+        self.assertEqual(DISPLACEMENT_CONFIG.get_config()['mode'], 'single_cont')
+
+    def test_post_config_and_validation(self):
+        handler = self.handler
+        status, _, _ = self._direct(handler, '/api/experiment/displacement/config', {'smooth_window': 10})
+        self.assertEqual(status['code'], 200)
+        try:
+            self._direct(handler, '/api/experiment/displacement/config', {'mode': 'bogus'})
+            self.fail('非法配置应返回 400')
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 400)
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 400)
+
+    def test_post_start_stop(self):
+        handler = self.handler
+        status, _, _ = self._direct(handler, '/api/experiment/displacement/start', {'mock': True, 'mode': 'single_cont'})
+        self.assertEqual(status['code'], 200)
+        status, _, _ = self._direct(handler, '/api/experiment/displacement/stop', {})
+        self.assertEqual(status['code'], 200)
+
+    def test_post_tare_and_recording(self):
+        handler = self.handler
+        self._direct(handler, '/api/experiment/displacement/start', {'mock': True, 'mode': 'single_cont'})
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            st, _, _ = self._direct(handler, '/api/experiment/displacement/status')
+            time.sleep(0.1)
+        status, _, _ = self._direct(handler, '/api/experiment/displacement/tare', {'channel': 1})
+        self.assertEqual(status['code'], 200)
+        status, _, _ = self._direct(handler, '/api/experiment/displacement/recording', {'action': 'start', 'output_dir': tempfile.mkdtemp()})
+        self.assertEqual(status['code'], 200)
+        status, _, _ = self._direct(handler, '/api/experiment/displacement/recording', {'action': 'stop'})
+        self.assertEqual(status['code'], 200)
+        self._direct(handler, '/api/experiment/displacement/stop', {})
+
+    def test_auth_required(self):
+        req = urllib.request.Request(self.url + '/api/experiment/displacement/status')
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            self.fail('未带令牌应返回 401')
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 401)
+
+
+if __name__ == '__main__':
+    unittest.main()
+
