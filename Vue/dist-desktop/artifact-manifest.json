@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-23T13:58:36.751Z",
+  "collectedAt": "2026-12-23T15:47:21.518Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -11,15 +11,15 @@
       "kind": "windows-x64-application",
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
-      "bytes": 5361664,
-      "sha256": "6f7dbf592d2d7503ce174422f064b7cf711a0063fb7003b9102d2086bfde860b"
+      "bytes": 5362176,
+      "sha256": "e4311e912da393c5e34737ff1df4ac18fb6110dbe6488e13b3d1dbf0902a9e6a"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6321863,
-      "sha256": "146d9ef3ec692df7059d208088987c4280e1c7e23cb6d25ac2ba4f4bfe373a0b"
+      "bytes": 6324529,
+      "sha256": "04d19b6d95b30311bae37af72c6daa4f62fb7a50283867cf2de98c17726e54bc"
     },
     {
       "kind": "python-backend-resource",
@@ -90,8 +90,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_coordinator.py",
-      "bytes": 52883,
-      "sha256": "827aebeb8e4bc14dca03bb9627689f3768c783ddee83a04b6fb87ee7b260ac59"
+      "bytes": 55131,
+      "sha256": "2023810e3f257760552d3490ab4bb7bd5ab4b1872c53ea230643a1a6030cdac1"
     },
     {
       "kind": "python-backend-resource",
@@ -108,8 +108,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_energymeter.py",
-      "bytes": 117126,
-      "sha256": "00bf4057bc69abacb87b24c1e08a8744572a8c2225694f56cda85abbc5966e76"
+      "bytes": 121193,
+      "sha256": "efc142e9a9f39d8e897266286b9f11284fb1bd582e6724683862540fa9285b63"
     },
     {
       "kind": "python-backend-resource",
@@ -162,8 +162,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/offline_database.py",
-      "bytes": 8989,
-      "sha256": "b61f2bf62cdf6124ac40520930cf8ca70f95de725af976fc250d0e8801827dc4"
+      "bytes": 10095,
+      "sha256": "69c554d8bc398675e2866128afd9336b15ad78eb6e2e8698ee4d7de117a844cb"
     },
     {
       "kind": "python-backend-resource",

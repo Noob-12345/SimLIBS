@@ -1,4 +1,5 @@
 """用户谱线库的只读解析：按真实数据行配对，不删除 Unnamed 实际列。"""
+import copy
 import csv
 import hashlib
 import io
@@ -6,6 +7,29 @@ import json
 import math
 from pathlib import Path
 import re
+import threading
+
+
+_INSPECT_CACHE_LOCK = threading.Lock()
+_INSPECT_CACHE = {}
+_INSPECT_CACHE_MAX = 16
+
+
+def _library_fingerprint(root):
+    if not root.is_dir():
+        return (False, ())
+    paths = sorted(root.glob('*.csv'))
+    metadata = root / 'simlibs-atomic-metadata.json'
+    if metadata.is_file():
+        paths.append(metadata)
+    entries = []
+    for path in paths:
+        try:
+            st = path.stat()
+            entries.append((path.name, st.st_size, st.st_mtime_ns))
+        except OSError:
+            entries.append((path.name, None, None))
+    return (True, tuple(entries))
 
 
 def library_signature(directory):
@@ -84,7 +108,14 @@ def load_library(directory,elements=None):
 
 def inspect_library(directory):
     """Partial or broken libraries are diagnostics, never a status/params 500."""
-    root=Path(directory).resolve();parsed={};issues={};global_error=None
+    root=Path(directory).resolve()
+    cache_key=str(root)
+    fingerprint=_library_fingerprint(root)
+    with _INSPECT_CACHE_LOCK:
+        cached=_INSPECT_CACHE.get(cache_key)
+        if cached is not None and cached[0]==fingerprint:
+            return copy.deepcopy(cached[1])
+    parsed={};issues={};global_error=None
     files=list(root.glob('*.csv')) if root.is_dir() else []
     if not root.is_dir():global_error=f'本地目录不存在：{root}'
     elif not files:global_error=f'本地目录没有CSV：{root}'
@@ -122,6 +153,10 @@ def inspect_library(directory):
             'signature':signature,'issues':issues,'error':global_error or ('；'.join(el+': '+','.join(errors) for el,errors in issues.items()) if issues else None),
             'limitations':'有限已知能级/谱线的LTE与I↔II Saha近似；缺III谱线/分区数据不制造曲线；缺Aki已排除；不声称完整原子数据库'}
     if not elements and not report['error']:report['error']='没有可用的I/II谱线、能级和静态元数据'
+    with _INSPECT_CACHE_LOCK:
+        if len(_INSPECT_CACHE)>=_INSPECT_CACHE_MAX and cache_key not in _INSPECT_CACHE:
+            _INSPECT_CACHE.pop(next(iter(_INSPECT_CACHE)))
+        _INSPECT_CACHE[cache_key]=(fingerprint,copy.deepcopy(report))
     return report
 
 
