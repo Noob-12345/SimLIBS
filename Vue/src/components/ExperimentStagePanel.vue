@@ -21,6 +21,7 @@ import {
 import { trailHistory } from '../lib/stageTrailHistory'
 import { TRAIL_SHOW_LEGACY_LABEL } from '../lib/stageTrailText'
 import { displacementState, formatDistance, ensureDisplacementConnected, resumeDisplacementStream } from '../lib/experimentDisplacement'
+import { levelingState, runStageLeveling, cancelStageLeveling } from '../lib/stageLeveling'
 
 import { STAGE_PATTERNS, type PatternId, type LineMode, fitFrame, frameFromCorners, unionFrame, type ScreenFrame, stageBoundsError, clearStageBoundsError, showStageBoundsError, STAGE_BOUNDS_ERROR_HOLD_MS, validateStageScriptBounds } from '../lib/stageTrajectory'
 import { inspectedShot } from '../lib/oneClickSelection'
@@ -651,6 +652,7 @@ async function runAction(notice: string | undefined, fn: () => Promise<unknown>)
 
 // 急停独立于 busy，任何时候点击都立刻发送停止指令。
 async function onStop() {
+  cancelStageLeveling()
   state.error = ''
   try {
     await stopStage()
@@ -674,6 +676,7 @@ function onMoveXY() {
   void runAction(undefined, () => moveStageXY(state.xTarget, state.yTarget))
 }
 function onHomeBoth() {
+  cancelStageLeveling()
   // 回零期间保留回零前的计划原点：不在此把 runOrigin 置零，
   // 否则空闲回退到实时坐标会让整条黄色路线随十字准星滑动。
   trailHistory.breakTrail()
@@ -772,7 +775,13 @@ function onResume() {
   void runAction('已继续运行', () => resumeStageScript())
 }
 function onReconnect() { void runAction('已重新连接', () => initStage()) }
-function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
+function onDisconnect() {
+  cancelStageLeveling()
+  void runAction('已断开连接', () => exitStage()) }
+function onLevelStage() {
+  const span = selected.value !== 'line-y' ? parseNumber(xTravel.value) : null
+  runStageLeveling(span != null && span > 0 ? span : undefined)
+}
 </script>
 
 <template>
@@ -972,6 +981,23 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
     </div>
 
     <!-- 初次连接未标定引导（标定保存后自动消失） -->
+        <!-- 位移平台调平：X 轴往返检测，结果直接显示在按钮上 -->
+    <button
+      type="button"
+      class="stage-level-btn"
+      :class="levelingState.result ? (levelingState.result.tiltDirection === 'level' ? 'is-level' : 'is-tilted') : (levelingState.error ? 'is-error' : '')"
+      :disabled="needsConnection || state.busy || state.scriptRunning || state.homing || state.calibrating || levelingState.running"
+      :title="levelingState.result ? levelingState.result.detailText : '沿 X 轴临时往返并统计位移传感器标准差与左右倾斜，结束后返回起点'"
+      @click="onLevelStage"
+    >
+      <span v-if="levelingState.running" class="level-main">调平检测中（{{ levelingState.phase === 'returning' ? '返程' : '去程' }} · {{ levelingState.sampleCount }} 点）…</span>
+      <span v-else-if="levelingState.result" class="level-main">{{ levelingState.result.summaryText }}</span>
+      <span v-else-if="levelingState.error" class="level-main">{{ levelingState.error }}</span>
+      <span v-else class="level-main">位移平台调平</span>
+      <span v-if="levelingState.result" class="level-retry">点击重测</span>
+      <span v-else-if="levelingState.error" class="level-retry">点击重试</span>
+      <span v-else class="level-retry">X 轴往返检测</span>
+    </button>
     <div v-if="showCalibrationGuide" class="calibration-guide" role="status">
       <span>初次连接尚未设置行程限位</span>
       <button type="button" class="console-mini is-primary" :disabled="needsConnection || state.busy" @click="openCalibrateConfirm">行程限位设置</button>
@@ -1107,6 +1133,16 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 /* 2×2 轨迹设置 + 实体键 */
 .console-controls { display: grid; grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr); gap: 10px; align-items: stretch }
 .console-keys { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0 }
+/* 位移平台调平按钮（整行，明暗主题通用） */
+.stage-level-btn { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; min-height: 40px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-body); font-family: var(--font-ui); cursor: pointer; text-align: left }
+.stage-level-btn:hover:not(:disabled) { background: var(--panel-soft); border-color: var(--faint) }
+.stage-level-btn:active:not(:disabled) { transform: translateY(1px) }
+.stage-level-btn:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px }
+.stage-level-btn .level-main { flex: 1 1 auto; min-width: 0; font-weight: 600; line-height: 1.25; white-space: normal; overflow-wrap: anywhere }
+.stage-level-btn .level-retry { flex: none; font-size: var(--text-meta); color: var(--muted); white-space: nowrap }
+.stage-level-btn.is-level { border-color: color-mix(in srgb, var(--good) 55%, var(--border)); background: color-mix(in srgb, var(--good) 12%, var(--panel)) }
+.stage-level-btn.is-tilted { border-color: color-mix(in srgb, var(--runtime-warning) 60%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 12%, var(--panel)) }
+.stage-level-btn.is-error { border-color: color-mix(in srgb, var(--bad) 60%, var(--border)); background: color-mix(in srgb, var(--bad) 12%, var(--panel)) }
 .console-key { position: relative; display: flex; align-items: center; justify-content: center; min-width: 0; min-height: 44px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); color: var(--text); font: inherit; font-size: var(--text-body); font-family: var(--font-ui); font-variant-numeric: tabular-nums; font-weight: 600; line-height: 1.2; white-space: nowrap; cursor: pointer; box-shadow: 0 2px 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 1px 3px #00000018; transition: transform .07s ease, box-shadow .07s ease, background .15s ease }
 .console-key:active:not(:disabled) { transform: translateY(2px); box-shadow: 0 0 0 color-mix(in srgb, var(--border) 70%, #00000026), 0 0 0 #0000 }
 .console-key:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px }
@@ -1163,6 +1199,8 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
 .stage-panel.is-compact-workbench .console-keys { gap: 5px }
 .stage-panel.is-compact-workbench .console-keys { grid-template-columns: repeat(3, minmax(0, 1fr)) }
 .stage-panel.is-compact-workbench .console-keys { grid-template-rows: auto }
+.stage-panel.is-compact-workbench .stage-level-btn { min-height: 34px; padding: 6px 10px }
+.stage-panel.is-compact-workbench .stage-level-btn .level-main { font-size: var(--text-body) }
 .stage-panel.is-compact-workbench .console-key,
 .stage-panel.is-compact-workbench .console-mini,
 .stage-panel.is-compact-workbench .position-target input,
