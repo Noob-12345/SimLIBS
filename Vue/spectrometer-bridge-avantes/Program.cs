@@ -70,6 +70,9 @@ namespace SimLIBS.AvantesBridge
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int AvsStopMeasureDelegate(int handle);
 
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int AvsUseHighResAdcDelegate(int handle, byte enable);
+
         private const int IdentitySize = 75;
         private const int SerialLen = 10;
         private const int UserNameLen = 64;
@@ -133,6 +136,7 @@ namespace SimLIBS.AvantesBridge
             public AvsPollScanDelegate PollScanFn;
             public AvsGetScopeDataDelegate GetScopeDataFn;
             public AvsStopMeasureDelegate StopMeasure;
+            public AvsUseHighResAdcDelegate UseHighResAdc;
 
             public int Handle = -1;   // INVALID_AVS_HANDLE_VALUE == 1000 或 < 0 视为失败
             public ushort NumPixels = 0;
@@ -144,6 +148,8 @@ namespace SimLIBS.AvantesBridge
             public string TriggerEdge = "rising";  // rising / falling
             public double[] LastScopeData;        // 最近一次采集的 scope 缓存（read_latest 用）
             public uint LastTimeLabel;
+            public bool HighResAdc = false;        // 16-bit full-scale ADC enabled (AVS_UseHighResAdc)
+            public int HighResAdcError = 0;        // 0 = success, negative = error code
 
 internal string HandleLine(string line)
         {
@@ -226,6 +232,7 @@ internal string HandleLine(string line)
             PollScanFn = Resolve<AvsPollScanDelegate>(HModule, "AVS_PollScan", "_AVS_PollScan@4");
             GetScopeDataFn = Resolve<AvsGetScopeDataDelegate>(HModule, "AVS_GetScopeData", "_AVS_GetScopeData@12");
             StopMeasure = Resolve<AvsStopMeasureDelegate>(HModule, "AVS_StopMeasure", "_AVS_StopMeasure@4");
+            UseHighResAdc = Resolve<AvsUseHighResAdcDelegate>(HModule, "AVS_UseHighResAdc", "_AVS_UseHighResAdc@8");
             if (Init == null || GetList == null || Activate == null)
             {
                 return "{\"error\":\"缺少 AVS_Init/AVS_GetList/AVS_Activate 导出符号\"}";
@@ -268,6 +275,17 @@ internal string HandleLine(string line)
                     return "{\"error\":\"AVS_Activate 失败（handle=" + handle + "）\"}";
                 }
                 Handle = handle;
+                if (UseHighResAdc != null)
+                {
+                    int hrRet = UseHighResAdc(handle, 1);
+                    HighResAdc = (hrRet == 0);
+                    HighResAdcError = hrRet;
+                }
+                else
+                {
+                    HighResAdc = false;
+                    HighResAdcError = 0;
+                }
                 ushort numPixels = 0;
                 GetNumPixels(handle, ref numPixels);
                 NumPixels = numPixels;
@@ -285,7 +303,7 @@ internal string HandleLine(string line)
                     if (i > 0) wave.Append(',');
                     wave.Append(JsonNum(Wavelengths[i]));
                 }
-                return "{\"serial_number\":\"" + JsonEscape(SerialNumber) + "\",\"user_friendly_name\":\"" + JsonEscape(UserName) + "\",\"num_pixels\":" + numPixels + ",\"wavelengths\":[" + wave.ToString() + "]}";
+                return "{\"serial_number\":\"" + JsonEscape(SerialNumber) + "\",\"user_friendly_name\":\"" + JsonEscape(UserName) + "\",\"num_pixels\":" + numPixels + ",\"wavelengths\":[" + wave.ToString() + "],\"high_res_adc\":" + (HighResAdc ? "true" : "false") + ",\"high_res_adc_error\":" + (HighResAdcError == 0 ? "null" : HighResAdcError.ToString()) + "}";
             }
             finally { Marshal.FreeHGlobal(buf); }
         }
@@ -550,6 +568,8 @@ internal string HandleLine(string line)
                 try { stopRet = StopMeasure(Handle); } catch { stopRet = -1; }
                 try { Deactivate(Handle); } catch { }
                 Handle = -1;
+                HighResAdc = false;
+                HighResAdcError = 0;
             }
             if (Done != null) { try { Done(); } catch { } }
             // 不调 FreeLibrary：进程退出时由 OS 原子回收，避免驱动后台线程死锁

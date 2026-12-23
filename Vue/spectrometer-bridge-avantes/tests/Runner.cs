@@ -85,7 +85,7 @@ namespace SimLIBS.AvantesBridgeTests
             string r;
 
             r = Send("c1", "connect");
-            Check(r != null && r.Contains("\"ok\":true") && r.Contains("\"serial_number\":\"SN12345678\"") && r.Contains("\"num_pixels\":2048"), "session connect");
+            Check(r != null && r.Contains("\"ok\":true") && r.Contains("\"serial_number\":\"SN12345678\"") && r.Contains("\"num_pixels\":2048") && r.Contains("\"high_res_adc\":true") && r.Contains("\"high_res_adc_error\":null"), "session connect + high_res_adc");
 
             r = SendBody("s1", "\"integration_time_ms\":1.05,\"averages\":2,\"trigger_mode\":\"hardware\",\"delay_us\":10,\"trigger_edge\":\"rising\"");
             Check(r != null && r.Contains("\"ok\":true") && r.Contains("\"armed\":true") && r.Contains("\"trigger_mode\":\"hardware\"") && r.Contains("\"delay_ticks\":480"), "start_scan hardware + delay ticks");
@@ -155,7 +155,7 @@ namespace SimLIBS.AvantesBridgeTests
             // ---- 核对 stub 调用序列 ----
             string[] calls = File.ReadAllLines(log);
             string joined = string.Join("|", calls);
-            string[] required = { "Init port=0", "UpdateUSBDevices", "GetList", "Activate", "GetNumPixels", "GetLambda", "PrepareMeasure", "Measure", "PollScan", "GetScopeData", "StopMeasure", "Deactivate", "Done" };
+            string[] required = { "Init port=0", "UpdateUSBDevices", "GetList", "Activate", "UseHighResAdc handle=42 enable=1", "GetNumPixels", "GetLambda", "PrepareMeasure", "Measure", "PollScan", "GetScopeData", "StopMeasure", "Deactivate", "Done" };
             int pos = -1;
             bool inOrder = true;
             foreach (string req in required)

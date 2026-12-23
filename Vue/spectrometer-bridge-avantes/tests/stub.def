@@ -4,6 +4,7 @@ EXPORTS
   AVS_UpdateUSBDevices=_AVS_UpdateUSBDevices@0
   AVS_GetList=_AVS_GetList@12
   AVS_Activate=_AVS_Activate@4
+  AVS_UseHighResAdc=_AVS_UseHighResAdc@8
   AVS_Deactivate=_AVS_Deactivate@4
   AVS_GetNumPixels=_AVS_GetNumPixels@8
   AVS_GetLambda=_AVS_GetLambda@8

@@ -126,6 +126,12 @@ __declspec(dllexport) int __stdcall AVS_Activate(void* pDeviceId)
     return ctrl_int("Activate", 42);
 }
 
+__declspec(dllexport) int __stdcall AVS_UseHighResAdc(int a_DeviceId, unsigned char a_Enable)
+{
+    log_line("UseHighResAdc handle=%d enable=%d", a_DeviceId, (int)a_Enable);
+    return ctrl_int("UseHighResAdc", 0);
+}
+
 __declspec(dllexport) int __stdcall AVS_Deactivate(int a_DeviceId)
 {
     log_line("Deactivate handle=%d", a_DeviceId);

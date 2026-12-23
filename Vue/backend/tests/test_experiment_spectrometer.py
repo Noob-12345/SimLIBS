@@ -2893,3 +2893,84 @@ class Raw8HttpRouteTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as ctx:
             urlopen(request, timeout=15)
         self.assertEqual(ctx.exception.code, 400)
+
+class HighResAdcTests(unittest.TestCase):
+    """16-bit 高分辨率 ADC：connect 传播 high_res_adc/error、disconnect 重置、饱和阈值随 ADC 模式切换。"""
+
+    def _client(self, high_res_adc=True, high_res_adc_error=None):
+        client = _ScriptedClient(frames=[[100.0] * 32], num_pixels=32)
+        original_connect = client.connect
+
+        def connect(serial_number=None):
+            data = original_connect(serial_number)
+            data['high_res_adc'] = high_res_adc
+            data['high_res_adc_error'] = high_res_adc_error
+            return data
+
+        client.connect = connect
+        return client
+
+    def test_connect_propagates_high_res_adc_true_and_resets_on_disconnect(self):
+        client = self._client(high_res_adc=True, high_res_adc_error=None)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        st = mgr.connect()
+        self.assertTrue(st['high_res_adc'])
+        self.assertIsNone(st['high_res_adc_error'])
+        mgr.disconnect()
+        st = mgr.status()
+        self.assertIsNone(st['high_res_adc'])
+        self.assertIsNone(st['high_res_adc_error'])
+
+    def test_connect_propagates_high_res_adc_false_with_error(self):
+        client = self._client(high_res_adc=False, high_res_adc_error=-5)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        st = mgr.connect()
+        self.assertFalse(st['high_res_adc'])
+        self.assertEqual(st['high_res_adc_error'], -5)
+        mgr.disconnect()
+        self.assertIsNone(mgr.status()['high_res_adc'])
+
+    def test_saturation_threshold_65000_when_high_res_adc_true(self):
+        client = self._client(high_res_adc=True)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        frame = [100.0] * 32
+        frame[10] = 30000.0
+        client._script = [frame]
+        mgr.start_measure(mode='single')
+        for _ in range(200):
+            if not mgr.acquiring:
+                break
+            time.sleep(0.02)
+        st = mgr.status()
+        self.assertFalse(st['saturated'])
+
+    def test_saturation_threshold_65000_when_high_res_adc_none(self):
+        client = self._client(high_res_adc=None)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        frame = [100.0] * 32
+        frame[10] = 30000.0
+        client._script = [frame]
+        mgr.start_measure(mode='single')
+        for _ in range(200):
+            if not mgr.acquiring:
+                break
+            time.sleep(0.02)
+        st = mgr.status()
+        self.assertFalse(st['saturated'])
+
+    def test_saturation_threshold_16200_when_high_res_adc_false(self):
+        client = self._client(high_res_adc=False)
+        mgr = SpectrometerManager(client_factory=lambda: client)
+        mgr.connect()
+        frame = [100.0] * 32
+        frame[10] = 20000.0
+        client._script = [frame]
+        mgr.start_measure(mode='single')
+        for _ in range(200):
+            if not mgr.acquiring:
+                break
+            time.sleep(0.02)
+        st = mgr.status()
+        self.assertTrue(st['saturated'])
