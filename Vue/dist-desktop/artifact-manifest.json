@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-23T12:45:29.874Z",
+  "collectedAt": "2026-12-23T13:58:36.751Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -11,15 +11,15 @@
       "kind": "windows-x64-application",
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
-      "bytes": 5360128,
-      "sha256": "4d83365b8815545f38947418120ff3f466debeec917e92ff838dbe7131e7c27a"
+      "bytes": 5361664,
+      "sha256": "6f7dbf592d2d7503ce174422f064b7cf711a0063fb7003b9102d2086bfde860b"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6318922,
-      "sha256": "21417cee2370b1620384209c2534bced8155d1463bb41546adb323491e17d8f4"
+      "bytes": 6321863,
+      "sha256": "146d9ef3ec692df7059d208088987c4280e1c7e23cb6d25ac2ba4f4bfe373a0b"
     },
     {
       "kind": "python-backend-resource",
@@ -90,8 +90,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_coordinator.py",
-      "bytes": 51564,
-      "sha256": "37f7e983123d762bc034e2749e6678b7b535d45ec582ae0176bd64b6c1d7450e"
+      "bytes": 52883,
+      "sha256": "827aebeb8e4bc14dca03bb9627689f3768c783ddee83a04b6fb87ee7b260ac59"
     },
     {
       "kind": "python-backend-resource",
@@ -108,8 +108,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_energymeter.py",
-      "bytes": 115892,
-      "sha256": "cc02f325504b8d5b1f442cf449bb5f685931316b7dfb357af49be655b554337d"
+      "bytes": 117126,
+      "sha256": "00bf4057bc69abacb87b24c1e08a8744572a8c2225694f56cda85abbc5966e76"
     },
     {
       "kind": "python-backend-resource",
@@ -312,8 +312,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/web/server.py",
-      "bytes": 55738,
-      "sha256": "b5a0ecb5af783ced9ea00f752a2e8df5ce0799789241ec47170565a0a2abc01a"
+      "bytes": 61047,
+      "sha256": "eadb8305e1c2d2480160a7b0ff14e06588a2a787495d740395a269828ecc3af7"
     },
     {
       "kind": "python-backend-resource",

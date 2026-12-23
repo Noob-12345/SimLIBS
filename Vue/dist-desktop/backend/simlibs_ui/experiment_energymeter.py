@@ -63,6 +63,11 @@ COMMON_DLL_DIRS = [
 # 64 位优先，其次 32 位；仅用于目录扫描与位数判断
 DLL_NAME_PRIORITY = ('TLPMX_64.dll', 'TLPM_64.dll', 'TLPMX_32.dll', 'TLPM_32.dll', 'TLPMX.dll', 'TLPM.dll')
 
+# 逐发匹配的单发最大时间容差上限（秒）。真实硬件（USB VISA + 热释电恢复）
+# 抖动可达 50~150ms，故放宽到 250ms；仍严格受 diff < half_spacing 约束，
+# 高重频激光（10Hz/20Hz）半间距更小，不会跨发错配。
+_PER_SHOT_MAX_TOLERANCE_S = 0.25
+
 
 class EnergyMeterConfig:
     """能量计 dll_path 配置（线程安全，持久化到 energymeter_config.json）。"""
@@ -1176,6 +1181,7 @@ class EnergyMeterManager:
         self._per_shot_matching = False
         self._averages_target = 1
         self._tolerance_map_cache = None  # 缓存原始容差映射，防止匹配移除后扩大
+        self._last_sub_shot_ts = None  # 最近一次被移除（已匹配）子发的时间戳，用于 i==0 的左边界
 
     def _reset_stats(self):
         self._values = []
@@ -1370,6 +1376,7 @@ class EnergyMeterManager:
                 self._pending_sub_shots = []
                 self._matched_sub_shot_keys = set()
                 self._tolerance_map_cache = None
+                self._last_sub_shot_ts = None
             if not self.monitoring or duration_s is not None or self._deadline is not None:
                 self._stop_event.set()
                 stop_event = self._stop_event = threading.Event()
@@ -1448,7 +1455,12 @@ class EnergyMeterManager:
         all_sorted = sorted(self._pending_sub_shots, key=lambda x: x[0])
         self._tolerance_map_cache = {}
         for i, (ts, label, frame_idx, sub_idx) in enumerate(all_sorted):
-            left_diff = ts - all_sorted[i-1][0] if i > 0 else float('inf')
+            if i > 0:
+                left_diff = ts - all_sorted[i-1][0]
+            elif self._last_sub_shot_ts is not None and ts > self._last_sub_shot_ts:
+                left_diff = ts - self._last_sub_shot_ts
+            else:
+                left_diff = float('inf')
             right_diff = all_sorted[i+1][0] - ts if i < len(all_sorted)-1 else float('inf')
             half_spacing = min(left_diff, right_diff) / 2.0
             self._tolerance_map_cache[(frame_idx, sub_idx)] = half_spacing
@@ -1461,7 +1473,12 @@ class EnergyMeterManager:
         all_sorted = sorted(all_shots, key=lambda x: x[0])
         new_map = {}
         for i, (ts, label, frame_idx, sub_idx) in enumerate(all_sorted):
-            left_diff = ts - all_sorted[i-1][0] if i > 0 else float('inf')
+            if i > 0:
+                left_diff = ts - all_sorted[i-1][0]
+            elif self._last_sub_shot_ts is not None and ts > self._last_sub_shot_ts:
+                left_diff = ts - self._last_sub_shot_ts
+            else:
+                left_diff = float('inf')
             right_diff = all_sorted[i+1][0] - ts if i < len(all_sorted)-1 else float('inf')
             half_spacing = min(left_diff, right_diff) / 2.0
             new_map[(frame_idx, sub_idx)] = half_spacing
@@ -1474,7 +1491,7 @@ class EnergyMeterManager:
 
     def _find_unique_match(self, energy_ts, tolerance_map=None):
         """共享匹配算法：在未匹配子发中找容差内唯一匹配。
-        容差 = min(45ms, 半间距)，严格小于半间距。双向歧义拒配。
+        容差 = min(250ms, 半间距)，严格小于半间距。双向歧义拒配。
         返回 (ts, label, frame_idx, sub_idx, diff) 或 None。"""
         candidates = []
         for ts, label, frame_idx, sub_idx in self._pending_sub_shots:
@@ -1490,7 +1507,7 @@ class EnergyMeterManager:
         for ts, label, frame_idx, sub_idx in candidates:
             diff = abs(energy_ts - ts)
             half_spacing = tolerance_map.get((frame_idx, sub_idx), float('inf'))
-            if diff <= 0.045 and diff < half_spacing:
+            if diff <= _PER_SHOT_MAX_TOLERANCE_S and diff < half_spacing:
                 within.append((ts, label, frame_idx, sub_idx, diff))
         if len(within) == 1:
             return within[0]
@@ -1510,6 +1527,8 @@ class EnergyMeterManager:
                 ts, label, frame_idx, sub_idx, diff = match
                 self._pending_sub_shots.remove((ts, label, frame_idx, sub_idx))
                 self._matched_sub_shot_keys.add((frame_idx, sub_idx))
+                if self._last_sub_shot_ts is None or ts > self._last_sub_shot_ts:
+                    self._last_sub_shot_ts = ts
                 shot_meta = dict(meta) if meta else {}
                 shot_meta.update({'one_click': True, 'spec_frame_index': frame_idx,
                                  'spec_sub_shot_index': sub_idx,
@@ -1522,7 +1541,7 @@ class EnergyMeterManager:
             else:
                 # 无匹配或多于一个候选（歧义）：缓冲读数
                 self._deferred_buffer.append((now_mono, float(value), iso_ts))
-                max_buf = max(64, self._averages_target * 4)
+                max_buf = max(128, self._averages_target * 8)
                 if len(self._deferred_buffer) > max_buf:
                     self._deferred_buffer.pop(0)
         return promoted
@@ -1542,7 +1561,7 @@ class EnergyMeterManager:
                     continue
                 half_spacing = tolerance_map.get(key, float('inf'))
                 diff = abs(item_ts - ts)
-                if diff <= 0.045 and diff < half_spacing:
+                if diff <= _PER_SHOT_MAX_TOLERANCE_S and diff < half_spacing:
                     if key not in sub_shot_energies:
                         sub_shot_energies[key] = []
                     sub_shot_energies[key].append((item_idx, diff))
@@ -1557,6 +1576,8 @@ class EnergyMeterManager:
                 ts, label, frame_idx, sub_idx, diff = match
                 self._pending_sub_shots.remove((ts, label, frame_idx, sub_idx))
                 self._matched_sub_shot_keys.add((frame_idx, sub_idx))
+                if self._last_sub_shot_ts is None or ts > self._last_sub_shot_ts:
+                    self._last_sub_shot_ts = ts
                 shot_meta = dict(meta) if meta else {}
                 shot_meta.update({'one_click': True, 'spec_frame_index': frame_idx,
                                  'spec_sub_shot_index': sub_idx,
@@ -1671,6 +1692,7 @@ class EnergyMeterManager:
             self._pending_sub_shots = []
             self._matched_sub_shot_keys = set()
             self._tolerance_map_cache = None
+            self._last_sub_shot_ts = None
             self._deferred_buffer.clear()
             self._broadcast()
 
@@ -1744,7 +1766,7 @@ class EnergyMeterManager:
                                     self._broadcast()
                             else:
                                 # 静默门控：真实脉冲只进缓冲，不写历史、不广播
-                                max_buf = max(64, self._averages_target * 4)
+                                max_buf = max(128, self._averages_target * 8)
                                 if len(self._deferred_buffer) >= max_buf:
                                     del self._deferred_buffer[0]
                                 self._deferred_buffer.append(

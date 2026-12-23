@@ -31,11 +31,13 @@ class ExperimentCoordinator:
     AUTO_HOME_DELAY_S = 5.0
 
     def __init__(self, stage_manager=None, spectrometer_manager=None,
-                 energymeter_manager=None, watch_manager=None):
+                 energymeter_manager=None, watch_manager=None,
+                 displacement_manager=None):
         self._stage = stage_manager
         self._spec = spectrometer_manager
         self._energy = energymeter_manager
         self._watch = watch_manager
+        self._displacement = displacement_manager
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread = None
@@ -542,9 +544,31 @@ class ExperimentCoordinator:
 
                 if self._requested_spec_frames > 0:
                     spec_frame_index = min(spec_frame_index, self._requested_spec_frames)
+
+        displacement_mm = None
+        displacement_ch2_mm = None
+        if self._displacement is not None:
+            try:
+                dst = self._displacement.status()
+                running_or_connected = bool(dst.get('running')) or bool(dst.get('connected'))
+                ch1 = dst.get('ch1') or {}
+                d1 = ch1.get('distance_mm')
+                if (running_or_connected and isinstance(d1, (int, float))
+                        and not isinstance(d1, bool) and math.isfinite(d1)):
+                    displacement_mm = round(float(d1), 4)
+                    if dst.get('mode') == 'dual_cont':
+                        ch2 = dst.get('ch2') or {}
+                        d2 = ch2.get('distance_mm')
+                        if (isinstance(d2, (int, float))
+                                and not isinstance(d2, bool) and math.isfinite(d2)):
+                            displacement_ch2_mm = round(float(d2), 4)
+            except Exception:
+                pass
         return {'one_click': True, 'spec_run_id': spec_run_id,
                 'spec_frame_index': spec_frame_index,
-                'stage_x': self._last_stage_x, 'stage_y': self._last_stage_y}
+                'stage_x': self._last_stage_x, 'stage_y': self._last_stage_y,
+                'displacement_mm': displacement_mm,
+                'displacement_ch2_mm': displacement_ch2_mm}
 
     def _stage_op_seq(self):
         if self._stage is None:
@@ -1065,12 +1089,13 @@ class _CoordinatorQueue:
 
 # server.py 传入实例；测试可注入
 def _build_default():
-    from simlibs_ui import experiment_stage, experiment_spectrometer, experiment_energymeter
+    from simlibs_ui import experiment_stage, experiment_spectrometer, experiment_energymeter, experiment_displacement
     return ExperimentCoordinator(
         stage_manager=experiment_stage.STAGE_MANAGER,
         spectrometer_manager=experiment_spectrometer.SPECTROMETER_MANAGER,
         energymeter_manager=experiment_energymeter.ENERGYMETER_MANAGER,
         watch_manager=None,
+        displacement_manager=experiment_displacement.DISPLACEMENT_MANAGER,
     )
 
 
