@@ -360,6 +360,7 @@ function applyStatus(status: DisplacementStatus | null | undefined) {
       dual_cont_rates: Array.isArray(status.options.dual_cont_rates) ? status.options.dual_cont_rates : DUAL_CONT_RATES,
       filter_samples: Array.isArray(status.options.filter_samples) ? status.options.filter_samples : FILTER_SAMPLES,
       smooth_windows: Array.isArray(status.options.smooth_windows) ? status.options.smooth_windows : SMOOTH_WINDOWS,
+      time_windows: Array.isArray(status.options.time_windows) && status.options.time_windows.length ? status.options.time_windows : TIME_WINDOWS,
     }
   }
   fillDraftFromConfig(status.config)
