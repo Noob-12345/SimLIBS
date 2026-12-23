@@ -13,6 +13,8 @@ export interface InspectedOneClickShot {
   specFrameIndex: number | null
   stageX: number | null
   stageY: number | null
+  displacementMm: number | null
+  displacementCh2Mm: number | null
   wavelengths: number[]
   intensities: number[]
   loading: boolean
@@ -64,6 +66,8 @@ export async function selectOneClickShot(point: EnergyMeterHistoryPoint, display
     specFrameIndex: point.spec_frame_index ?? null,
     stageX: point.stage_x ?? null,
     stageY: point.stage_y ?? null,
+    displacementMm: typeof point.displacement_mm === 'number' && Number.isFinite(point.displacement_mm) ? point.displacement_mm : null,
+    displacementCh2Mm: typeof point.displacement_ch2_mm === 'number' && Number.isFinite(point.displacement_ch2_mm) ? point.displacement_ch2_mm : null,
     wavelengths: [],
     intensities: [],
     loading: false,

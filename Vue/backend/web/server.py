@@ -75,6 +75,7 @@ EXPERIMENT_COORDINATOR = ExperimentCoordinator(
     spectrometer_manager=SPECTROMETER_MANAGER,
     energymeter_manager=ENERGYMETER_MANAGER,
     watch_manager=HOT_FOLDER_WATCHER,
+    displacement_manager=DISPLACEMENT_MANAGER,
 )
 
 def _andor_device_entries():

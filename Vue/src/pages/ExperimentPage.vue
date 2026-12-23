@@ -556,9 +556,11 @@ function resetWorkbenchLayout() { resize.resetAll() }
 // ---- 一键联合采集 ----
 // 仅在真运行/等待中时按钮显示红色「停止一键采集」，其余状态恢复主色「一键采集」。
   const oneClickRunning = computed(() => coordinatorState.active)
+  // 一键采集一旦开始(starting)或运行中(active)即可随时取消/停止，按钮永不禁用。
+  const oneClickStoppable = computed(() => coordinatorState.active || coordinatorState.busy)
   // waiting_home 阶段把红色「停止一键采集」改为「取消自动回零」，点击仍复用 onStopOneClick，不重复调用。
   const oneClickStopLabel = computed(() => (
-    coordinatorState.phase === 'waiting_home' ? '取消自动回零' : (oneClickRunning.value ? '停止一键采集' : '一键采集')
+    coordinatorState.phase === 'waiting_home' ? '取消自动回零' : (oneClickStoppable.value ? '停止一键采集' : '一键采集')
   ))
 // 状态横条显隐：运行/等待/出错时展示；用户可手动关闭非运行态横条。
 const oneClickDismissed = ref(false)
@@ -789,7 +791,7 @@ onMounted(() => {
           <div class="workbench-controlbar-row is-primary">
             <button type="button" class="btn sm ghost" title="返回实验总览" @click="openModule('hub')"><AppIcon name="arrow" :size="14" />返回</button>
             <h2>联合实验工作台</h2>
-            <button type="button" class="btn sm" :class="oneClickRunning ? 'danger' : 'primary'" :disabled="(!oneClickRunning && oneClickStartBlocked) || (coordinatorState.busy && !oneClickRunning)" :title="!oneClickRunning && oneClickStartBlocked ? oneClickBlockedReason : ''" @click="oneClickRunning ? onStopOneClick() : onStartOneClick()">{{ oneClickStopLabel }}</button>
+            <button type="button" class="btn sm" :class="oneClickStoppable ? 'danger' : 'primary'" :disabled="!oneClickStoppable && oneClickStartBlocked" :title="!oneClickStoppable && oneClickStartBlocked ? oneClickBlockedReason : ''" @click="oneClickStoppable ? onStopOneClick() : onStartOneClick()">{{ oneClickStopLabel }}</button>
           </div>
           <div class="workbench-controlbar-row is-secondary">
             <div class="workbench-controlbar-devices" role="group" aria-label="设备连接管理">

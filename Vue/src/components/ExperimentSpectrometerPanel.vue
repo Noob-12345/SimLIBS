@@ -240,6 +240,7 @@ import { spectrometerSelectionMatchesSession } from '../lib/spectrometerDevices'
 import { inspectedShot, clearInspectedShot } from '../lib/oneClickSelection'
 import { sanitizeDecimalInput, sanitizeIntegerInput } from '../lib/numericInput'
 import { frameGroupColor } from '../lib/spectrumBrowser'
+import { formatDistance } from '../lib/experimentDisplacement'
 import { actualDark } from '../lib/preferences'
 import {
   recordExposureObservation, raiseExposureWarning,
@@ -703,6 +704,10 @@ const highlightBarText = computed(() => {
   const parts = ['已高亮第 #' + shot.shotIndex + ' 发 · ' + shot.displayText]
   if (shot.specFrameIndex != null) parts.push('按时间估算 · 光谱帧 #' + shot.specFrameIndex)
   if (shot.stageX != null && shot.stageY != null) parts.push('(' + shot.stageX.toFixed(2) + ', ' + shot.stageY.toFixed(2) + ') mm')
+  if (shot.displacementMm != null) {
+    parts.push('位移 ' + formatDistance(shot.displacementMm)
+      + (shot.displacementCh2Mm != null ? ' / ' + formatDistance(shot.displacementCh2Mm) : '') + ' mm')
+  }
   return parts.join(' · ')
 })
 

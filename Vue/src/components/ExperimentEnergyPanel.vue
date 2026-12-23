@@ -100,6 +100,8 @@ const chartPoints = computed(() => energyState.history.map(point => ({
   spec_frame_index: point.spec_frame_index,
   stage_x: point.stage_x,
   stage_y: point.stage_y,
+  displacement_mm: point.displacement_mm,
+  displacement_ch2_mm: point.displacement_ch2_mm,
 })))
 const hasOneClickPoint = computed(() => energyState.history.some(p => p.one_click && !p.no_pulse))
 function onSelectShot(point: EnergyTrendPoint) {
@@ -422,6 +424,8 @@ function buildEnergyCsv(): string {
 
 async function onSaveCsv() {
   if (!canSaveCsv.value) return
+  const count = exportablePoints.value.length
+  const csvContent = buildEnergyCsv()
   const now = new Date()
   const pad = (n: number) => String(n).padStart(2, '0')
   const stamp = '' + now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + '-' + pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds())
@@ -430,11 +434,11 @@ async function onSaveCsv() {
   energyState.error = ''
   energyState.notice = ''
   try {
-    const res = await saveDemoFile(filename, buildEnergyCsv(), 'text/csv;charset=utf-8')
+    const res = await saveDemoFile(filename, csvContent, 'text/csv;charset=utf-8')
     if (res.status === 'saved') {
-      energyState.notice = '已保存 ' + exportablePoints.value.length + ' 条能量数据至 ' + res.path
+      energyState.notice = '已保存 ' + count + ' 条能量数据至 ' + res.path
     } else if (res.status === 'browser-download') {
-      energyState.notice = '已请求下载 ' + exportablePoints.value.length + ' 条能量数据 CSV'
+      energyState.notice = '已请求下载 ' + count + ' 条能量数据 CSV'
     } else if (res.status === 'failed') {
       energyState.error = res.message
     } else if (res.status === 'cancelled') {

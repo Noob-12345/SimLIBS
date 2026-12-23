@@ -1033,6 +1033,55 @@ class ShotMetaAveragingTests(unittest.TestCase):
         return super().request(cmd, args, timeout)
 
 
+class ShotMetaDisplacementTests(unittest.TestCase):
+    """_shot_meta 记录位移传感器读数；传感器缺失/停止时不报错且不写入。"""
+
+    def _make(self, displacement_manager=None):
+        coord = ExperimentCoordinator(
+            stage_manager=FakeStage(), spectrometer_manager=_DictSpec({}),
+            energymeter_manager=FakeEnergy(), watch_manager=FakeWatch(),
+            displacement_manager=displacement_manager)
+        coord._use_spec = False
+        coord._base_spec = 0
+        return coord
+
+    def test_single_mode_records_displacement(self):
+        mgr = MagicMock()
+        mgr.status.return_value = {
+            'running': True, 'connected': True, 'mode': 'single_cont',
+            'ch1': {'distance_mm': 12.345678},
+            'ch2': {'distance_mm': 9.0},
+        }
+        coord = self._make(mgr)
+        meta = coord._shot_meta()
+        self.assertEqual(meta['displacement_mm'], 12.3457)
+        self.assertIsNone(meta['displacement_ch2_mm'])
+
+    def test_dual_mode_records_both_channels(self):
+        mgr = MagicMock()
+        mgr.status.return_value = {
+            'running': True, 'connected': True, 'mode': 'dual_cont',
+            'ch1': {'distance_mm': 1.2345678},
+            'ch2': {'distance_mm': 0.45012},
+        }
+        coord = self._make(mgr)
+        meta = coord._shot_meta()
+        self.assertEqual(meta['displacement_mm'], 1.2346)
+        self.assertEqual(meta['displacement_ch2_mm'], 0.4501)
+
+    def test_stopped_or_absent_returns_none_without_error(self):
+        stopped = MagicMock()
+        stopped.status.return_value = {
+            'running': False, 'connected': False, 'mode': 'single_cont',
+            'ch1': {'distance_mm': None},
+        }
+        coord = self._make(stopped)
+        self.assertIsNone(coord._shot_meta()['displacement_mm'])
+        self.assertIsNone(coord._shot_meta()['displacement_ch2_mm'])
+        coord_absent = self._make(None)
+        self.assertIsNone(coord_absent._shot_meta()['displacement_mm'])
+
+
 class GatedClient(RecordingClient):
     """Pulses are only delivered after release_pulses=True, so the first shot
     lands at the same moment as the first spectrum frame."""

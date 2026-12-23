@@ -240,7 +240,12 @@ const inspectedStagePos = computed(() => {
   return {
     x: shot.stageX,
     y: shot.stageY,
-    label: '#' + shot.shotIndex + ' (' + formatNumber(shot.stageX) + ', ' + formatNumber(shot.stageY) + ')',
+    label: '#' + shot.shotIndex + ' (' + formatNumber(shot.stageX) + ', ' + formatNumber(shot.stageY) + ')'
+      + (shot.displacementMm != null
+        ? ' · ' + formatDistance(shot.displacementMm)
+          + (shot.displacementCh2Mm != null ? '/' + formatDistance(shot.displacementCh2Mm) : '')
+          + ' mm'
+        : ''),
   }
 })
 
@@ -506,6 +511,18 @@ const runState = computed<{ text: string; tone: 'run' | 'pause' | 'off' | 'ready
 })
 // 位移传感器实时示数（仅展示示数，采集模式在位移传感器自身控件内调节）。
 const stageDisplacementReadout = computed<{ text: string; alarm?: boolean; active?: boolean } | null>(() => {
+  const inspected = inspectedShot.value
+  if (inspected) {
+    let dispText: string
+    if (inspected.displacementMm != null && inspected.displacementCh2Mm != null) {
+      dispText = formatDistance(inspected.displacementMm) + ' / ' + formatDistance(inspected.displacementCh2Mm) + ' mm'
+    } else if (inspected.displacementMm != null) {
+      dispText = formatDistance(inspected.displacementMm) + ' mm'
+    } else {
+      dispText = '-- mm'
+    }
+    return { text: '#' + inspected.shotIndex + ' ' + dispText, alarm: false, active: inspected.displacementMm != null }
+  }
   const dual = displacementState.running && displacementState.mode === 'dual_cont'
   const c1 = formatDistance(displacementState.ch1.distance_mm)
   const c2 = dual ? formatDistance(displacementState.ch2.distance_mm) : null

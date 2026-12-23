@@ -14,6 +14,8 @@ export interface EnergyMeterHistoryPoint {
   spec_frame_index?: number | null
   stage_x?: number | null
   stage_y?: number | null
+  displacement_mm?: number | null
+  displacement_ch2_mm?: number | null
 }
 
 export interface EnergyMeterStatus {
