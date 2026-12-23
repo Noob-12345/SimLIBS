@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-23T09:09:12.777Z",
+  "collectedAt": "2026-12-23T09:31:43.767Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -12,14 +12,14 @@
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
       "bytes": 5357056,
-      "sha256": "629bb4c548776142f52275fe738f8c667fc9cd042e43c0379041a63541028f83"
+      "sha256": "c5d71fe7360fff1674c14815f0e941400e77b38dee19cebe276f92cd10bae40b"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6314605,
-      "sha256": "7cb4770d449d7b449fb5c7e7c212146e39b0d181b72127847accf4c4bf9ee0e1"
+      "bytes": 6315423,
+      "sha256": "6caa6283fc0779a3620e7eb7d7a3041e9a7f1df551236700bfc0d4435a2a2d2d"
     },
     {
       "kind": "python-backend-resource",
@@ -102,8 +102,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_displacement.py",
-      "bytes": 59759,
-      "sha256": "95a8cb8749c875de48afb7c47bda444b184b9daead9cea0dfbf17388460bb657"
+      "bytes": 63103,
+      "sha256": "87fb380c2f815870edabf212470d59bbd9a14cee935d9315a937034afb0d607c"
     },
     {
       "kind": "python-backend-resource",

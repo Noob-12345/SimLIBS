@@ -560,37 +560,80 @@ def _open_serial_backend(port, timeout=0.05, write_timeout=1.0):
     raise DisplacementError("未安装 pyserial 且非 Windows 平台，无法打开串口")
 
 
-_RECOMMEND_KEYWORDS = ("usb serial", "ftdi", "ch340", "cp210", "prolific")
+_FTDI_KEYWORDS = ("ftdibus", "vid_0403", "0403:", "\\device\\vcp", "ftdi")
+_USB_SERIAL_KEYWORDS = ("usb serial", "ch340", "ch341", "cp210", "silabser", "prolific", "\\device\\usbser")
+_NON_USB_KEYWORDS = ("bthmodem", "bthenum", "bluetooth", "蓝牙", "\\device\\serial", "com0com", "vspd", "virtual", "active management")
+
+
+def _classify_serial_port(device, description, hwid):
+    """区分真实 USB DAQ-280G（FTDI / USB 转串口）与蓝牙/主板等虚拟串口。"""
+    desc = str(description or "")
+    hw = str(hwid or "")
+    hay = (desc + " " + hw).lower()
+    is_bluetooth = any(k in hay for k in ("bthmodem", "bthenum", "bluetooth", "蓝牙"))
+    is_non_usb = is_bluetooth or any(k in hay for k in _NON_USB_KEYWORDS)
+    is_ftdi = (not is_non_usb) and any(k in hay for k in _FTDI_KEYWORDS)
+    is_usb_serial = (not is_non_usb) and (is_ftdi or any(k in hay for k in _USB_SERIAL_KEYWORDS))
+    if is_ftdi:
+        port_kind = "ftdi"
+        friendly = desc if desc and not desc.startswith("\\Device\\") else ("USB DAQ-280G / FTDI (%s)" % desc)
+    elif is_usb_serial:
+        port_kind = "usb_serial"
+        friendly = desc if desc and not desc.startswith("\\Device\\") else ("USB 串口 (%s)" % desc)
+    elif is_bluetooth:
+        port_kind = "bluetooth"
+        friendly = desc if ("蓝牙" in desc or "bluetooth" in desc.lower()) else ("蓝牙虚拟串口 (%s)" % (desc or device))
+    else:
+        port_kind = "other"
+        friendly = desc or device
+    return {
+        "device": device,
+        "description": friendly,
+        "hwid": hw,
+        "port_kind": port_kind,
+        "is_ftdi": is_ftdi,
+        "is_usb_serial": is_usb_serial,
+        "is_daq280": is_usb_serial,
+    }
+
+
+def _port_sort_key(item):
+    priority = 0 if item.get("is_ftdi") else (1 if item.get("is_usb_serial") else 2)
+    dev = str(item.get("device") or "")
+    num = int(dev[3:]) if dev.upper().startswith("COM") and dev[3:].isdigit() else 9999
+    return (priority, num, dev)
 
 
 def list_serial_ports():
-    """枚举串口并返回 {transport, ports, recommended_port, warning}。"""
+    """枚举串口并返回 {transport, ports, recommended_port, warning}。
+
+    仅将真实 FTDI / USB 转串口识别为推荐采集器端口；蓝牙与主板虚拟串口绝不自动推荐。
+    """
     if PYSSERIAL_AVAILABLE:
         transport = "pyserial"
         try:
             raw = _serial_list_ports.comports()
         except Exception:
             raw = []
-        ports = []
-        for info in raw:
-            ports.append({"device": info.device, "description": info.description or "",
-                          "hwid": info.hwid or ""})
+        ports = [_classify_serial_port(info.device, info.description or "", info.hwid or "") for info in raw]
     elif sys.platform == "win32":
         transport = "win32"
-        ports = _win32_serial_ports()
+        ports = [_classify_serial_port(p["device"], p.get("description", ""), p.get("hwid", "")) for p in _win32_serial_ports()]
     else:
         transport = "none"
         ports = []
 
-    ports.sort(key=lambda item: item["device"])
+    ports.sort(key=_port_sort_key)
     recommended = None
     for item in ports:
-        description = (item.get("description") or "").lower()
-        if any(keyword in description for keyword in _RECOMMEND_KEYWORDS):
+        if item.get("is_ftdi"):
             recommended = item["device"]
             break
-    if recommended is None and ports:
-        recommended = ports[0]["device"]
+    if recommended is None:
+        for item in ports:
+            if item.get("is_daq280"):
+                recommended = item["device"]
+                break
     for item in ports:
         item["recommended"] = bool(recommended and item["device"] == recommended)
 
@@ -1596,10 +1639,9 @@ DISPLACEMENT_CLOSE_SENTINEL = object()
 # ---------------------------------------------------------------------------
 
 def probe_daq280_displacement(manager=None, config=None):
-    """只读诊断：绝不打开串口。"""
+    """只读诊断：绝不打开串口；严格区分 USB DAQ-280G（FTDI / USB 串口）与蓝牙虚拟串口。"""
     cfg = config if config is not None else DISPLACEMENT_CONFIG.get_config()
     port = (cfg.get("port") or "").strip()
-    mock = bool(cfg.get("mock"))
     evidence = []
 
     mgr = manager if manager is not None else (DISPLACEMENT_MANAGER if config is None else None)
@@ -1607,16 +1649,21 @@ def probe_daq280_displacement(manager=None, config=None):
         try:
             state = mgr.status()
             if state.get("connected") or state.get("running"):
+                is_mock_session = bool(state.get("mock"))
                 return {
                     "id": "displacement",
                     "name": "位移传感器（松下 HG-C1100 / DAQ-280G）",
-                    "state": "ok", "ready": True, "configured": True,
-                    "driver": state.get("transport") or ("mock" if state.get("mock") else "serial"),
+                    "state": "warning" if is_mock_session else "ok",
+                    "ready": True,
+                    "configured": True,
+                    "driver": "mock" if is_mock_session else (state.get("transport") or "serial"),
                     "devices": [],
-                    "summary": "位移传感器已连接并采集（%s，%s）" % (
-                        state.get("mode", ""), state.get("port", "")),
-                    "guidance": "位移传感器会话已建立；实时采集由 DisplacementManager 维护。",
-                    "evidence": ["DisplacementManager 已连接，跳过重复串口枚举"],
+                    "summary": ("模拟模式运行中（未接入真实 USB DAQ-280G，%s）" % state.get("mode", ""))
+                    if is_mock_session else ("位移传感器已连接并采集（%s，%s）" % (
+                        state.get("mode", ""), state.get("port", ""))),
+                    "guidance": "当前为离线模拟会话；如需真实采集请停止模拟并接入 USB DAQ-280G。"
+                    if is_mock_session else "位移传感器会话已建立；实时采集由 DisplacementManager 维护。",
+                    "evidence": ["DisplacementManager 正在运行（%s）" % ("Mock" if is_mock_session else state.get("port", ""))],
                     "last_error": state.get("last_error"),
                 }
         except Exception as exc:
@@ -1624,49 +1671,56 @@ def probe_daq280_displacement(manager=None, config=None):
 
     info = list_serial_ports()
     transport = info["transport"]
-    devices = info["ports"]
+    all_ports = info["ports"]
+    daq_devices = [item for item in all_ports if item.get("is_daq280")]
+    ignored_ports = [item for item in all_ports if not item.get("is_daq280")]
     configured = bool(port)
     recommended = info.get("recommended_port")
+    reported_devices = list(daq_devices)
 
     if configured:
-        exists = any(item["device"] == port for item in devices)
-        if exists:
-            state, ready = "ok", True
-            summary = "已配置串口 %s 存在" % port
-            guidance = "已配置端口可用；请在实验页启动采集。"
-        else:
+        matched = next((item for item in all_ports if item["device"].upper() == port.upper()), None)
+        if matched is None:
             state, ready = "error", False
-            summary = "已配置串口 %s 不存在" % port
-            guidance = "请刷新串口列表并选择当前已连接的 USB DAQ-280G 端口。"
-    elif mock:
+            summary = "已配置串口 %s 未检测到" % port
+            guidance = "请检查 USB DAQ-280G 接线与 FTDI 驱动，或在实验页刷新并重新选择端口。"
+        elif matched.get("port_kind") == "bluetooth":
+            state, ready = "error", False
+            summary = "已配置端口 %s 为蓝牙虚拟串口，非 USB DAQ-280G 采集器" % port
+            guidance = "请清空错误串口或接入 USB DAQ-280G 后选择其 FTDI USB 串口。"
+        else:
+            state, ready = "ok", True
+            reported_devices = [matched]
+            summary = "已配置串口 %s 已检测到" % matched["device"]
+            guidance = "已配置端口可用；请在实验页启动采集。"
+    elif daq_devices:
         state, ready = "ok", True
-        summary = "模拟模式（MockDAQ280）已启用"
-        guidance = "模拟模式无需真实硬件；如需真实采集，请在实验页关闭模拟并选择串口。"
-    elif devices:
-        state, ready = "ok", True
-        summary = "检测到可用串口 %s" % (recommended or devices[0]["device"])
-        guidance = "请在实验页选择串口后启动采集。"
-    elif transport != "none":
-        state, ready = "warning", False
-        summary = "未检测到串口，请接入 USB DAQ-280G 或开启模拟模式"
-        guidance = "请连接 USB DAQ-280G 后刷新端口列表，或在实验页开启模拟模式。"
-    else:
+        summary = "检测到 USB DAQ-280G 串口 %s" % (recommended or daq_devices[0]["device"])
+        guidance = "采集器串口就绪；请在实验页启动采集。"
+    elif transport == "none":
         state, ready = "error", False
         summary = "无可用串口传输能力"
         guidance = "请安装 pyserial 或在 Windows 平台运行后重试。"
-
-    if devices:
-        evidence.append("检测到 %d 个串口：%s" % (
-            len(devices), "、".join(item["device"] for item in devices)))
     else:
-        evidence.append("未检测到可用串口")
+        state, ready = "error", False
+        summary = "未检测到已连接的 USB DAQ-280G 位移采集器"
+        guidance = "请通过 USB 连接松下位移传感器采集器（安装 FTDI CDM 驱动）后重新检测；如需无硬件测试，可在位移传感器控制页开启「模拟模式 (Mock)」。"
+
+    if daq_devices:
+        evidence.append("检测到 %d 个 USB 串口：%s" % (
+            len(daq_devices), "、".join("%s (%s)" % (d["device"], d.get("description", "")) for d in daq_devices)))
+    else:
+        evidence.append("未检测到 USB DAQ-280G / FTDI 串口")
+    if ignored_ports:
+        evidence.append("已忽略 %d 个非 USB 虚拟/系统串口：%s" % (
+            len(ignored_ports), "、".join("%s (%s)" % (d["device"], d.get("description", "")) for d in ignored_ports)))
     evidence.append("串口传输：%s" % transport)
 
     return {
         "id": "displacement",
         "name": "位移传感器（松下 HG-C1100 / DAQ-280G）",
         "state": state, "ready": ready, "configured": configured,
-        "driver": transport, "devices": devices,
+        "driver": transport, "devices": reported_devices,
         "summary": summary, "guidance": guidance, "evidence": evidence,
         "last_error": None,
     }
