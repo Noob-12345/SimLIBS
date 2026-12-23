@@ -30,6 +30,7 @@ const props = defineProps<{
   compact?: boolean
   highlightPos?: { x: number; y: number; label?: string } | null
   errorPos?: { x: number; y: number; fromX?: number; fromY?: number; label?: string } | null
+  displacementReadout?: { text: string; alarm?: boolean; active?: boolean } | null
 }>()
 
 // Legacy coordinate groups (older epoch) are hidden by default; only rendered when explicitly revealed; never fake-connected.
@@ -272,11 +273,16 @@ function onMouseDown(event: MouseEvent) {
       <b>{{ patternTitle }}</b>
       <span class="hud-code">{{ hudCode }}</span>
     </div>
-    <div v-if="calibrating" class="hud hud-tr calibrating-hud">
-      <b>标定中</b>
-      <span>{{ calibrationStage || '正在标定...' }}</span>
+    <div class="hud-tr-stack">
+      <div v-if="calibrating" class="hud hud-tr calibrating-hud">
+        <b>标定中</b>
+        <span>{{ calibrationStage || '正在标定...' }}</span>
+      </div>
+      <span v-else class="hud hud-tr" :data-tone="runState.tone">{{ runState.text }}</span>
+      <span v-if="displacementReadout" class="hud-disp-box"
+        :class="{ 'is-active': displacementReadout.active, 'is-alarm': displacementReadout.alarm }"
+        title="位移传感器实时示数">{{ displacementReadout.text }}</span>
     </div>
-    <span v-else class="hud hud-tr" :data-tone="runState.tone">{{ runState.text }}</span>
     <span class="hud hud-br" :title="patternNote">{{ screenRange }}</span>
     <div class="trail-legend" aria-hidden="true">
       <span v-if="hasMockTrail" class="legend-item"><i class="legend-dot legend-mock"></i>{{ TRAIL_LEGEND_MOCK }}</span>
@@ -359,8 +365,6 @@ function onMouseDown(event: MouseEvent) {
 .hud-tl b { color: var(--text); font-weight: 600; white-space: nowrap }
 .hud-code { font-family: var(--font-ui); font-variant-numeric: tabular-nums; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .hud-tr {
-  top: 6px;
-  right: 10px;
   padding: 1px 7px;
   border-radius: 4px;
   border: 1px solid color-mix(in srgb, var(--good) 45%, var(--border));
@@ -384,6 +388,44 @@ function onMouseDown(event: MouseEvent) {
   border-color: color-mix(in srgb, var(--muted) 45%, var(--border));
   background: color-mix(in srgb, var(--muted) 10%, var(--panel));
   color: var(--muted);
+}
+.hud-tr-stack {
+  position: absolute;
+  top: 6px;
+  right: 10px;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  pointer-events: none;
+}
+.hud-tr-stack .hud-tr { position: static }
+.hud-disp-box {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  color: var(--muted);
+  font-family: var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  font-size: var(--text-aux);
+  line-height: 1.4;
+}
+.hud-disp-box.is-active {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+.hud-disp-box.is-alarm {
+  color: var(--bad);
+  border-color: var(--bad);
+  background: color-mix(in srgb, var(--bad) 14%, transparent);
+}
+.stage-trajectory-screen.is-compact .hud-disp-box {
+  padding: 0 6px;
+  font-size: var(--text-meta);
 }
 .hud-br { bottom: 6px; right: 11px; font-family: var(--font-ui); font-variant-numeric: tabular-nums; white-space: nowrap }
 .bounds rect { fill: color-mix(in srgb, var(--bad) 5%, transparent); stroke: var(--bad); stroke-width: 1.2; stroke-dasharray: 5 3; opacity: .72 }

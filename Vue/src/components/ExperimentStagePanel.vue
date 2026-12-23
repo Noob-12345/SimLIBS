@@ -20,6 +20,7 @@ import {
 } from '../lib/experiment'
 import { trailHistory } from '../lib/stageTrailHistory'
 import { TRAIL_SHOW_LEGACY_LABEL } from '../lib/stageTrailText'
+import { displacementState, formatDistance, ensureDisplacementConnected, resumeDisplacementStream } from '../lib/experimentDisplacement'
 
 import { STAGE_PATTERNS, type PatternId, type LineMode, fitFrame, frameFromCorners, unionFrame, type ScreenFrame, stageBoundsError, clearStageBoundsError, showStageBoundsError, STAGE_BOUNDS_ERROR_HOLD_MS, validateStageScriptBounds } from '../lib/stageTrajectory'
 import { inspectedShot } from '../lib/oneClickSelection'
@@ -102,6 +103,9 @@ onMounted(() => {
     motionOrigin.value = { x: state.xPos, y: state.yPos }
     frozenFrame.value = computeFixedFrame()
   }
+  // 位移平台独立页也实时收到位移传感器示数；未连接不会建立额外 SSE。
+  resumeDisplacementStream()
+  void ensureDisplacementConnected()
 })
 
 // Plan control changes (pattern/travel/cycles/line mode) release the home hold
@@ -499,6 +503,22 @@ const runState = computed<{ text: string; tone: 'run' | 'pause' | 'off' | 'ready
   if (!state.initialized) return { text: '未连接', tone: 'off' }
   return { text: '就绪', tone: 'ready' }
 })
+// 位移传感器实时示数（仅展示示数，采集模式在位移传感器自身控件内调节）。
+const stageDisplacementReadout = computed<{ text: string; alarm?: boolean; active?: boolean } | null>(() => {
+  const dual = displacementState.running && displacementState.mode === 'dual_cont'
+  const c1 = formatDistance(displacementState.ch1.distance_mm)
+  const c2 = dual ? formatDistance(displacementState.ch2.distance_mm) : null
+  const text = dual
+    ? (c1 === '--' && c2 === '--' ? '-- mm' : `${c1} / ${c2} mm`)
+    : (c1 === '--' ? '-- mm' : `${c1} mm`)
+  const alarm = Boolean(
+    displacementState.alarm
+    || displacementState.ch1.alarm
+    || displacementState.ch1.overvoltage
+    || (displacementState.mode === 'dual_cont' && (displacementState.ch2.alarm || displacementState.ch2.overvoltage)),
+  )
+  return { text, alarm, active: Boolean(displacementState.running) }
+})
 
 // 轨迹几何：以 runOrigin 为原点的 mm 相对坐标。
 const trajectory = computed<{ points: Array<[number, number]>; range: string }>(() => {
@@ -815,6 +835,7 @@ function onDisconnect() { void runAction('已断开连接', () => exitStage()) }
       :highlight-pos="inspectedStagePos"
       :error-pos="boundsErrorPos"
       :compact="compactWorkbench"
+      :displacement-readout="stageDisplacementReadout"
     />
 
     <!-- 超限告警：稳定停留 5 秒（不随 100 ms SSE 秒清），位于轨迹示意图正下方 -->
