@@ -119,6 +119,18 @@ class SifCalibrationProfileTests(unittest.TestCase):
             np.arange(1, 101, dtype=float), PROVEN_CAL)
         np.testing.assert_allclose(x, expected, rtol=1e-12, atol=1e-9)
 
+    def test_multi_frame_mechelle_single_track_profile_is_calibrated_to_nm(self):
+        doc = decode_sif(_sif(frames=10))
+        self.assertEqual(len(doc['frames']), 10)
+        expected = np.polynomial.polynomial.polyval(
+            np.arange(1, 101, dtype=float), PROVEN_CAL)
+        for frame in doc['frames']:
+            self.assertEqual(frame['unit'], 'nm')
+            self.assertTrue(frame['metadata']['calibration_applied'])
+            self.assertEqual(frame['metadata']['calibration'], PROVEN_CAL)
+            x = np.asarray(frame['x'], dtype=float)
+            np.testing.assert_allclose(x, expected, rtol=1e-12, atol=1e-9)
+
     def test_regular_spectrograph_non_one_start_and_bin_centres(self):
         rois = [(10, 1, 13, 1, 1, 2)]
         doc = decode_sif(_sif(width=4, height=1, rois=rois,
