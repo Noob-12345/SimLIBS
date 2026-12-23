@@ -366,7 +366,7 @@ _FILE_SHARE_READ = 0x00000001
 _FILE_SHARE_WRITE = 0x00000002
 _OPEN_EXISTING = 3
 _FILE_ATTRIBUTE_NORMAL = 0x00000080
-_INVALID_HANDLE_VALUE = -1
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 _PURGE_RXCLEAR = 0x00000002
 _MAX_DWORD = 0xFFFFFFFF
 
@@ -387,7 +387,7 @@ def _kernel32_handle():
         _kernel32.GetCommState.restype = ctypes.c_int
         _kernel32.GetCommState.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         _kernel32.SetCommState.restype = ctypes.c_int
-        _kernel32.SetCommState.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+        _kernel32.SetCommState.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         _kernel32.SetCommTimeouts.restype = ctypes.c_int
         _kernel32.SetCommTimeouts.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         _kernel32.ClearCommError.restype = ctypes.c_int
@@ -420,7 +420,7 @@ class _DCB(ctypes.Structure):
         ("fNull", ctypes.c_uint32, 1),
         ("fRtsControl", ctypes.c_uint32, 2),
         ("fAbortOnError", ctypes.c_uint32, 1),
-        ("fDummy", ctypes.c_uint32, 6),
+        ("fDummy2", ctypes.c_uint32, 17),
         ("wReserved", ctypes.c_uint16),
         ("XonLim", ctypes.c_uint16),
         ("XoffLim", ctypes.c_uint16),
@@ -476,12 +476,18 @@ class _Win32SerialPort(object):
         self._handle = handle
         dcb = _DCB()
         dcb.DCBlength = ctypes.sizeof(_DCB)
+        kernel.GetCommState(handle, ctypes.byref(dcb))
         dcb.BaudRate = self.baudrate
         dcb.fBinary = 1
+        dcb.fParity = 0
+        dcb.fOutxCtsFlow = 0
+        dcb.fOutxDsrFlow = 0
+        dcb.fOutX = 0
+        dcb.fInX = 0
         dcb.ByteSize = 8
         dcb.Parity = 0
         dcb.StopBits = 0
-        if not kernel.SetCommState(handle, ctypes.byref(dcb), ctypes.sizeof(_DCB)):
+        if not kernel.SetCommState(handle, ctypes.byref(dcb)):
             self.close()
             raise DisplacementError("SetCommState 失败（串口 %s）" % self.port)
         timeouts = _COMMTIMEOUTS()
@@ -585,6 +591,8 @@ def list_serial_ports():
             break
     if recommended is None and ports:
         recommended = ports[0]["device"]
+    for item in ports:
+        item["recommended"] = bool(recommended and item["device"] == recommended)
 
     warning = None
     if transport == "none":
@@ -932,7 +940,6 @@ class DisplacementConfig(object):
         except (OSError, ValueError):
             data = {}
         self._cfg = _merge(DEFAULT_CONFIG, data if isinstance(data, dict) else {})
-        self._save()
 
     def _save(self):
         try:
@@ -951,6 +958,14 @@ class DisplacementConfig(object):
             raise DisplacementError("配置补丁必须是对象")
         with self._lock:
             merged = _merge(self._cfg, patch)
+            # 若仅切换采集模式且未显式传入 rate，自动将不兼容的旧速率调整为新模式默认档
+            if "mode" in patch and "rate" not in patch:
+                new_mode = merged.get("mode")
+                if new_mode in ("single_cont", "dual_cont"):
+                    try:
+                        rate_byte(float(merged.get("rate")), dual=(new_mode == "dual_cont"))
+                    except (DisplacementError, TypeError, ValueError):
+                        merged["rate"] = 48.8448 if new_mode == "dual_cont" else 98.1543
             self._cfg = self._validate(merged)
             self._save()
             return self.get_config()
@@ -997,9 +1012,15 @@ class DisplacementConfig(object):
             for field in ("vout_min", "vout_max", "distance_min", "distance_max",
                           "upper_limit", "lower_limit"):
                 try:
-                    float(block.get(field))
+                    val = float(block.get(field))
+                    if not math.isfinite(val):
+                        raise ValueError("non-finite")
                 except (TypeError, ValueError):
-                    raise DisplacementError("sensor.%s.%s 必须为数字" % (key, field))
+                    raise DisplacementError("sensor.%s.%s 必须为有限数字" % (key, field))
+            if float(block.get("vout_max")) == float(block.get("vout_min")):
+                raise DisplacementError("sensor.%s 电压上下限不能相等" % key)
+        dual_formula = sensor.get("dual_formula", "ch1 + ch2")
+        evaluate_formula(dual_formula, 0.0, 0.0, 0.0, 0.0)
         return cfg
 
 
@@ -1121,6 +1142,7 @@ class DisplacementManager(object):
         self._history = deque(maxlen=_HISTORY_MAX)
         self._rate_samples = 0
         self._rate_t0 = None
+        self._last_measured_rate = None
         self.connected = False
         self.running = False
         self.mock = False
@@ -1187,17 +1209,21 @@ class DisplacementManager(object):
     def _channel_reading(self, channel):
         voltage = None
         raw = None
+        values = []
+        key_d = "d1" if channel == 1 else "d2"
+        key_v = "v1" if channel == 1 else "v2"
+        for point in self._history:
+            val = point.get(key_d)
+            if val is not None:
+                values.append(val)
         for point in reversed(self._history):
-            if channel == 1:
-                raw = point.get("d1")
-                voltage = point.get("v1")
-            else:
-                raw = point.get("d2")
-                voltage = point.get("v2")
+            raw = point.get(key_d)
+            voltage = point.get(key_v)
             if raw is not None or voltage is not None:
                 break
         tare = self._tare.get(channel, 0.0)
-        distance = (raw - tare) if raw is not None else None
+        smoothed = moving_average(values, self.smooth_window) if values else raw
+        distance = (smoothed - tare) if smoothed is not None else None
         cal = sensor_of(self._config.get_config(), channel)
         alarm = False
         overvoltage = False
@@ -1227,6 +1253,9 @@ class DisplacementManager(object):
         with self._lock:
             cfg = self._config.get_config()
             self.smooth_window = cfg.get("smooth_window", 1)
+            if self._driver is not None:
+                self._driver._cfg = cfg
+        self._broadcast()
         return self.status()
 
     def start(self, port=None, mock=None, mode=None, channel=None, rate=None,
@@ -1278,6 +1307,7 @@ class DisplacementManager(object):
             self._history.clear()
             self._rate_samples = 0
             self._rate_t0 = None
+            self._last_measured_rate = None
             ports_info = list_serial_ports()
             self.transport = ports_info["transport"]
             with self._lock:
@@ -1358,7 +1388,11 @@ class DisplacementManager(object):
     def start_recording(self, output_dir=None):
         with self._lifecycle_lock:
             cfg = self._config.get_config()
-            directory = output_dir if output_dir else cfg.get("output_dir", "recordings")
+            raw_dir = (output_dir or "").strip() or (cfg.get("output_dir") or "").strip()
+            if not raw_dir or raw_dir == "recordings":
+                directory = str(default_data_dir() / "displacement_recordings")
+            else:
+                directory = raw_dir
             if self.recorder is not None:
                 try:
                     self.recorder.close()
@@ -1401,6 +1435,10 @@ class DisplacementManager(object):
     def shutdown(self):
         try:
             self.stop()
+        except Exception:
+            pass
+        try:
+            self.stop_recording()
         except Exception:
             pass
         with self._lock:
@@ -1514,16 +1552,19 @@ class DisplacementManager(object):
         self._rate_samples += count
         elapsed = now - self._rate_t0
         if elapsed >= _RATE_WINDOW_SECONDS:
-            rate = self._rate_samples / elapsed
+            self._last_measured_rate = self._rate_samples / elapsed
             self._rate_samples = 0
             self._rate_t0 = now
 
     def _measured_rate(self):
-        now = time.time()
-        if self._rate_t0 is None:
+        if not self.running:
             return None
-        elapsed = now - self._rate_t0
-        if elapsed <= 0:
+        if self._last_measured_rate is not None:
+            return self._last_measured_rate
+        if self._rate_t0 is None or self._rate_samples <= 0:
+            return None
+        elapsed = time.time() - self._rate_t0
+        if elapsed <= 0.05:
             return None
         return self._rate_samples / elapsed
 
@@ -1561,9 +1602,10 @@ def probe_daq280_displacement(manager=None, config=None):
     mock = bool(cfg.get("mock"))
     evidence = []
 
-    if manager is not None:
+    mgr = manager if manager is not None else (DISPLACEMENT_MANAGER if config is None else None)
+    if mgr is not None:
         try:
-            state = manager.status()
+            state = mgr.status()
             if state.get("connected") or state.get("running"):
                 return {
                     "id": "displacement",

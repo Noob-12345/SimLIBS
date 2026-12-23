@@ -131,13 +131,20 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(data['sensor']['ch1']['distance_min'], -35.0)
             self.assertEqual(data['sensor']['ch1']['distance_max'], 35.0)
             path = Path(tmp) / 'displacement_config.json'
+            self.assertFalse(path.exists())
+            cfg.update_config({'port': 'COM4'})
             self.assertTrue(path.is_file())
             on_disk = json.loads(path.read_text(encoding='utf-8'))
             self.assertEqual(on_disk['rate'], 98.1543)
+            self.assertEqual(on_disk['port'], 'COM4')
+            reloaded = ed.DisplacementConfig(data_dir=tmp)
+            self.assertEqual(reloaded.get_config()['port'], 'COM4')
 
     def test_update_and_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = ed.DisplacementConfig(data_dir=tmp)
+            cfg.update_config({'mode': 'dual_cont'})
+            self.assertEqual(cfg.get_config()['rate'], 48.8448)
             cfg.update_config({'mode': 'dual_cont', 'channel': 2, 'rate': 48.8448, 'smooth_window': 10})
             data = cfg.get_config()
             self.assertEqual(data['mode'], 'dual_cont')
@@ -153,6 +160,10 @@ class ConfigTests(unittest.TestCase):
                 cfg.update_config({'gain': 5})
             with self.assertRaises(ed.DisplacementError):
                 cfg.update_config({'rate': 123.45})
+            with self.assertRaises(ed.DisplacementError):
+                cfg.update_config({'sensor': {'dual_formula': '__import__("os").system("echo hi")'}})
+            with self.assertRaises(ed.DisplacementError):
+                cfg.update_config({'sensor': {'ch1': {'vout_min': 5.0, 'vout_max': 5.0}}})
 
 
 class ManagerTests(unittest.TestCase):

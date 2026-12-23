@@ -340,7 +340,6 @@ def experiment_evidence(stage_manager=None, spectrometer_probe=None, energymeter
     spectrometer = spectrometer_evidence(spectrometer_probe)
     energymeter = energymeter_evidence(energymeter_probe)
     displacement = displacement_evidence(displacement_probe)
-    states = (stage['state'], spectrometer['state'], energymeter['state'])
     states = (stage['state'], spectrometer['state'], energymeter['state'], displacement['state'])
     if states == ('ok', 'ok', 'ok', 'ok'):
         state = 'ok'

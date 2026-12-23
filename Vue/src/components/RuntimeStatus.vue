@@ -47,8 +47,8 @@ const experimentLight = computed<RuntimeLight>(() => {
   const spec = runtime.report?.experiment?.spectrometer
   const em = runtime.report?.experiment?.energymeter
   const dp = runtime.report?.experiment?.displacement
-  if (!stage || !spec || !em || !dp) return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: busy.value ? '检查中' : '未检测' }
-  if (stage.state === 'ok' && spec.state === 'ok' && em.state === 'ok' && dp.state === 'ok') return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: '正常' }
+  if (!stage || !spec || !em) return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: busy.value ? '检查中' : '未检测' }
+  if (stage.state === 'ok' && spec.state === 'ok' && em.state === 'ok' && (!dp || dp.state === 'ok')) return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: '正常' }
   const failed: Array<{ name: string; text: string }> = []
   if (stage.state !== 'ok') {
     failed.push({ name: '位移平台', text: stage.user_exited ? '已退出' : '连接失败' })
@@ -61,7 +61,7 @@ const experimentLight = computed<RuntimeLight>(() => {
     const occupied = (em.devices ?? []).some((d) => d.in_use_by_other)
     failed.push({ name: '能量计', text: occupied ? '被占用' : '连接失败' })
   }
-  if (dp.state !== 'ok') {
+  if (dp && dp.state !== 'ok') {
     failed.push({ name: '位移传感器', text: '连接失败' })
   }
   if (failed.length === 1) {

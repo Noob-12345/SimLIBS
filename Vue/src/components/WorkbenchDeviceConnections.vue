@@ -7,7 +7,7 @@ import { specState, specRunBlockedForStart, refreshSpecStatus, disconnectSpec } 
 import { andorState, andorRunBlockedForStart, refreshAndorStatus, andorDisconnect } from '../lib/experimentAndor'
 import { spectrometerDevices as devices, selectedDevice, selectedDriver, probeSpectrometers, selectSpectrometer, spectrometerSelectionMatchesSession } from '../lib/spectrometerDevices'
 import { energyState as energy, refreshEnergyStatus, stopEnergyMonitor } from '../lib/experimentEnergy'
-import { displacementState as displacement, refreshDisplacementPorts, refreshDisplacementStatus, startDisplacement, stopDisplacement } from '../lib/experimentDisplacement'
+import { displacementState as displacement, displacementDraft, refreshDisplacementPorts, refreshDisplacementStatus, startDisplacement, stopDisplacement } from '../lib/experimentDisplacement'
 import { recheckRuntime, runtime, service, safeRuntimeText, type ExperimentDeviceDiagnostic, type EnergyMeterDeviceInfo } from '../lib/backend'
 
 type DeviceKey = 'stage' | 'spectrometer' | 'energymeter' | 'displacement'
@@ -133,7 +133,11 @@ function recheck() {
 function connectDevice(id?: string) {
   if (props.device === 'stage') return run(() => stageAction(initStage))
   if (props.device === 'spectrometer' && id && devices.devices.some(d => d.id === id && d.available)) return run(() => selectSpectrometer(id))
-  if (props.device === 'displacement') return run(() => startDisplacement(id ? { port: id } : undefined))
+  if (props.device === 'displacement') {
+    return run(() => startDisplacement(id
+      ? { port: id, mock: false }
+      : { port: displacementDraft.port || displacement.port || undefined, mock: displacementDraft.mock }))
+  }
 }
 function release() {
   if (!connected.value) return
@@ -184,10 +188,10 @@ function release() {
         <span class="dc-match" :class="{ 'is-match': displacement.connected || displacement.running }">{{ displacement.connected || displacement.running ? '已连接' : '未连接' }}</span>
         <div v-if="!displacement.portsLoading && !displacement.ports.length" class="dc-probe">未检测到串口</div>
         <div v-else class="dc-choices" role="group" aria-label="选择并连接位移传感器">
-          <button v-for="p in displacement.ports" :key="p.port" type="button" :aria-pressed="displacement.port === p.port"
-            :class="{ 'is-selected': displacement.port === p.port }" :disabled="!!blocked"
-            :title="p.recommended ? '推荐端口' : '选择并连接'" @click="connectDevice(p.port)">
-            <span class="choice-model">{{ p.device || p.port }}</span>
+          <button v-for="p in displacement.ports" :key="p.device" type="button" :aria-pressed="displacement.port === p.device"
+            :class="{ 'is-selected': displacement.port === p.device }" :disabled="!!blocked"
+            :title="p.recommended ? '推荐端口' : '选择并连接'" @click="connectDevice(p.device)">
+            <span class="choice-model">{{ p.device }}</span>
             <span class="choice-serial">{{ p.description || '—' }}</span>
             <span class="choice-driver">{{ p.recommended ? '推荐' : (p.available === false ? '不可用' : '可连接') }}</span>
           </button>
@@ -203,8 +207,8 @@ function release() {
       <div class="dc-actions">
         <button type="button" class="btn sm ghost" :disabled="!!blocked" @click="recheck">{{ device === 'spectrometer' ? '检测设备' : '重新检测' }}</button>
         <button type="button" class="btn sm ghost" :disabled="queryBusy" @click="queryStatus">查询状态</button>
-        <button v-if="device !== 'energymeter'" type="button" class="btn sm" :disabled="!!blocked || (device === 'spectrometer' && !selectedDevice?.available)" @click="connectDevice(device === 'displacement' ? displacement.port : selectedDevice?.id)">
-          {{ device === 'stage' ? connected ? '重新连接' : '初始化' : device === 'displacement' ? '连接位移传感器' : matches ? '重新连接' : '连接所选设备' }}
+        <button v-if="device !== 'energymeter'" type="button" class="btn sm" :disabled="!!blocked || (device === 'spectrometer' && !selectedDevice?.available)" @click="connectDevice(device === 'displacement' ? undefined : selectedDevice?.id)">
+          {{ device === 'stage' ? connected ? '重新连接' : '初始化' : device === 'displacement' ? (connected ? '重新采集' : '连接位移传感器') : matches ? '重新连接' : '连接所选设备' }}
         </button>
         <button type="button" class="btn sm danger-soft" :disabled="!!blocked || !connected" @click="release">{{ device === 'stage' ? '断开并退出' : device === 'spectrometer' ? '释放设备' : device === 'displacement' ? '停止并释放' : '释放能量计' }}</button>
       </div>

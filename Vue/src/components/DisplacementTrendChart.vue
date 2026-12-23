@@ -316,14 +316,21 @@ function draw() {
   const tickStep = windowSpan >= 1 ? Math.max(1, Math.ceil(windowSpan / maxTicks)) : windowSpan / maxTicks
   const firstTick = windowSpan >= 1 ? Math.ceil(t0) : t0
   const lastTick = windowSpan >= 1 ? Math.max(firstTick, Math.floor(t1)) : t1
+  const formatTimeTick = (ts: number) => {
+    if (ts >= 1e9) {
+      return new Date(ts * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    }
+    return ts.toFixed(windowSpan < 2 ? 2 : 1) + 's'
+  }
+  ctx.strokeStyle = 'rgba(140,145,155,.16)'
+  ctx.lineWidth = 1
   for (let i = 0; i <= maxTicks; i++) {
     const ts = firstTick + i * tickStep
-    if (ts > lastTick) break
+    if (ts > lastTick + 1e-9) break
     const rawX = scales.xAt(ts)
     ctx.beginPath(); ctx.moveTo(rawX, padTop); ctx.lineTo(rawX, padTop + plotH); ctx.stroke()
-    const label = new Date(ts * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
     ctx.fillStyle = colors.muted
-    ctx.fillText(label, rawX, padTop + plotH + 6)
+    ctx.fillText(formatTimeTick(ts), rawX, padTop + plotH + 6)
   }
   ctx.save()
   ctx.translate(13, padTop + plotH / 2)
@@ -355,13 +362,15 @@ function draw() {
 
   const tareCh1 = props.tareCh1 ?? 0
   const tareCh2 = props.tareCh2 ?? 0
-  const drawSeries = (getY: (point: ChartPoint) => number, color: string) => {
+  const drawSeries = (getY: (point: ChartPoint) => number | null, color: string) => {
     ctx.strokeStyle = color
     ctx.beginPath()
     let started = false
     for (const point of points) {
       if (point.seconds < t0 || point.seconds > t1) continue
-      const y = scales.yAt(getY(point))
+      const val = getY(point)
+      if (val == null || !Number.isFinite(val)) { started = false; continue }
+      const y = scales.yAt(val)
       if (!started) { ctx.moveTo(scales.xAt(point.seconds), y); started = true }
       else ctx.lineTo(scales.xAt(point.seconds), y)
     }
@@ -369,7 +378,7 @@ function draw() {
   }
   drawSeries(point => point.d1 - tareCh1, colors.accent)
   if (props.dual) {
-    drawSeries(point => (point.d2 != null ? point.d2 - tareCh2 : point.d1 - tareCh1), colors.amber)
+    drawSeries(point => (point.d2 != null ? point.d2 - tareCh2 : null), colors.amber)
   }
   ctx.restore()
 

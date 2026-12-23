@@ -60,8 +60,9 @@
  })
 
  // ---- 模式与通道 ----
- const isDualMode = computed(() => displacementState.mode === 'dual_cont' || displacementDraft.mode === 'dual_cont')
- const isPollMode = computed(() => displacementState.mode === 'single_poll' || displacementDraft.mode === 'single_poll')
+ const draftIsDual = computed(() => displacementDraft.mode === 'dual_cont')
+ const draftIsPoll = computed(() => displacementDraft.mode === 'single_poll')
+ const isDualMode = computed(() => (displacementState.running ? displacementState.mode === 'dual_cont' : displacementDraft.mode === 'dual_cont'))
 
  const modeOptions: Array<{ label: string; value: DisplacementMode }> = [
    { label: '单通道连续', value: 'single_cont' },
@@ -74,21 +75,26 @@
  ]
 
  const rateOptions = computed<number[]>(() => {
-  const source = isDualMode.value ? DUAL_CONT_RATES : isPollMode.value ? FILTER_SAMPLES : SINGLE_CONT_RATES
-  return source.map(v => v)
+   const opts = displacementState.options
+   const source = draftIsDual.value
+     ? (opts.dual_cont_rates?.length ? opts.dual_cont_rates : DUAL_CONT_RATES)
+     : draftIsPoll.value
+       ? (opts.filter_samples?.length ? opts.filter_samples : FILTER_SAMPLES)
+       : (opts.single_cont_rates?.length ? opts.single_cont_rates : SINGLE_CONT_RATES)
+   return source.map(v => v)
  })
 
  function formatRate(value: number): string {
    return Number.isInteger(value) ? String(value) : value.toFixed(2)
  }
  function rateLabel(value: number): string {
-   return isPollMode.value ? (value + ' 样本') : (formatRate(value) + ' Hz')
+   return draftIsPoll.value ? (value + ' 样本') : (formatRate(value) + ' Hz')
  }
 
  const activeRate = computed<number>({
-   get: () => (isPollMode.value ? displacementDraft.filter : displacementDraft.rate),
+   get: () => (draftIsPoll.value ? displacementDraft.filter : displacementDraft.rate),
    set: (value) => {
-     if (isPollMode.value) displacementDraft.filter = value
+     if (draftIsPoll.value) displacementDraft.filter = value
      else displacementDraft.rate = value
    },
  })
@@ -98,13 +104,13 @@
    const options = rateOptions.value
    if (options.length === 0) return
    const current = activeRate.value
-   if (options.includes(current)) return
-   const nearest = options.reduce((best, v) => (Math.abs(v - current) < Math.abs(best - current) ? v : best), options[0])
-   if (isPollMode.value) displacementDraft.filter = nearest
-   else displacementDraft.rate = nearest
+   if (options.some(v => Math.abs(v - current) < 1e-6)) return
+   const preferred = draftIsPoll.value ? 30 : (draftIsDual.value ? 48.8448 : 98.1543)
+   const fallback = options.find(v => Math.abs(v - preferred) < 1e-6) ?? options[0]
+   if (draftIsPoll.value) displacementDraft.filter = fallback
+   else displacementDraft.rate = fallback
  }
- watch(() => displacementState.mode, syncRateToMode)
- watch(() => displacementDraft.mode, syncRateToMode)
+ watch(() => displacementDraft.mode, syncRateToMode, { immediate: true })
 
  const smoothOptions = SMOOTH_WINDOWS.map(w => ({ label: w === 1 ? '1 (关)' : String(w), value: w }))
 
@@ -142,7 +148,13 @@
  })
 
  // ---- 按钮状态 ----
- const canStart = computed(() => !displacementState.busy && diagState.value === 'ok' && (displacementState.connected || displacementDraft.mock))
+ const canStart = computed(() => !displacementState.busy && !displacementState.running && (displacementDraft.mock || Boolean(displacementDraft.port.trim())))
+ const startDisabledReason = computed(() => {
+   if (displacementState.running) return '采集运行中'
+   if (displacementState.busy) return '正在处理请求'
+   if (!displacementDraft.mock && !displacementDraft.port.trim()) return '请先选择 COM 端口或开启模拟模式'
+   return ''
+ })
  const canStop = computed(() => displacementState.running && !displacementState.busy)
  const hasCh1Reading = computed(() => displacementState.ch1.distance_mm != null || displacementState.ch1.voltage_v != null)
  const hasCh2Reading = computed(() => displacementState.ch2.distance_mm != null || displacementState.ch2.voltage_v != null)
@@ -231,13 +243,19 @@
  }
 
  async function onSaveCalibration() {
-   await saveDisplacementConfig({ sensor: buildCalibrationSensor() })
+   const sensor = buildCalibrationSensor()
+   displacementDraft.sensor = {
+     ch1: { ...sensor.ch1, zero_offset: displacementDraft.sensor.ch1.zero_offset },
+     ch2: { ...sensor.ch2, zero_offset: displacementDraft.sensor.ch2.zero_offset },
+     dual_formula: sensor.dual_formula,
+   }
+   await saveDisplacementConfig({ sensor })
  }
 
  function defaultSensor() {
    return {
-     ch1: { vout_min: 0, vout_max: 5, distance_min: -35, distance_max: 35, upper_limit: 35, lower_limit: -35 },
-     ch2: { vout_min: 0, vout_max: 5, distance_min: -35, distance_max: 35, upper_limit: 35, lower_limit: -35 },
+     ch1: { vout_min: 0, vout_max: 5, distance_min: -35, distance_max: 35, upper_limit: 35, lower_limit: -35, zero_offset: 0 },
+     ch2: { vout_min: 0, vout_max: 5, distance_min: -35, distance_max: 35, upper_limit: 35, lower_limit: -35, zero_offset: 0 },
      dual_formula: 'ch1 + ch2',
    }
  }
@@ -287,7 +305,7 @@
          <button v-if="!compactWorkbench && needsAttention" type="button" class="btn sm" :class="diagState === 'error' ? 'danger' : 'warn'" @click="emit('repair')">去修复</button>
          <button v-if="!compactWorkbench" type="button" class="btn sm ghost" @click="emit('recheck')">重检</button>
          <template v-if="compactWorkbench">
-           <button type="button" class="btn sm accent-soft" :disabled="!canStart" :title="!canStart ? (diagState === 'error' ? '设备连接异常' : diagState === 'warning' ? '设备被占用' : '请先检测设备') : ''" @click="onStart">开始采集</button>
+           <button type="button" class="btn sm accent-soft" :disabled="!canStart" :title="startDisabledReason" @click="onStart">开始采集</button>
            <button type="button" class="btn sm danger-soft" :disabled="!canStop" :title="!canStop ? (displacementState.busy ? '正在处理请求' : '未在采集') : ''" @click="onStop">停止</button>
            <button type="button" class="btn sm" :disabled="!canTareCh1" :title="!canTareCh1 ? (displacementState.busy ? '正在处理请求' : '暂无读数') : ''" @click="onTareCh1">归零</button>
            <button type="button" class="btn sm" :class="displacementState.recording.active ? 'danger-soft' : 'accent-soft'" :disabled="displacementState.busy" :title="displacementState.recording.active ? '停止记录' : '开始记录'" @click="onToggleRecording">{{ displacementState.recording.active ? '停止记录' : '记录 CSV' }}</button>
@@ -311,13 +329,16 @@
          <div class="disp-fields">
            <label class="ctl">
              COM 端口
-             <select v-model="displacementDraft.port" aria-label="COM 端口" :disabled="displacementDraft.mock || displacementState.portsLoading">
-               <option v-if="portOptions.length === 0" value="" disabled>未检测到端口</option>
-               <option v-for="p in portOptions" :key="p.device" :value="p.device">{{ p.label }}</option>
-             </select>
-             <button type="button" class="disp-mini-btn" :disabled="displacementState.portsLoading" title="刷新端口列表" aria-label="刷新端口列表" @click="onRefreshPorts">
-               <AppIcon name="refresh" :size="14" aria-hidden="true" />
-             </button>
+             <span class="disp-dir-row">
+               <select v-model="displacementDraft.port" aria-label="COM 端口" :disabled="displacementDraft.mock || displacementState.portsLoading">
+                 <option v-if="portOptions.length === 0 && !displacementDraft.port" value="" disabled>未检测到端口</option>
+                 <option v-if="displacementDraft.port && !portOptions.some(p => p.device === displacementDraft.port)" :value="displacementDraft.port">{{ displacementDraft.port }}（未检测到）</option>
+                 <option v-for="p in portOptions" :key="p.device" :value="p.device">{{ p.label }}</option>
+               </select>
+               <button type="button" class="disp-mini-btn" :disabled="displacementState.portsLoading" title="刷新端口列表" aria-label="刷新端口列表" @click="onRefreshPorts">
+                 <AppIcon name="refresh" :size="14" aria-hidden="true" />
+               </button>
+             </span>
            </label>
            <label class="ctl disp-check-ctl">
              <input type="checkbox" v-model="displacementDraft.mock" /> 模拟模式 (Mock)
@@ -328,14 +349,14 @@
                <option v-for="opt in modeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
              </select>
            </label>
-           <label class="ctl" :class="{ disabled: isDualMode }">
+           <label class="ctl" :class="{ disabled: draftIsDual }">
              采集通道
-             <select v-model="displacementDraft.channel" aria-label="采集通道" :disabled="isDualMode">
+             <select v-model="displacementDraft.channel" aria-label="采集通道" :disabled="draftIsDual">
                <option v-for="opt in channelOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
              </select>
            </label>
            <label class="ctl">
-             {{ isPollMode ? '滤波' : '采样率' }}
+             {{ draftIsPoll ? '滤波' : '采样率' }}
              <select v-model="activeRate" aria-label="采样率或滤波">
                <option v-for="v in rateOptions" :key="v" :value="v">{{ rateLabel(v) }}</option>
              </select>
@@ -350,7 +371,7 @@
          <p v-if="displacementState.running" class="disp-hint">仅显示平滑，CSV 记录原始值</p>
 
          <div class="disp-buttons">
-           <button type="button" class="btn primary" :disabled="!canStart" :title="!canStart ? (diagState === 'error' ? '设备连接异常' : diagState === 'warning' ? '设备被占用' : '请先检测设备') : ''" @click="onStart">开始采集</button>
+           <button type="button" class="btn primary" :disabled="!canStart" :title="startDisabledReason" @click="onStart">开始采集</button>
            <button type="button" class="btn danger" :disabled="!canStop" :title="!canStop ? (displacementState.busy ? '正在处理请求' : '未在采集') : ''" @click="onStop">停止采集</button>
            <button type="button" class="btn" :disabled="!canTareCh1" :title="!canTareCh1 ? (displacementState.busy ? '正在处理请求' : '暂无读数') : ''" @click="onTareCh1">CH1 归零 (Tare)</button>
            <button type="button" class="btn" :disabled="!canTareCh2" :title="!canTareCh2 ? (displacementState.busy ? '正在处理请求' : (isDualMode ? '暂无读数' : '仅双通道模式可用')) : ''" @click="onTareCh2">CH2 归零</button>
@@ -385,21 +406,21 @@
            <div class="disp-cal-body">
              <div class="disp-cal-channel">
                <strong>CH1</strong>
-               <label class="ctl"><input v-model="calibrationDraft.ch1.vout_min" type="number" step="any" aria-label="CH1 电压下限 (V)" /> 电压下限 (V)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch1.vout_max" type="number" step="any" aria-label="CH1 电压上限 (V)" /> 电压上限 (V)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch1.distance_min" type="number" step="any" aria-label="CH1 距离下限 (mm)" /> 距离下限 (mm)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch1.distance_max" type="number" step="any" aria-label="CH1 距离上限 (mm)" /> 距离上限 (mm)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch1.lower_limit" type="number" step="any" aria-label="CH1 报警下限 (mm)" /> 报警下限 (mm)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch1.upper_limit" type="number" step="any" aria-label="CH1 报警上限 (mm)" /> 报警上限 (mm)</label>
+               <label class="ctl">电压下限 (V)<input v-model="calibrationDraft.ch1.vout_min" type="number" step="any" aria-label="CH1 电压下限 (V)" /></label>
+               <label class="ctl">电压上限 (V)<input v-model="calibrationDraft.ch1.vout_max" type="number" step="any" aria-label="CH1 电压上限 (V)" /></label>
+               <label class="ctl">距离下限 (mm)<input v-model="calibrationDraft.ch1.distance_min" type="number" step="any" aria-label="CH1 距离下限 (mm)" /></label>
+               <label class="ctl">距离上限 (mm)<input v-model="calibrationDraft.ch1.distance_max" type="number" step="any" aria-label="CH1 距离上限 (mm)" /></label>
+               <label class="ctl">报警下限 (mm)<input v-model="calibrationDraft.ch1.lower_limit" type="number" step="any" aria-label="CH1 报警下限 (mm)" /></label>
+               <label class="ctl">报警上限 (mm)<input v-model="calibrationDraft.ch1.upper_limit" type="number" step="any" aria-label="CH1 报警上限 (mm)" /></label>
              </div>
              <div class="disp-cal-channel">
                <strong>CH2</strong>
-               <label class="ctl"><input v-model="calibrationDraft.ch2.vout_min" type="number" step="any" aria-label="CH2 电压下限 (V)" /> 电压下限 (V)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch2.vout_max" type="number" step="any" aria-label="CH2 电压上限 (V)" /> 电压上限 (V)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch2.distance_min" type="number" step="any" aria-label="CH2 距离下限 (mm)" /> 距离下限 (mm)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch2.distance_max" type="number" step="any" aria-label="CH2 距离上限 (mm)" /> 距离上限 (mm)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch2.lower_limit" type="number" step="any" aria-label="CH2 报警下限 (mm)" /> 报警下限 (mm)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch2.upper_limit" type="number" step="any" aria-label="CH2 报警上限 (mm)" /> 报警上限 (mm)</label>
+               <label class="ctl">电压下限 (V)<input v-model="calibrationDraft.ch2.vout_min" type="number" step="any" aria-label="CH2 电压下限 (V)" /></label>
+               <label class="ctl">电压上限 (V)<input v-model="calibrationDraft.ch2.vout_max" type="number" step="any" aria-label="CH2 电压上限 (V)" /></label>
+               <label class="ctl">距离下限 (mm)<input v-model="calibrationDraft.ch2.distance_min" type="number" step="any" aria-label="CH2 距离下限 (mm)" /></label>
+               <label class="ctl">距离上限 (mm)<input v-model="calibrationDraft.ch2.distance_max" type="number" step="any" aria-label="CH2 距离上限 (mm)" /></label>
+               <label class="ctl">报警下限 (mm)<input v-model="calibrationDraft.ch2.lower_limit" type="number" step="any" aria-label="CH2 报警下限 (mm)" /></label>
+               <label class="ctl">报警上限 (mm)<input v-model="calibrationDraft.ch2.upper_limit" type="number" step="any" aria-label="CH2 报警上限 (mm)" /></label>
              </div>
              <label class="ctl disp-formula-ctl">
                双通道公式
@@ -481,13 +502,16 @@
          <div class="disp-fields">
            <label class="ctl">
              COM
-             <select v-model="displacementDraft.port" aria-label="COM 端口" :disabled="displacementDraft.mock || displacementState.portsLoading">
-               <option v-if="portOptions.length === 0" value="" disabled>未检测到端口</option>
-               <option v-for="p in portOptions" :key="p.device" :value="p.device">{{ p.label }}</option>
-             </select>
-             <button type="button" class="disp-mini-btn" :disabled="displacementState.portsLoading" title="刷新端口列表" aria-label="刷新端口列表" @click="onRefreshPorts">
-               <AppIcon name="refresh" :size="13" aria-hidden="true" />
-             </button>
+             <span class="disp-dir-row">
+               <select v-model="displacementDraft.port" aria-label="COM 端口" :disabled="displacementDraft.mock || displacementState.portsLoading">
+                 <option v-if="portOptions.length === 0 && !displacementDraft.port" value="" disabled>未检测到端口</option>
+                 <option v-if="displacementDraft.port && !portOptions.some(p => p.device === displacementDraft.port)" :value="displacementDraft.port">{{ displacementDraft.port }}（未检测到）</option>
+                 <option v-for="p in portOptions" :key="p.device" :value="p.device">{{ p.label }}</option>
+               </select>
+               <button type="button" class="disp-mini-btn" :disabled="displacementState.portsLoading" title="刷新端口列表" aria-label="刷新端口列表" @click="onRefreshPorts">
+                 <AppIcon name="refresh" :size="13" aria-hidden="true" />
+               </button>
+             </span>
            </label>
            <label class="ctl disp-check-ctl"><input type="checkbox" v-model="displacementDraft.mock" /> Mock</label>
            <label class="ctl">
@@ -496,14 +520,14 @@
                <option v-for="opt in modeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
              </select>
            </label>
-           <label class="ctl" :class="{ disabled: isDualMode }">
+           <label class="ctl" :class="{ disabled: draftIsDual }">
              通道
-             <select v-model="displacementDraft.channel" aria-label="采集通道" :disabled="isDualMode">
+             <select v-model="displacementDraft.channel" aria-label="采集通道" :disabled="draftIsDual">
                <option v-for="opt in channelOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
              </select>
            </label>
            <label class="ctl">
-             {{ isPollMode ? '滤波' : '采样率' }}
+             {{ draftIsPoll ? '滤波' : '采样率' }}
              <select v-model="activeRate" aria-label="采样率或滤波">
                <option v-for="v in rateOptions" :key="v" :value="v">{{ rateLabel(v) }}</option>
              </select>
@@ -521,21 +545,21 @@
            <div class="disp-cal-body">
              <div class="disp-cal-channel">
                <strong>CH1</strong>
-               <label class="ctl"><input v-model="calibrationDraft.ch1.vout_min" type="number" step="any" aria-label="CH1 电压下限 (V)" /> 电压下限 (V)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch1.vout_max" type="number" step="any" aria-label="CH1 电压上限 (V)" /> 电压上限 (V)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch1.distance_min" type="number" step="any" aria-label="CH1 距离下限 (mm)" /> 距离下限 (mm)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch1.distance_max" type="number" step="any" aria-label="CH1 距离上限 (mm)" /> 距离上限 (mm)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch1.lower_limit" type="number" step="any" aria-label="CH1 报警下限 (mm)" /> 报警下限 (mm)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch1.upper_limit" type="number" step="any" aria-label="CH1 报警上限 (mm)" /> 报警上限 (mm)</label>
+               <label class="ctl">电压下限 (V)<input v-model="calibrationDraft.ch1.vout_min" type="number" step="any" aria-label="CH1 电压下限 (V)" /></label>
+               <label class="ctl">电压上限 (V)<input v-model="calibrationDraft.ch1.vout_max" type="number" step="any" aria-label="CH1 电压上限 (V)" /></label>
+               <label class="ctl">距离下限 (mm)<input v-model="calibrationDraft.ch1.distance_min" type="number" step="any" aria-label="CH1 距离下限 (mm)" /></label>
+               <label class="ctl">距离上限 (mm)<input v-model="calibrationDraft.ch1.distance_max" type="number" step="any" aria-label="CH1 距离上限 (mm)" /></label>
+               <label class="ctl">报警下限 (mm)<input v-model="calibrationDraft.ch1.lower_limit" type="number" step="any" aria-label="CH1 报警下限 (mm)" /></label>
+               <label class="ctl">报警上限 (mm)<input v-model="calibrationDraft.ch1.upper_limit" type="number" step="any" aria-label="CH1 报警上限 (mm)" /></label>
              </div>
              <div class="disp-cal-channel">
                <strong>CH2</strong>
-               <label class="ctl"><input v-model="calibrationDraft.ch2.vout_min" type="number" step="any" aria-label="CH2 电压下限 (V)" /> 电压下限 (V)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch2.vout_max" type="number" step="any" aria-label="CH2 电压上限 (V)" /> 电压上限 (V)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch2.distance_min" type="number" step="any" aria-label="CH2 距离下限 (mm)" /> 距离下限 (mm)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch2.distance_max" type="number" step="any" aria-label="CH2 距离上限 (mm)" /> 距离上限 (mm)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch2.lower_limit" type="number" step="any" aria-label="CH2 报警下限 (mm)" /> 报警下限 (mm)</label>
-               <label class="ctl"><input v-model="calibrationDraft.ch2.upper_limit" type="number" step="any" aria-label="CH2 报警上限 (mm)" /> 报警上限 (mm)</label>
+               <label class="ctl">电压下限 (V)<input v-model="calibrationDraft.ch2.vout_min" type="number" step="any" aria-label="CH2 电压下限 (V)" /></label>
+               <label class="ctl">电压上限 (V)<input v-model="calibrationDraft.ch2.vout_max" type="number" step="any" aria-label="CH2 电压上限 (V)" /></label>
+               <label class="ctl">距离下限 (mm)<input v-model="calibrationDraft.ch2.distance_min" type="number" step="any" aria-label="CH2 距离下限 (mm)" /></label>
+               <label class="ctl">距离上限 (mm)<input v-model="calibrationDraft.ch2.distance_max" type="number" step="any" aria-label="CH2 距离上限 (mm)" /></label>
+               <label class="ctl">报警下限 (mm)<input v-model="calibrationDraft.ch2.lower_limit" type="number" step="any" aria-label="CH2 报警下限 (mm)" /></label>
+               <label class="ctl">报警上限 (mm)<input v-model="calibrationDraft.ch2.upper_limit" type="number" step="any" aria-label="CH2 报警上限 (mm)" /></label>
              </div>
              <label class="ctl disp-formula-ctl">
                双通道公式
@@ -645,7 +669,7 @@
  .disp-card-sub-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap }
  .disp-card-sub-head strong { font-size: var(--text-body); font-weight: 600 }
  .disp-dir-row { display: flex; align-items: stretch; gap: 4px }
- .disp-dir-row input { flex: 1 1 auto; min-width: 0 }
+ .disp-dir-row input, .disp-dir-row select { flex: 1 1 auto; min-width: 0 }
  .disp-mini-btn { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 32px; min-height: 32px; padding: 0; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--accent-text); cursor: pointer }
  .disp-mini-btn:hover:not(:disabled) { background: var(--panel-soft); border-color: var(--faint) }
  .disp-mini-btn:disabled { opacity: .5; cursor: not-allowed }

@@ -50,10 +50,12 @@ export interface DisplacementHistoryPoint {
 
 export interface DisplacementPortInfo {
   device: string
+  port?: string
   description: string
   hwid: string
   recommended?: boolean
   active?: boolean
+  available?: boolean
   status_label?: string
   serial_number?: string
 }
@@ -121,35 +123,35 @@ export interface DisplacementConfigPatch {
   }
 }
 
-export const SINGLE_CONT_RATES = [50, 100, 200, 500, 1000]
-export const DUAL_CONT_RATES = [50, 100, 200, 500]
-export const FILTER_SAMPLES = [1, 5, 10, 20, 40, 60]
-export const SMOOTH_WINDOWS = [1, 3, 5, 10]
+export const SINGLE_CONT_RATES = [49.5363, 59.3317, 98.1543, 456.861, 841.163, 1451.38, 2194.74, 3911.34, 4498.61]
+export const DUAL_CONT_RATES = [29.5814, 48.8448, 223.514, 404.204, 678.38, 992.457, 1349.89, 1646.09, 1849.35]
+export const FILTER_SAMPLES = [1, 2, 4, 8, 15, 30, 60, 300, 500, 600, 1000, 1200, 2000, 3000, 6000, 12000]
+export const SMOOTH_WINDOWS = [1, 5, 10, 20, 50]
 
 const DEFAULT_SENSOR_CHANNEL: DisplacementSensorChannelConfig = {
   vout_min: 0,
-  vout_max: 10,
-  distance_min: 0,
-  distance_max: 50,
-  upper_limit: 45,
-  lower_limit: 5,
+  vout_max: 5,
+  distance_min: -35,
+  distance_max: 35,
+  upper_limit: 35,
+  lower_limit: -35,
   zero_offset: 0,
 }
 
 export const DEFAULT_DISPLACEMENT_CONFIG: DisplacementConfigData = {
   port: '',
   mock: false,
-  mode: 'dual_cont',
+  mode: 'single_cont',
   channel: 1,
-  rate: 100,
-  filter: 20,
+  rate: 98.1543,
+  filter: 30,
   gain: 1,
   output_dir: '',
   smooth_window: 1,
   sensor: {
     ch1: { ...DEFAULT_SENSOR_CHANNEL },
     ch2: { ...DEFAULT_SENSOR_CHANNEL },
-    dual_formula: '(v1 - v2) * 1.25',
+    dual_formula: 'ch1 + ch2',
   },
 }
 
@@ -160,10 +162,10 @@ export const displacementState = reactive({
   mock: false,
   port: '',
   transport: 'none' as 'pyserial' | 'win32' | 'none',
-  mode: 'dual_cont' as DisplacementMode,
+  mode: 'single_cont' as DisplacementMode,
   channel: 1 as 1 | 2,
-  rate: 100,
-  filter: 20,
+  rate: 98.1543,
+  filter: 30,
   gain: 1,
   smoothWindow: 1,
   measuredRateHz: null as number | null,
@@ -176,7 +178,7 @@ export const displacementState = reactive({
   recording: { active: false, path: null as string | null, count: 0, output_dir: '' },
   history: [] as DisplacementHistoryPoint[],
   lastError: null as string | null,
-  config: { ...DEFAULT_DISPLACEMENT_CONFIG, sensor: { ch1: { ...DEFAULT_SENSOR_CHANNEL }, ch2: { ...DEFAULT_SENSOR_CHANNEL }, dual_formula: '(v1 - v2) * 1.25' } } as DisplacementConfigData,
+  config: { ...DEFAULT_DISPLACEMENT_CONFIG, sensor: { ch1: { ...DEFAULT_SENSOR_CHANNEL }, ch2: { ...DEFAULT_SENSOR_CHANNEL }, dual_formula: 'ch1 + ch2' } } as DisplacementConfigData,
   options: { single_cont_rates: SINGLE_CONT_RATES, dual_cont_rates: DUAL_CONT_RATES, filter_samples: FILTER_SAMPLES, smooth_windows: SMOOTH_WINDOWS },
   streamConnected: false,
   busy: false,
@@ -192,17 +194,17 @@ export const displacementState = reactive({
 export const displacementDraft = reactive({
   port: '' as string,
   mock: false as boolean,
-  mode: 'dual_cont' as DisplacementMode,
+  mode: 'single_cont' as DisplacementMode,
   channel: 1 as 1 | 2,
-  rate: 100 as number,
-  filter: 20 as number,
+  rate: 98.1543 as number,
+  filter: 30 as number,
   smoothWindow: 1 as number,
   outputDir: '' as string,
-  yAutoScale: true as boolean,
+  yAutoScale: false as boolean,
   sensor: {
     ch1: { ...DEFAULT_SENSOR_CHANNEL } as DisplacementSensorChannelConfig,
     ch2: { ...DEFAULT_SENSOR_CHANNEL } as DisplacementSensorChannelConfig,
-    dual_formula: '(v1 - v2) * 1.25' as string,
+    dual_formula: 'ch1 + ch2' as string,
   },
 })
 
@@ -246,17 +248,17 @@ function loadDisplacementDraftSnapshot(): DisplacementDraftSnapshot | null {
     return {
       port: typeof parsed.port === 'string' ? parsed.port : '',
       mock: typeof parsed.mock === 'boolean' ? parsed.mock : false,
-      mode: parsed.mode === 'single_cont' || parsed.mode === 'single_poll' || parsed.mode === 'dual_cont' ? parsed.mode : 'dual_cont',
+      mode: parsed.mode === 'single_cont' || parsed.mode === 'single_poll' || parsed.mode === 'dual_cont' ? parsed.mode : 'single_cont',
       channel: parsed.channel === 1 || parsed.channel === 2 ? parsed.channel : 1,
-      rate: Number.isFinite(parsed.rate) && parsed.rate > 0 ? parsed.rate : 100,
-      filter: Number.isFinite(parsed.filter) && parsed.filter > 0 ? parsed.filter : 20,
-      smoothWindow: Number.isFinite(parsed.smoothWindow) && parsed.smoothWindow > 0 ? parsed.smoothWindow : 1,
+      rate: Number.isFinite(parsed.rate) && parsed.rate! > 0 ? parsed.rate! : 98.1543,
+      filter: Number.isFinite(parsed.filter) && parsed.filter! > 0 ? parsed.filter! : 30,
+      smoothWindow: Number.isFinite(parsed.smoothWindow) && SMOOTH_WINDOWS.includes(parsed.smoothWindow!) ? parsed.smoothWindow! : 1,
       outputDir: typeof parsed.outputDir === 'string' ? parsed.outputDir : '',
-      yAutoScale: typeof parsed.yAutoScale === 'boolean' ? parsed.yAutoScale : true,
+      yAutoScale: typeof parsed.yAutoScale === 'boolean' ? parsed.yAutoScale : false,
       sensor: {
         ch1: cloneSensor(parsed.sensor?.ch1),
         ch2: cloneSensor(parsed.sensor?.ch2),
-        dual_formula: typeof parsed.sensor?.dual_formula === 'string' ? parsed.sensor.dual_formula : '(v1 - v2) * 1.25',
+        dual_formula: typeof parsed.sensor?.dual_formula === 'string' ? parsed.sensor.dual_formula : 'ch1 + ch2',
       },
     }
   } catch { /* ignore */ }
@@ -368,9 +370,7 @@ export async function refreshDisplacementStatus(): Promise<DisplacementStatus> {
 }
 
 export async function refreshDisplacementPorts(): Promise<DisplacementPortInfo[]> {
-  if (displacementState.busy) return displacementState.ports
-  displacementState.busy = true
-  displacementState.error = ''
+  if (displacementState.portsLoading) return displacementState.ports
   displacementState.portsLoading = true
   try {
     const payload = await request<{ transport?: string; ports?: DisplacementPortInfo[]; recommended_port?: string; warning?: string | null }>('/experiment/displacement/ports')
@@ -384,7 +384,7 @@ export async function refreshDisplacementPorts(): Promise<DisplacementPortInfo[]
   } catch (e) {
     displacementState.error = String(e instanceof Error ? e.message : e)
     return displacementState.ports
-  } finally { displacementState.busy = false; displacementState.portsLoading = false }
+  } finally { displacementState.portsLoading = false }
 }
 
 export async function startDisplacement(options?: StartDisplacementOptions): Promise<DisplacementStatus | undefined> {

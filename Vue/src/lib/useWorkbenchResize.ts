@@ -27,7 +27,7 @@ const KEYBOARD_STEP = 0.02
 // 以工作台容器实际可用宽度（而非视口）决定双列/堆叠：默认壳层侧栏约 196px，
 // 960px 窗口的内容区约 728px 会堆叠，1360px 窗口约 1128px 保持双列。
 const STACK_MIN_WIDTH = 768
-const DEFAULT_LAYOUT: WorkbenchLayout = { leftRatio: 0.61, stageRatio: 0.64, rightStageRatio: 0.60 }
+const DEFAULT_LAYOUT: Required<WorkbenchLayout> = { leftRatio: 0.61, stageRatio: 0.64, rightStageRatio: 0.60 }
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
