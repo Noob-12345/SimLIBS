@@ -70,9 +70,11 @@ function collectPoints(): { points: ChartPoint[]; fullT0: number; fullT1: number
 function visibleTimeWindow(fullT0: number, fullT1: number): { t0: number; t1: number } {
   const vis = xView.value
   const span = vis.span
-  const t1 = vis.following ? fullT1 : vis.t0 + span
-  const t0 = vis.following ? Math.max(fullT0, t1 - span) : vis.t0
-  return { t0, t1 }
+  if (vis.following) {
+    const t1 = Math.max(fullT1, fullT0 + span)
+    return { t0: t1 - span, t1 }
+  }
+  return { t0: vis.t0, t1: vis.t0 + span }
 }
 
 function niceStep(span: number, targetCount: number): number {
@@ -80,8 +82,8 @@ function niceStep(span: number, targetCount: number): number {
   const exp = Math.floor(Math.log10(rawStep))
   const base = 10 ** exp
   const norm = rawStep / base
-  const candidates = [1, 2, 2.5, 5]
-  const step = candidates.find(s => s >= norm - 1e-12) ?? 5
+  const candidates = [1, 2, 2.5, 5, 10]
+  const step = candidates.find(s => s >= norm - 1e-12) ?? 10
   return step * base
 }
 
@@ -169,7 +171,7 @@ function computeLayout(): ChartLayout | null {
   const rect = canvas.getBoundingClientRect()
   const compact = props.compact === true
   const padRight = compact ? 10 : 14
-  const padTop = compact ? 14 : 18
+  const padTop = compact ? 20 : 18
   const padBottom = compact ? 20 : 26
   const { points, fullT0, fullT1 } = collectPoints()
   const { t0, t1 } = visibleTimeWindow(fullT0, fullT1)
@@ -205,10 +207,20 @@ function plotScales(layout: ChartLayout) {
 }
 
 function panToTime(layout: ChartLayout, t0: number, span: number) {
-  const { fullT0, fullT1, plotW } = layout
-  const latestStart = fullT1 - span
+  const { fullT0, fullT1, plotW, points } = layout
+  const latestEnd = Math.max(fullT1, fullT0 + span)
+  const latestStart = latestEnd - span
   const snap = Math.max(span * 0.02, (12 / Math.max(1, plotW)) * span)
-  const clamped = clamp(t0, fullT0, Math.max(fullT0, fullT1 - span))
+  if (!points.length) {
+    const clamped = clamp(t0, fullT0 - span * 2, latestStart + span * 2)
+    xView.value = Math.abs(clamped - latestStart) <= snap
+      ? { following: true, span }
+      : { following: false, span, t0: clamped }
+    return
+  }
+  const minT0 = Math.min(fullT0, latestStart)
+  const maxT0 = latestStart
+  const clamped = clamp(t0, minT0, maxT0)
   xView.value = clamped >= latestStart - snap
     ? { following: true, span }
     : { following: false, span, t0: clamped }
@@ -343,7 +355,7 @@ function withAlpha(color: string, alpha: number): string {
     const blue = parseInt(expanded.slice(4, 6), 16)
     if ([red, green, blue].every(Number.isFinite)) return 'rgba(' + red + ', ' + green + ', ' + blue + ', ' + alpha + ')'
   }
-  const hslMatch = /^hsl(\s*([-\d.]+)\s+([-\d.]+)%\s+([-\d.]+)%\s*\)$/.exec(hex)
+  const hslMatch = /^hsl\(\s*([-\d.]+)\s+([-\d.]+)%\s+([-\d.]+)%\s*\)$/.exec(hex)
   if (hslMatch) {
     const h = hslMatch[1]!, s = hslMatch[2]!, l = hslMatch[3]!
     return 'hsl(' + h + ' ' + s + '% ' + l + '% / ' + alpha + ')'
@@ -357,8 +369,11 @@ function draw() {
   const ctx = canvas.getContext('2d')
   if (!ctx) return
   const collected = collectPoints()
-  if (!xView.value.following && (xView.value.t0 + xView.value.span <= collected.fullT0 || xView.value.t0 >= collected.fullT1)) {
-    xView.value = { following: true, span: xView.value.span }
+  if (collected.points.length && !xView.value.following) {
+    const latestEnd = Math.max(collected.fullT1, collected.fullT0 + xView.value.span)
+    if (xView.value.t0 + xView.value.span <= collected.fullT0 || xView.value.t0 >= latestEnd) {
+      xView.value = { following: true, span: xView.value.span }
+    }
   }
   const layout = computeLayout()
   if (!layout) return
@@ -377,17 +392,24 @@ function draw() {
   ctx.font = '11px sans-serif'
   ctx.textAlign = 'right'
   ctx.textBaseline = 'middle'
+  let zeroDrawn = false
   for (const tick of ticks) {
     const y = scales.yAt(tick)
     if (y < padTop - 0.5 || y > padTop + plotH + 0.5) continue
+    const isZero = Math.abs(tick) < layout.step * 1e-6
     ctx.beginPath(); ctx.moveTo(padLeft, y); ctx.lineTo(padLeft + plotW, y)
-    ctx.strokeStyle = tick === 0 ? 'rgba(120,126,138,.55)' : 'rgba(140,145,155,.26)'
+    if (isZero) {
+      ctx.strokeStyle = 'rgba(120,126,138,.7)'
+      zeroDrawn = true
+    } else {
+      ctx.strokeStyle = 'rgba(140,145,155,.26)'
+    }
     ctx.lineWidth = 1
     ctx.stroke()
     ctx.fillStyle = colors.muted
     ctx.fillText(formatTick(tick, decimals), padLeft - 8, y)
   }
-  if (v0 <= 0 && v1 >= 0) {
+  if (!zeroDrawn && v0 <= 0 && v1 >= 0) {
     const zeroY = scales.yAt(0)
     ctx.strokeStyle = 'rgba(120,126,138,.7)'
     ctx.lineWidth = 1
@@ -419,9 +441,9 @@ function draw() {
   } else {
     ctx.font = '10px sans-serif'
     ctx.textAlign = 'left'
-    ctx.textBaseline = 'alphabetic'
+    ctx.textBaseline = 'top'
     ctx.fillStyle = colors.muted
-    ctx.fillText('mm', 2, padTop - 3)
+    ctx.fillText('mm', 4, 2)
   }
 
   ctx.textAlign = 'center'
