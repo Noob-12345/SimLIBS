@@ -950,7 +950,7 @@ function onLevelStage() {
       <div class="console-keys">
         <button type="button" class="console-key is-run" title="从当前位置按脚本逐点运动"
           :aria-describedby="controlHelpIds.exec"
-          :disabled="state.scriptRunning || state.busy || needsConnection || state.calibrating"
+          :disabled="state.scriptRunning || state.busy || needsConnection || state.calibrating || levelingState.running"
           @click="onExec">
           执行程序
         </button>
@@ -994,7 +994,8 @@ function onLevelStage() {
       <span v-else-if="levelingState.result" class="level-main">{{ levelingState.result.summaryText }}</span>
       <span v-else-if="levelingState.error" class="level-main">{{ levelingState.error }}</span>
       <span v-else class="level-main">位移平台调平</span>
-      <span v-if="levelingState.result" class="level-retry">点击重测</span>
+      <span v-if="levelingState.running" class="level-retry">可随时急停</span>
+      <span v-else-if="levelingState.result" class="level-retry">点击重测</span>
       <span v-else-if="levelingState.error" class="level-retry">点击重试</span>
       <span v-else class="level-retry">X 轴往返检测</span>
     </button>

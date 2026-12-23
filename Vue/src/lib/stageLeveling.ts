@@ -50,6 +50,7 @@ function round3(value: number): number {
 export function analyzeLevelingSamples(
   samples: LevelingSample[],
   tiltThresholdMm = 0.05,
+  route?: { xStart: number; xTurn: number },
 ): LevelingAnalysis {
   const valid = samples.filter(
     (s) => Number.isFinite(s.x) && Number.isFinite(s.d),
@@ -103,8 +104,8 @@ export function analyzeLevelingSamples(
     summaryText = tiltLabel + ' (Δ' + Math.abs(tiltDelta).toFixed(2) + ' mm) · 标准差 ' + stdText + ' mm'
   }
 
-  const xStart = minX
-  const xTurn = maxX
+  const xStart = route ? route.xStart : minX
+  const xTurn = route ? route.xTurn : maxX
   const detailText =
     '往返 X: ' + xStart.toFixed(3) + ' → ' + xTurn.toFixed(3) + ' → ' + xStart.toFixed(3) +
     '；采样 ' + n + ' 点；均值 ' + mean.toFixed(3) + ' mm；标准差 ' + stdText + ' mm；' +
@@ -175,6 +176,9 @@ async function moveXAndSample(
   token: number,
   samples: LevelingSample[],
 ): Promise<void> {
+  if (token !== activeRunToken) {
+    throw new LevelingCancelledError('调平检测已中断')
+  }
   await moveStage('x', String(targetX))
   const startedAt = Date.now()
   let sawMoving = false
@@ -192,7 +196,7 @@ async function moveXAndSample(
 
     const x = stageState.xPos
     const d = displacementState.ch1.distance_mm
-    if (Number.isFinite(x) && Number.isFinite(d)) {
+    if (typeof d === 'number' && Number.isFinite(x) && Number.isFinite(d)) {
       samples.push({ x, d })
       levelingState.sampleCount = samples.length
     }
@@ -229,7 +233,7 @@ export async function runStageLeveling(desiredSpan?: number): Promise<void> {
   if (levelingState.running) return
 
   if (!stageState.initialized) {
-    levelingState.error = '位移平台未连接，请先初始化'
+    recordError('位移平台未连接，请先初始化')
     return
   }
   if (
@@ -238,11 +242,11 @@ export async function runStageLeveling(desiredSpan?: number): Promise<void> {
     stageState.calibrating ||
     stageState.busy
   ) {
-    levelingState.error = '位移平台正在执行其他动作，请稍后再试'
+    recordError('位移平台正在执行其他动作，请稍后再试')
     return
   }
   if (!displacementState.running) {
-    levelingState.error = '请先在位移传感器面板开启采集后再进行调平检测'
+    recordError('请先在位移传感器面板开启采集后再进行调平检测')
     return
   }
 
@@ -271,15 +275,17 @@ export async function runStageLeveling(desiredSpan?: number): Promise<void> {
     // 去程
     await moveXAndSample(plan.xTurn, token, samples)
     await wait(120)
+    if (token !== activeRunToken) throw new LevelingCancelledError('调平检测已中断')
     pushSteadySample(samples)
 
     // 必返程
     levelingState.phase = 'returning'
     await moveXAndSample(xStart, token, samples)
     await wait(120)
+    if (token !== activeRunToken) throw new LevelingCancelledError('调平检测已中断')
     pushSteadySample(samples)
 
-    const analysis = analyzeLevelingSamples(samples)
+    const analysis = analyzeLevelingSamples(samples, 0.05, { xStart, xTurn: plan.xTurn })
     if ('error' in analysis) {
       recordError(analysis.error)
       return
@@ -287,17 +293,21 @@ export async function runStageLeveling(desiredSpan?: number): Promise<void> {
     levelingState.result = analysis
     levelingState.error = ''
   } catch (e) {
-    recordError(e instanceof Error ? e.message : '调平检测失败')
+    if (token === activeRunToken || e instanceof LevelingCancelledError) {
+      recordError(e instanceof Error ? e.message : '调平检测失败')
+    }
   } finally {
-    levelingState.running = false
-    levelingState.phase = 'idle'
+    if (token === activeRunToken) {
+      levelingState.running = false
+      levelingState.phase = 'idle'
+    }
   }
 }
 
 function pushSteadySample(samples: LevelingSample[]): void {
   const x = stageState.xPos
   const d = displacementState.ch1.distance_mm
-  if (Number.isFinite(x) && Number.isFinite(d)) {
+  if (typeof d === 'number' && Number.isFinite(x) && Number.isFinite(d)) {
     samples.push({ x, d })
     levelingState.sampleCount = samples.length
   }
