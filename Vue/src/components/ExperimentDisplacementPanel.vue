@@ -323,9 +323,9 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
          <button v-if="!compactWorkbench" type="button" class="btn sm ghost" @click="emit('recheck')">重检</button>
          <template v-if="compactWorkbench">
            <button type="button" class="btn sm accent-soft" :disabled="!canStart" :title="startDisabledReason" @click="onStart">开始采集</button>
+           <button type="button" class="btn sm" :class="displacementState.recording.active ? 'danger-soft' : ''" :disabled="displacementState.busy" :title="displacementState.recording.active ? '停止记录 CSV' : '开始记录 CSV'" @click="onToggleRecording">{{ displacementState.recording.active ? '停止记录' : '记录 CSV' }}</button>
+           <button type="button" class="btn sm" :disabled="!canTareCh1" :title="!canTareCh1 ? (displacementState.busy ? '正在处理请求' : '暂无读数') : 'CH1 归零 (Tare)'" @click="onTareCh1">归零</button>
            <button type="button" class="btn sm danger-soft" :disabled="!canStop" :title="!canStop ? (displacementState.busy ? '正在处理请求' : '未在采集') : ''" @click="onStop">停止</button>
-           <button type="button" class="btn sm" :disabled="!canTareCh1" :title="!canTareCh1 ? (displacementState.busy ? '正在处理请求' : '暂无读数') : ''" @click="onTareCh1">归零</button>
-           <button type="button" class="btn sm" :class="displacementState.recording.active ? 'danger-soft' : 'accent-soft'" :disabled="displacementState.busy" :title="displacementState.recording.active ? '停止记录' : '开始记录'" @click="onToggleRecording">{{ displacementState.recording.active ? '停止记录' : '记录 CSV' }}</button>
          </template>
        </div>
      </header>
@@ -393,16 +393,18 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
 
          <div class="disp-buttons">
            <button type="button" class="btn primary" :disabled="!canStart" :title="startDisabledReason" @click="onStart">开始采集</button>
-           <button type="button" class="btn danger" :disabled="!canStop" :title="!canStop ? (displacementState.busy ? '正在处理请求' : '未在采集') : ''" @click="onStop">停止采集</button>
-           <button type="button" class="btn" :disabled="!canTareCh1" :title="!canTareCh1 ? (displacementState.busy ? '正在处理请求' : '暂无读数') : ''" @click="onTareCh1">CH1 归零 (Tare)</button>
-           <button type="button" class="btn" :disabled="!canTareCh2" :title="!canTareCh2 ? (displacementState.busy ? '正在处理请求' : (isDualMode ? '暂无读数' : '仅双通道模式可用')) : ''" @click="onTareCh2">CH2 归零</button>
-           <button type="button" class="btn" :disabled="!canResetTare" :title="!canResetTare ? '正在处理请求' : ''" @click="onResetTare">重置归零</button>
+           <button type="button" class="btn" :class="canStop ? 'danger-soft' : ''" :disabled="!canStop" :title="!canStop ? (displacementState.busy ? '正在处理请求' : '未在采集') : ''" @click="onStop">停止采集</button>
+         </div>
+         <div class="disp-tare-buttons" :class="{ 'is-dual': isDualMode }">
+           <button type="button" class="btn" :disabled="!canTareCh1" :title="!canTareCh1 ? (displacementState.busy ? '正在处理请求' : '暂无读数') : 'CH1 归零 (Tare)'" @click="onTareCh1">CH1 归零</button>
+           <button v-if="isDualMode" type="button" class="btn" :disabled="!canTareCh2" :title="!canTareCh2 ? (displacementState.busy ? '正在处理请求' : '暂无读数') : 'CH2 归零 (Tare)'" @click="onTareCh2">CH2 归零</button>
+           <button type="button" class="btn ghost" :disabled="!canResetTare" :title="!canResetTare ? '正在处理请求' : '清除归零偏移'" @click="onResetTare">重置归零</button>
          </div>
 
          <div class="disp-card-sub">
            <div class="disp-card-sub-head">
              <strong>CSV 数据记录</strong>
-             <button type="button" class="btn sm" :class="displacementState.recording.active ? 'danger-soft' : 'accent-soft'" :disabled="displacementState.busy" @click="onToggleRecording">{{ displacementState.recording.active ? '停止记录' : '开始记录 CSV' }}</button>
+             <button type="button" class="btn sm" :class="displacementState.recording.active ? 'danger-soft' : ''" :disabled="displacementState.busy" @click="onToggleRecording">{{ displacementState.recording.active ? '停止记录' : '开始记录 CSV' }}</button>
            </div>
            <label class="ctl">
              保存目录
@@ -449,7 +451,7 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
              </label>
              <p class="disp-hint">HG-C1100 默认 0–5V → -35~+35 mm（方向相反可对调距离上下限）；增益固定为 1</p>
              <div class="disp-cal-actions">
-               <button type="button" class="btn sm" :disabled="displacementState.busy" @click="onSaveCalibration">
+               <button type="button" class="btn sm accent-soft" :disabled="displacementState.busy" @click="onSaveCalibration">
                  <AppIcon name="save" :size="14" aria-hidden="true" /> 保存标定参数
                </button>
                <button type="button" class="btn sm ghost" :disabled="displacementState.busy" @click="onRestoreDefaults">恢复 HG-C1100 默认</button>
@@ -565,9 +567,7 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
                 <option v-for="opt in timeWindowOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
               </select>
             </label>
-
-           <label class="ctl disp-check-ctl"><input type="checkbox" v-model="displacementDraft.yAutoScale" /> Y 自动</label>
-         </div>
+          </div>
          <details class="disp-cal-fold disp-cal-fold-compact">
            <summary>标定与 CSV</summary>
            <div class="disp-cal-body">
@@ -603,11 +603,11 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
                    </button>
                  </span>
                </label>
-               <button type="button" class="btn sm" :class="displacementState.recording.active ? 'danger-soft' : 'accent-soft'" :disabled="displacementState.busy" @click="onToggleRecording">{{ displacementState.recording.active ? '停止记录' : '记录 CSV' }}</button>
+               <button type="button" class="btn sm" :class="displacementState.recording.active ? 'danger-soft' : ''" :disabled="displacementState.busy" @click="onToggleRecording">{{ displacementState.recording.active ? '停止记录' : '记录 CSV' }}</button>
                <span class="disp-rec-count">已记录 {{ displacementState.recording.count }} 点</span>
              </div>
              <div class="disp-cal-actions">
-               <button type="button" class="btn sm" :disabled="displacementState.busy" @click="onSaveCalibration">
+               <button type="button" class="btn sm accent-soft" :disabled="displacementState.busy" @click="onSaveCalibration">
                  <AppIcon name="save" :size="13" aria-hidden="true" /> 保存标定参数
                </button>
                <button type="button" class="btn sm ghost" :disabled="displacementState.busy" @click="onRestoreDefaults">恢复默认</button>
@@ -619,6 +619,7 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
          <div class="disp-chart-head">
            <strong>位移实时波形</strong>
            <div class="disp-chart-head-right">
+             <label class="disp-check"><input type="checkbox" v-model="displacementDraft.yAutoScale" /> Y 自动</label>
              <span class="disp-chart-mode">{{ modeRangeLabel }}</span>
            </div>
          </div>
@@ -691,17 +692,20 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
  .ctl input[type='checkbox'] { min-height: 0; width: auto; margin-right: 4px; accent-color: var(--accent) }
  .disp-check-ctl { display: flex; flex-direction: row; align-items: center; gap: 4px; flex-wrap: wrap }
 
- .disp-buttons { display: grid; grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); gap: 6px; border-top: 1px solid var(--border); padding-top: 8px }
- .disp-buttons .btn { white-space: normal; min-width: 0; height: 34px }
+ .disp-buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; border-top: 1px solid var(--border); padding-top: 8px }
+ .disp-buttons .btn { white-space: nowrap; min-width: 0; height: 34px }
+ .disp-tare-buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px }
+ .disp-tare-buttons.is-dual { grid-template-columns: repeat(3, minmax(0, 1fr)) }
+ .disp-tare-buttons .btn { white-space: nowrap; min-width: 0; height: 32px; padding: 0 8px }
 
- .disp-card-sub { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft) }
+ .disp-card-sub { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); border-radius: 10px; background: var(--panel-soft) }
  .disp-card-sub-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap }
  .disp-card-sub-head strong { font-size: var(--text-body); font-weight: 600 }
- .disp-dir-row { display: flex; align-items: stretch; gap: 4px }
+ .disp-dir-row { display: flex; align-items: center; gap: 2px; min-width: 0 }
  .disp-dir-row input, .disp-dir-row select { flex: 1 1 auto; min-width: 0 }
- .disp-mini-btn { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 32px; min-height: 32px; padding: 0; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--accent-text); cursor: pointer }
- .disp-mini-btn:hover:not(:disabled) { background: var(--panel-soft); border-color: var(--faint) }
- .disp-mini-btn:disabled { opacity: .5; cursor: not-allowed }
+ .disp-mini-btn { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 24px; height: 24px; min-height: 24px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--muted); cursor: pointer; transition: background-color .15s, color .15s }
+ .disp-mini-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent-text) }
+ .disp-mini-btn:disabled { opacity: .45; cursor: not-allowed }
  .disp-rec-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0; font-size: var(--text-aux); color: var(--muted); min-width: 0 }
  .disp-rec-name { font-family: var(--font-code); color: var(--text); overflow-wrap: anywhere; min-width: 0 }
  .disp-rec-count { font-variant-numeric: tabular-nums; white-space: nowrap }
@@ -773,25 +777,28 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
  .disp-panel.is-compact .disp-alert { padding: 5px 8px }
  .disp-panel.is-compact .disp-hint, .disp-panel.is-compact .disp-notice { display: none }
  .disp-body.is-compact-body { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-areas: 'readout' 'params' 'chart'; grid-template-rows: auto auto minmax(120px, 1fr); gap: 6px; min-height: 0; flex: 1 1 0; align-items: stretch }
- .disp-body.is-compact-body .disp-readout-band { grid-area: readout; padding: 4px 8px; gap: 4px }
+ .disp-body.is-compact-body .disp-readout-band { grid-area: readout; display: grid; grid-template-columns: minmax(96px, auto) minmax(0, 1fr); align-items: center; padding: 4px 7px; gap: 6px 10px }
  .disp-body.is-compact-body .disp-main { gap: 0 }
  .disp-body.is-compact-body .disp-value { font-size: 19px; line-height: 1.15 }
  .disp-body.is-compact-body .disp-readout-band-compact .disp-value-row { gap: 4px }
  .disp-body.is-compact-body .disp-readout-band-compact .disp-label { line-height: 1.25 }
- .disp-body.is-compact-body .disp-stats { grid-template-columns: repeat(auto-fit, minmax(64px, 1fr)); gap: 4px; padding: 2px 6px }
- .disp-body.is-compact-body .stat { flex-direction: row; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 3px; min-height: 26px; padding: 2px 6px; line-height: 1.18 }
- .disp-body.is-compact-body .disp-params-inline { grid-area: params; min-width: 0 }
- .disp-body.is-compact-body .disp-params-inline .disp-fields { grid-template-columns: repeat(auto-fit, minmax(86px, 1fr)); gap: 4px 6px }
- .disp-body.is-compact-body .disp-params-inline .ctl { padding: 2px 4px; gap: 0; font-size: 11px; line-height: 1.2 }
- .disp-body.is-compact-body .disp-params-inline .ctl input, .disp-body.is-compact-body .disp-params-inline .ctl select { min-height: 26px; height: 26px; padding: 2px 6px; font-size: 12px }
- .disp-body.is-compact-body .disp-cal-fold-compact summary { padding: 4px 8px; font-size: 11px }
+ .disp-body.is-compact-body .disp-stats { grid-template-columns: repeat(auto-fit, minmax(76px, 1fr)); gap: 4px; padding: 0; border: 0; background: transparent }
+ .disp-body.is-compact-body .stat { flex-direction: row; flex-wrap: wrap; align-items: baseline; align-content: center; justify-content: space-between; gap: 0 4px; min-height: 28px; padding: 2px 7px; line-height: 1.18; border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); border-radius: 7px; background: var(--panel) }
+ .disp-body.is-compact-body .disp-params-inline { grid-area: params; display: flex; flex-direction: column; gap: 5px; min-width: 0; padding: 2px }
+ .disp-body.is-compact-body .disp-params-inline .disp-fields { gap: 4px 6px }
+ .disp-body.is-compact-body .disp-params-inline .ctl { padding: 3px 5px 2px; gap: 0; font-size: 11px; line-height: 1.2 }
+ .disp-body.is-compact-body .disp-params-inline .ctl select,
+ .disp-body.is-compact-body .disp-params-inline .ctl .disp-dir-row > select { min-height: 24px; height: 24px; font-size: 12px }
+ .disp-body.is-compact-body .disp-cal-fold-compact { border-radius: 8px }
+ .disp-body.is-compact-body .disp-cal-fold-compact summary { padding: 5px 8px; font-size: var(--text-aux) }
  .disp-body.is-compact-body .disp-cal-fold-compact .disp-cal-body { padding: 2px 8px 8px }
  .disp-body.is-compact-body .disp-cal-channel { grid-template-columns: repeat(3, minmax(0, 1fr)) }
- .disp-body.is-compact-body .disp-cal-channel .ctl input { min-height: 24px; padding: 1px 4px; font-size: 11px }
+ .disp-body.is-compact-body .disp-dir-ctl { flex: 1 1 180px }
  .disp-body.is-compact-body .disp-chart-card { grid-area: chart; border: 0; background: transparent; padding: 0; gap: 4px; min-height: 0 }
  .disp-body.is-compact-body .disp-chart-card-compact .disp-chart-head { padding: 0 2px }
  .disp-body.is-compact-body .disp-chart-wrap { min-height: 120px; max-height: none; position: relative }
  @container displacement-panel (max-width: 380px) {
+   .disp-body.is-compact-body .disp-readout-band { grid-template-columns: minmax(0, 1fr) }
    .disp-body.is-compact-body .disp-params-inline .disp-fields { grid-template-columns: repeat(2, minmax(0, 1fr)) }
    .disp-body.is-compact-body .disp-cal-channel { grid-template-columns: repeat(2, minmax(0, 1fr)) }
    .disp-body.is-compact-body .disp-chart-wrap { min-height: 110px }

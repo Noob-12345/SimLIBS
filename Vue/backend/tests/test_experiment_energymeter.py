@@ -2049,6 +2049,17 @@ class DeferredGateTests(unittest.TestCase):
         self.assertTrue(self._wait_shots(manager, 1))
         self.assertNotIn('one_click', manager.status()['history'][0])
 
+    def test_sequential_counter_resets_on_clear(self):
+        manager, client = self._manager(pulses=[1.0, 2.0])
+        manager.set_sub_shot_provider(lambda: [], averages_target=1)
+        # 直接按顺序提升两条真实脉冲（不启动采集线程，避免其并发提升）
+        manager._promote_sequential_shot(1.0, '2026-12-15T08:00:00', {})
+        manager._promote_sequential_shot(2.0, '2026-12-15T08:00:01', {})
+        self.assertEqual(manager._seq_idx, 2)
+        manager.clear()
+        self.assertEqual(manager._seq_idx, 0)
+
+
 
 
 
@@ -2130,83 +2141,83 @@ class VisaTimeoutRecoveryTests(unittest.TestCase):
         self.assertEqual(len(opened), 2)
 
 
-class PerShotMatchingTests(unittest.TestCase):
-    """逐发匹配：20个光谱子发两帧(各10发,间隔100ms)，能量在1..9与11号到达。
-    第10号缺失，第11号落第2帧第1发。验证首组9发、次帧1发。"""
+class SequentialAssociationTests(unittest.TestCase):
+    """一键联合采集按顺序关联：任何真实脉冲都立即记录，不因时间戳丢弃。
 
-    def test_first_group_missing_one_shot_not_reported_as_10_of_10(self):
-        """20个光谱子发两帧，能量在1..9与11号到达，第10号缺失。"""
-        # 直接设置子发和能量缓存，验证匹配逻辑
-        base = time.monotonic()
-        # 帧1子发：t=base+0.00..0.09（10ms间隔）
-        sub_shots = []
-        for i in range(10):
-            sub_shots.append((base + i * 0.01, f'f1-s{i+1}', 1, i + 1))
+    10 Hz 激光（100 ms 间距）带 80–150 ms 能量计延迟偏移，averages=1 时
+    每帧 1 发，averages=5 时每帧 5 发；两种情况都必须零丢弃。
+    """
 
-        # 能量读数：1..9号到达(值1..9)，10号缺失
-        # 能量时间戳与对应子发接近
-        energy_buffer = []
-        for i in range(9):
-            energy_buffer.append((base + i * 0.01 + 0.001, float(i + 1), '2026-12-15T08:00:00'))
-
-        energy = em.EnergyMeterManager()
-        energy._pending_sub_shots = list(sub_shots)
-        energy._deferred_buffer = list(energy_buffer)
+    def _feed(self, energy, sub_shots, energy_buffer, meta=None):
+        # 模拟 _run() 逐发读取：每条真实脉冲立即按顺序提升（永不丢弃），
+        # 随后 sync_sub_shots 回填子发标签。
         energy._per_shot_matching = True
-        energy._averages_target = 10
+        energy._sub_shot_provider = lambda: list(sub_shots)
+        for (mono_ts, value, iso_ts) in energy_buffer:
+            energy._promote_sequential_shot(value, iso_ts, meta or {'spec_run_id': 'test'})
+        energy.sync_sub_shots(meta or {'spec_run_id': 'test'})
+        return energy.status()['history']
 
-        # 匹配帧1的9条能量（帧1第10发缺失）
-        energy._match_buffered_to_sub_shots({'spec_run_id': 'test'})
-
-        status = energy.status()
-        self.assertEqual(status['shot_count'], 9)
-        history = status['history']
-
-        # 首组应为9条（frame_idx=1），第10号缺失
-        frame1_shots = [p for p in history if p.get('spec_frame_index') == 1]
-        frame2_shots = [p for p in history if p.get('spec_frame_index') == 2]
-        self.assertEqual(len(frame1_shots), 9, '首组应为9发，不得报10/10')
-        self.assertEqual(len(frame2_shots), 0, '次帧应无匹配（未调用sync）')
-
-        # 验证原始值逐一对应
-        frame1_values = [p['value'] for p in frame1_shots]
-        self.assertEqual(frame1_values, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
-
-        # 验证匹配依据为时间估算
-        for p in history:
-            self.assertEqual(p.get('match_basis'), 'time_estimate')
-            self.assertIsNotNone(p.get('spec_label'))
-
-    def test_averages_one_each_shot_matched(self):
-        """averages=1：每帧1发，逐发匹配。"""
+    def test_10hz_averages_one_no_drop_with_latency(self):
         base = time.monotonic()
-        # 5个子发，每帧1发，100ms间隔
-        sub_shots = []
-        for i in range(5):
-            sub_shots.append((base + i * 0.1, f'shot{i}', i + 1, 1))
-        # 5条能量读数，时间戳与子发接近
-        energy_buffer = []
-        for i in range(5):
-            energy_buffer.append((base + i * 0.1 + 0.001, float((i + 1) * 10.0), '2026-12-15T08:00:00'))
-
+        spacing, offset = 0.1, 0.12  # 10 Hz + 120 ms 偏移（落在 80–150 ms）
+        sub_shots = [(base + i * spacing, 'shot%d' % i, i + 1, 1) for i in range(5)]
+        energy_buffer = [(base + i * spacing + offset, float(i + 1),
+                         '2026-12-15T08:00:00') for i in range(5)]
         energy = em.EnergyMeterManager()
-        energy._pending_sub_shots = list(sub_shots)
-        energy._deferred_buffer = list(energy_buffer)
-        energy._per_shot_matching = True
-        energy._averages_target = 1
-
-        energy._match_buffered_to_sub_shots({'spec_run_id': 'test'})
-
-        history = energy.status()['history']
-        self.assertEqual(len(history), 5)
-        values = [p['value'] for p in history]
-        self.assertEqual(values, [10.0, 20.0, 30.0, 40.0, 50.0])
+        history = self._feed(energy, sub_shots, energy_buffer)
+        self.assertEqual(len(history), 5, '10Hz/120ms 偏移不得丢弃任何脉冲')
         for i, p in enumerate(history):
+            self.assertEqual(p['value'], float(i + 1))
             self.assertEqual(p['spec_frame_index'], i + 1)
             self.assertEqual(p['spec_sub_shot_index'], 1)
+            self.assertEqual(p['match_basis'], 'sequence')
+            self.assertEqual(p['spec_label'], 'shot%d' % i)
+
+    def test_10hz_averages_five_no_drop_with_latency(self):
+        base = time.monotonic()
+        spacing, offset = 0.1, 0.15
+        n = 5
+        sub_shots = []
+        energy_buffer = []
+        for f in range(2):  # 两帧，每帧 5 发
+            for j in range(n):
+                g = f * n + j
+                sub_shots.append((base + g * spacing, 'f%d-s%d' % (f + 1, j + 1),
+                                  f + 1, j + 1))
+                energy_buffer.append((base + g * spacing + offset,
+                                     float(g + 1), '2026-12-15T08:00:00'))
+        energy = em.EnergyMeterManager()
+        energy._averages_target = n
+        history = self._feed(energy, sub_shots, energy_buffer)
+        self.assertEqual(len(history), 10, 'averages=5 不得丢弃任何脉冲')
+        for g, p in enumerate(history):
+            self.assertEqual(p['value'], float(g + 1))
+            self.assertEqual(p['spec_frame_index'], g // n + 1)
+            self.assertEqual(p['spec_sub_shot_index'], g % n + 1)
+            self.assertEqual(p['match_basis'], 'sequence')
+            self.assertEqual(p['spec_label'], 'f%d-s%d' % (g // n + 1, g % n + 1))
+
+    def test_metadata_preserved_on_every_pulse(self):
+        base = time.monotonic()
+        sub_shots = [(base + i * 0.1, 's%d' % i, i + 1, 1) for i in range(3)]
+        energy_buffer = [(base + i * 0.1 + 0.1, float(i + 1),
+                         '2026-12-15T08:00:00') for i in range(3)]
+        energy = em.EnergyMeterManager()
+        meta = {'spec_run_id': 'run-42', 'stage_x': 1.25, 'stage_y': -2.5,
+                'displacement_mm': 0.123, 'displacement_ch2_mm': 0.456}
+        history = self._feed(energy, sub_shots, energy_buffer, meta)
+        self.assertEqual(len(history), 3)
+        for p in history:
+            self.assertTrue(p['one_click'])
+            self.assertEqual(p['spec_run_id'], 'run-42')
+            self.assertEqual(p['stage_x'], 1.25)
+            self.assertEqual(p['stage_y'], -2.5)
+            self.assertEqual(p['displacement_mm'], 0.123)
+            self.assertEqual(p['displacement_ch2_mm'], 0.456)
 
 
-class MatchingEdgeCaseTests(unittest.TestCase):
+class SequentialEdgeCaseTests(unittest.TestCase):
     def test_per_shot_timeout_skips_zero(self):
         client = em.MockEnergyMeterClient(pulses=[])
         orig_request = client.request
@@ -2236,94 +2247,48 @@ class MatchingEdgeCaseTests(unittest.TestCase):
         n.set_sub_shot_provider(stale)
         n.sync_sub_shots()
         self.assertEqual(len(n._pending_sub_shots), 0)
+        self.assertEqual(len(n._seq_labels), 0)
 
-    def test_multi_candidate_rejection_single_spectrum(self):
+
+class SequentialLatencyTests(unittest.TestCase):
+    """10 Hz 激光不同能量计延迟偏移都应零丢弃、按顺序关联。"""
+
+    def _feed(self, spacing, offset, n=5, averages=1):
         base = time.monotonic()
+        sub_shots = []
+        energy_buffer = []
+        for i in range(n):
+            if averages > 1:
+                frame = i // averages + 1
+                sub = i % averages + 1
+            else:
+                frame, sub = i + 1, 1
+            sub_shots.append((base + i * spacing, 'shot%d' % i, frame, sub))
+            energy_buffer.append((base + i * spacing + offset,
+                                  float(i + 1), '2026-12-15T08:00:00'))
         energy = em.EnergyMeterManager()
-        energy._pending_sub_shots = [(base + 1.0, "s1", 1, 1)]
-        energy._deferred_buffer = [
-            (base + 0.990, 1.0, "2026-12-15T08:00:00"),
-            (base + 1.001, 2.0, "2026-12-15T08:00:00"),
-        ]
+        energy._averages_target = averages
         energy._per_shot_matching = True
-        energy._tolerance_map_cache = None
-        energy._match_buffered_to_sub_shots({"spec_run_id": "test"})
-        self.assertEqual(len(energy.history), 0)
-        self.assertEqual(len(energy._deferred_buffer), 2)
-
-    def test_tolerance_not_expanded_after_removal(self):
-        def feed(m, shots, times):
-            m.set_sub_shot_provider(lambda: shots)
-            m._deferred_buffer.extend(
-                (ts, idx + 1, "2026-12-15T08:00:00") for idx, ts in enumerate(times))
-            m.sync_sub_shots({"spec_run_id": "one"})
-        z = em.EnergyMeterManager()
-        feed(z, [(1.0, 1, 1, 1), (1.05, 2, 1, 2)], [1.0, 1.05])
-        feed(z, [(1.1, 3, 2, 1), (1.15, 4, 2, 2)], [1.1])
-        feed(z, [], [1.11])
-        labels = [p["spec_label"] for p in z.history]
-        self.assertEqual(labels, [1, 2, 3])
-
-class RealHardwareLatencyToleranceTests(unittest.TestCase):
-    """真实硬件容差：1Hz/2Hz 激光 80ms USB/VISA 偏移应干净匹配；无关脉冲与
-    高重频 20Hz 仍必须被拒绝。"""
-
-    def _match(self, spacing, offset, n=5):
-        base = time.monotonic()
-        sub_shots = [(base + i * spacing, f"shot{i}", i + 1, 1) for i in range(n)]
-        energy_buffer = [(base + i * spacing + offset, float((i + 1) * 10.0),
-                         "2026-12-15T08:00:00") for i in range(n)]
-        energy = em.EnergyMeterManager()
-        energy._pending_sub_shots = list(sub_shots)
-        energy._deferred_buffer = list(energy_buffer)
-        energy._per_shot_matching = True
-        energy._averages_target = 1
-        energy._match_buffered_to_sub_shots({"spec_run_id": "test"})
+        energy._sub_shot_provider = lambda: list(sub_shots)
+        for (mono_ts, value, iso_ts) in energy_buffer:
+            energy._promote_sequential_shot(value, iso_ts, {'spec_run_id': 'test'})
+        energy.sync_sub_shots({'spec_run_id': 'test'})
         return energy
 
-    def test_1hz_laser_80ms_offset_matches_cleanly(self):
-        energy = self._match(spacing=0.5, offset=0.08)
-        history = energy.status()["history"]
-        self.assertEqual(len(history), 5, "1Hz/80ms 偏移应全部匹配")
-        self.assertEqual(energy.status()["shot_count"], 5)
+    def test_10hz_80ms_offset_all_recorded(self):
+        energy = self._feed(0.1, 0.08)
+        history = energy.status()['history']
+        self.assertEqual(len(history), 5)
         for p in history:
-            self.assertAlmostEqual(p["match_diff_s"], 0.08, places=6)
+            self.assertEqual(p['match_basis'], 'sequence')
 
-    def test_2hz_laser_80ms_offset_matches_cleanly(self):
-        energy = self._match(spacing=1.0, offset=0.08)
-        history = energy.status()["history"]
-        self.assertEqual(len(history), 5, "2Hz/80ms 偏移应全部匹配")
+    def test_10hz_150ms_offset_all_recorded(self):
+        energy = self._feed(0.1, 0.15)
+        history = energy.status()['history']
+        self.assertEqual(len(history), 5)
         for p in history:
-            self.assertAlmostEqual(p["match_diff_s"], 0.08, places=6)
+            self.assertEqual(p['match_basis'], 'sequence')
 
-    def test_unrelated_pulse_half_second_away_is_rejected(self):
-        base = time.monotonic()
-        energy = em.EnergyMeterManager()
-        energy._pending_sub_shots = [(base, "shot0", 1, 1)]
-        energy._deferred_buffer = [(base + 0.5, 9.9, "2026-12-15T08:00:00")]
-        energy._per_shot_matching = True
-        energy._averages_target = 1
-        energy._match_buffered_to_sub_shots({"spec_run_id": "test"})
-        self.assertEqual(len(energy.status()["history"]), 0)
-        self.assertEqual(len(energy._deferred_buffer), 1, "无关脉冲必须留在缓冲区")
-
-    def test_20hz_high_rep_rate_still_rejects_30ms_offset(self):
-        # 20Hz：半间距 25ms。把能量读数放在首个子发之前 30ms（早到），
-        # 与其自身 diff=0.03 >= half_spacing=0.025，且与下一个子发 0.08s，
-        # 不得匹配任何子发。注意：20Hz 下能量若晚到 30ms 会天然更靠近下一个
-        # 子发（0.02s），这是高重频固有的相邻歧义，本用例用早到场景验证拒绝。
-        base = time.monotonic()
-        energy = em.EnergyMeterManager()
-        energy._pending_sub_shots = [
-            (base, "shot0", 1, 1),
-            (base + 0.05, "shot1", 2, 1),
-        ]
-        energy._deferred_buffer = [(base - 0.03, 9.9, "2026-12-15T08:00:00")]
-        energy._per_shot_matching = True
-        energy._averages_target = 1
-        energy._match_buffered_to_sub_shots({"spec_run_id": "test"})
-        self.assertEqual(len(energy.status()["history"]), 0, "20Hz 半间距 25ms，30ms 偏移不得匹配")
-        self.assertEqual(len(energy._deferred_buffer), 1, "未匹配读数必须留在缓冲区")
 
 
 if __name__ == '__main__':

@@ -562,7 +562,7 @@ function drawHoverTooltip(
   }
   const specFrameIndex = point.source.spec_frame_index
   if (point.source.one_click === true && !point.source.no_pulse && typeof specFrameIndex === 'number' && specFrameIndex >= 1) {
-    lines.push({ text: `按时间估算 · 光谱帧 #${specFrameIndex}`, color: frameGroupColor(specFrameIndex, isDark) })
+    lines.push({ text: `按顺序关联 · 光谱帧 #${specFrameIndex}`, color: frameGroupColor(specFrameIndex, isDark) })
   }
   lines.push({ text: '点击高亮光谱与位置', color: colors.accentText })
   const lineHeight = 15

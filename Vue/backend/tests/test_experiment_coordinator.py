@@ -653,7 +653,7 @@ class FirstFrameTests(unittest.TestCase):
         # waiting_home stop must not call stage.stop() again (no double stop)
         self.assertEqual(self.stage.stop_calls, 1)
 
-    def test_waiting_home_final_message_shows_match_estimate(self):
+    def test_waiting_home_final_message_shows_sequential_association(self):
         clock = self._patch_clock()
         self.spec.frame_limit = 2
         self.coord.start('G,1,0,1', spec_params={'frame_count': 2})
@@ -666,7 +666,7 @@ class FirstFrameTests(unittest.TestCase):
         self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'waiting_home'))
         clock.advance(5.1)
         self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'completed'))
-        self.assertIn('按时间估算匹配 2/2 发', self.coord.status()['message'])
+        self.assertIn('按顺序关联 2/2 发', self.coord.status()['message'])
 
     def test_provider_registration_failure_is_loud(self):
         class NoProviderEnergy(FakeEnergy):
@@ -1096,6 +1096,29 @@ class GatedClient(RecordingClient):
         return super().request(cmd, args, timeout)
 
 
+class GatedPulseClient(RecordingClient):
+    """能量计脉冲按发释放：每调用一次 release(n) 释放 n 条真实脉冲，
+    用于模拟 USB 读数晚于光谱帧到达。"""
+
+    def __init__(self, pulses):
+        super().__init__(pulses=pulses)
+        self._lock = threading.Lock()
+        self._released = 0
+
+    def release(self, n=1):
+        with self._lock:
+            self._released += n
+
+    def request(self, cmd, args=None, timeout=None):
+        if cmd == 'measure':
+            with self._lock:
+                if self._idx < self._released:
+                    return super().request(cmd, args, timeout)
+            return {'value': None, 'unit': 'J', 'timeout': True}
+        return super().request(cmd, args, timeout)
+
+
+
 class DeferredGateRaceTests(unittest.TestCase):
     """Deferred gate race: energy before/after first frame, shot 1 aligned with frame 1."""
     def test_base_energy_reset_when_energy_has_history(self):
@@ -1129,13 +1152,14 @@ class DeferredGateRaceTests(unittest.TestCase):
         q.put({'phase': 'running'})
         self.assertEqual(q.get(timeout=1)['phase'], 'running')
 
-    def _run_with_deferred_energy(self, spec, energy):
+    def _run_with_deferred_energy(self, spec, energy, spec_params=None):
         stage = FakeStage()
         watch = FakeWatch()
         coord = ExperimentCoordinator(
             stage_manager=stage, spectrometer_manager=spec,
             energymeter_manager=energy, watch_manager=watch)
-        t = threading.Thread(target=lambda: coord.start('G,1,0,1'), daemon=True)
+        t = threading.Thread(
+            target=lambda: coord.start('G,1,0,1', spec_params=spec_params), daemon=True)
         t.start()
         _wait_for(lambda: energy.status()['connected'])
         _wait_for(lambda: spec.measuring)
@@ -1194,6 +1218,52 @@ class DeferredGateRaceTests(unittest.TestCase):
         self.assertEqual(status['shot_count'], 0)
         self.assertEqual(status['history'], [])
         self.assertEqual(status['trend_history'], [])
+
+    def test_final_pulse_after_last_frame_captured_during_drain(self):
+        # 最后一帧后 50–150 ms 才到达的真实脉冲，必须在能量计暂停前被排空捕获
+        client = GatedPulseClient(pulses=[1.0, 2.0])
+        energy = em.EnergyMeterManager(client_factory=lambda dll, arch: client, interval=0.02)
+        spec = FakeSpec(defer_armed=True)
+        spec.frame_limit = 2  # 目标 2 帧：第二帧到达即自然结束
+        coord, stage, t = self._run_with_deferred_energy(spec, energy)
+        spec.release_armed()
+        spec.emit_frame()  # frame 1
+        client.release(1)
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
+        self.assertTrue(_wait_for(lambda: energy.status()['shot_count'] >= 1))
+        # 最后一帧：帧到达后才释放第二发，模拟能量计读数略晚于最后一帧
+        spec.emit_frame()  # frame 2 -> 达到目标 2 帧
+        time.sleep(0.02)
+        client.release(1)
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'waiting_home'))
+        # 排空应捕获到第二发
+        self.assertEqual(energy.status()['shot_count'], 2)
+        history = energy.status()['history']
+        self.assertEqual(history[1]['spec_frame_index'], 2)
+        self.assertEqual(history[1]['match_basis'], 'sequence')
+        coord.stop()
+        t.join(timeout=3)
+
+    def test_manual_stop_stops_immediately_without_drain(self):
+        client = GatedPulseClient(pulses=[1.0, 2.0])
+        energy = em.EnergyMeterManager(client_factory=lambda dll, arch: client, interval=0.02)
+        spec = FakeSpec(defer_armed=True)
+        coord, stage, t = self._run_with_deferred_energy(spec, energy)
+        spec.release_armed()
+        spec.emit_frame()
+        client.release(1)
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
+        self.assertTrue(_wait_for(lambda: energy.status()['shot_count'] >= 1))
+        # 手动停止：不得等待排空，立即停止
+        t0 = time.time()
+        coord.stop()
+        elapsed = time.time() - t0
+        self.assertLess(elapsed, 0.2)
+        self.assertEqual(coord.status()['phase'], 'stopped')
+        self.assertTrue(energy.paused)
+        t.join(timeout=3)
+
+
 
 
 if __name__ == '__main__':

@@ -1,6 +1,9 @@
 /* The stage limit dialog is teleported to body while the stage panel is mounted. */
 :is(.experiment-page .spec-panel .spec-params-fields > .param,
     .experiment-page .energy-panel .energy-fields > .ctl,
+    .experiment-page .disp-panel .disp-fields > .ctl,
+    .experiment-page .disp-panel .disp-cal-body .ctl,
+    .experiment-page .disp-panel .disp-card-sub .ctl,
     .experiment-page .stage-panel .stage-param,
     .experiment-page .stage-panel .stage-tile:has(input, .tile-pattern-trigger, .tile-seg),
     .experiment-page .stage-panel .position-target,
@@ -54,7 +57,7 @@
     --field-caption: var(--bad);
   }
 
-  & > :is(input, select), & .tile-pattern-trigger {
+  & > :is(input, select), & .tile-pattern-trigger, & .disp-dir-row > :is(input, select) {
     width: 100%;
     min-width: 0;
     min-height: 26px;
@@ -72,7 +75,7 @@
     outline: none;
   }
 
-  & > input, &:is(input) {
+  & > input, &:is(input), & .disp-dir-row > input {
     color: var(--text);
     font: 700 15px/1.3 var(--font-code);
     font-variant-numeric: tabular-nums;
@@ -80,15 +83,15 @@
     text-align: center;
   }
 
-  & > input::placeholder {
+  & > input::placeholder, & .disp-dir-row > input::placeholder {
     font: 400 var(--text-aux)/1.3 var(--font-ui);
     letter-spacing: normal;
     color: var(--muted);
   }
 
-  & > select { cursor: pointer; text-align-last: center; text-overflow: ellipsis }
-  & > select option { color: var(--text); background: var(--panel); text-align: left }
-  & > :is(input, select):disabled { color: var(--muted); cursor: not-allowed }
+  & > select, & .disp-dir-row > select { cursor: pointer; text-align-last: center; text-overflow: ellipsis }
+  & > select option, & .disp-dir-row > select option { color: var(--text); background: var(--panel); text-align: left }
+  & > :is(input, select):disabled, & .disp-dir-row > :is(input, select):disabled { color: var(--muted); cursor: not-allowed }
   & :is(.tile-title, .position-target-label, .position-target-unit),
   &:is(.stage-param, .slm-limit) > span { color: var(--field-caption); font-size: var(--text-aux) }
 
@@ -106,24 +109,45 @@
 
 /* Align the first value across a row even when one field has a device hint. */
 .experiment-page .spec-panel .spec-params-fields,
-.experiment-page .energy-panel .energy-fields {
+.experiment-page .energy-panel .energy-fields,
+.experiment-page .disp-panel .disp-fields {
   align-items: stretch;
   gap: 8px;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 148px), 1fr));
 }
 
 .experiment-page .spec-panel.is-standalone .spec-params-fields,
-.experiment-page .energy-panel .energy-fields {
+.experiment-page .energy-panel .energy-fields,
+.experiment-page .disp-panel .disp-fields {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
-/* Keep the six compact energy parameters in complete rows. */
+/* Keep the six compact energy & displacement parameters in complete rows. */
 @container energy-panel (width >= 480px) {
   .experiment-page .energy-panel.is-compact .energy-fields { grid-template-columns: repeat(3, minmax(0, 1fr)) }
 }
 
 @container energy-panel (width >= 960px) {
   .experiment-page .energy-panel.is-compact .energy-fields { grid-template-columns: repeat(6, minmax(0, 1fr)) }
+}
+
+@container displacement-panel (width >= 480px) {
+  .experiment-page .disp-panel.is-compact .disp-fields { grid-template-columns: repeat(3, minmax(0, 1fr)) }
+}
+
+@container displacement-panel (width >= 960px) {
+  .experiment-page .disp-panel.is-compact .disp-fields { grid-template-columns: repeat(6, minmax(0, 1fr)) }
+}
+
+.experiment-page .disp-panel .disp-fields > .ctl:has(select) { padding-inline: 4px }
+.experiment-page .disp-panel .disp-cal-body .ctl { padding: 4px 6px 3px }
+.experiment-page .disp-panel .disp-cal-body .ctl > input { font-size: 13px; min-height: 22px; height: 22px }
+.experiment-page .disp-panel .disp-card-sub .ctl .disp-dir-row > input,
+.experiment-page .disp-panel .disp-cal-body .disp-dir-ctl .disp-dir-row > input {
+  font: 500 var(--text-aux)/1.3 var(--font-code);
+  letter-spacing: normal;
+  text-align: left;
+  padding-inline: 2px;
 }
 
 .experiment-page .spec-panel .spec-params-bar,

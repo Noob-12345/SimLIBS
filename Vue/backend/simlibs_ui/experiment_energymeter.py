@@ -1182,6 +1182,9 @@ class EnergyMeterManager:
         self._averages_target = 1
         self._tolerance_map_cache = None  # 缓存原始容差映射，防止匹配移除后扩大
         self._last_sub_shot_ts = None  # 最近一次被移除（已匹配）子发的时间戳，用于 i==0 的左边界
+        # 一键联合采集：按顺序关联计数（0 基）与已回填的子发标签 seq_idx -> label
+        self._seq_idx = 0
+        self._seq_labels = {}
 
     def _reset_stats(self):
         self._values = []
@@ -1196,6 +1199,8 @@ class EnergyMeterManager:
         self._trend_history.clear()
         self._last_no_pulse_time = None
         self._collection_phase = None
+        self._seq_idx = 0
+        self._seq_labels = {}
 
     def _history_point(self, value, timestamp):
         point = {'value': value, 'timestamp': timestamp, 'index': self.shot_count}
@@ -1448,6 +1453,50 @@ class EnergyMeterManager:
         if len(self.history) > 500:
             self.history = self.history[-500:]
 
+    def _promote_sequential_shot(self, value, iso_ts, meta, label=None):
+        """一键联合采集：按顺序把一条真实脉冲提升为可见历史点，永不丢弃。
+        seq_idx 为 0 基顺序计数；spec_frame_index / spec_sub_shot_index 由
+        averages_target 推导，match_basis 固定为 'sequence'。"""
+        with self._lock:
+            seq_idx = self._seq_idx
+            self._seq_idx += 1
+            n = max(1, int(self._averages_target))
+            shot_meta = dict(meta) if meta else {}
+            shot_meta['one_click'] = True
+            shot_meta['spec_frame_index'] = seq_idx // n + 1
+            shot_meta['spec_sub_shot_index'] = seq_idx % n + 1
+            shot_meta['match_basis'] = 'sequence'
+            shot_meta['seq_index'] = seq_idx
+            if label is not None:
+                shot_meta['spec_label'] = label
+            elif meta is not None and meta.get('spec_label') is not None:
+                shot_meta['spec_label'] = meta['spec_label']
+            self._promote_deferred_shot(float(value), iso_ts, shot_meta)
+            self._broadcast()
+
+    def _promote_buffered_first_frame(self, trigger_mono, shot_meta, sync_window_s, lead_s=0.05):
+        """首帧放行：把静默缓冲中属于首帧的脉冲按时间顺序提升为可见历史点。
+        静默期只有真实首帧脉冲（可能略微早于首帧触发点）会进入缓冲；按时间顺序
+        取最近 averages_target 条提升，更早的陈旧静默脉冲直接丢弃，避免误归属。"""
+        trigger_mono = time.monotonic() if trigger_mono is None else float(trigger_mono)
+        del sync_window_s, lead_s
+        with self._lock:
+            buf = sorted(self._deferred_buffer, key=lambda x: x[0])
+            self._deferred_buffer = []
+            for (mono_ts, value, iso_ts) in buf[-max(1, int(self._averages_target)):]:
+                self._promote_sequential_shot(value, iso_ts, shot_meta)
+
+    def _backfill_seq_labels(self):
+        """把已到达但尚未回填到历史点的子发标签补上（不丢弃、不延迟脉冲记录）。"""
+        changed = False
+        for point in self.history:
+            if point.get('match_basis') == 'sequence' and 'seq_index' in point:
+                label = self._seq_labels.get(point['seq_index'])
+                if label is not None and not point.get('spec_label'):
+                    point['spec_label'] = label
+                    changed = True
+        return changed
+
     def _ensure_tolerance_map(self):
         """确保容差映射已缓存：每次新子发进来按原邻居更新容差（同键只收紧不能放宽）。"""
         if self._tolerance_map_cache is not None:
@@ -1610,13 +1659,27 @@ class EnergyMeterManager:
             # 回调返回后核对：stop_event 未被更换且未停止，provider 仍是同一个
             if self._stop_event is not stop_event or self._stop_event.is_set() or self._sub_shot_provider is not provider:
                 return False
-            for shot in new_shots:
-                if isinstance(shot, (list, tuple)) and len(shot) >= 4:
-                    self._pending_sub_shots.append(tuple(shot[:4]))
-            self._update_tolerance_map()
-            # 用新子发匹配缓冲中的旧读数
-            if self._match_buffered_to_sub_shots(shot_meta):
-                promoted = True
+            if self._per_shot_matching:
+                # 一键按顺序关联：记录新子发标签并回填已提升的历史点
+                n = max(1, int(self._averages_target))
+                for shot in new_shots:
+                    if isinstance(shot, (list, tuple)) and len(shot) >= 4:
+                        _ts, label, frame_idx, sub_idx = shot[:4]
+                        try:
+                            g = (int(frame_idx) - 1) * n + (int(sub_idx) - 1)
+                        except (TypeError, ValueError):
+                            continue
+                        if isinstance(label, str):
+                            self._seq_labels[g] = label
+                if self._backfill_seq_labels():
+                    promoted = True
+            else:
+                for shot in new_shots:
+                    if isinstance(shot, (list, tuple)) and len(shot) >= 4:
+                        self._pending_sub_shots.append(tuple(shot[:4]))
+                self._update_tolerance_map()
+                if self._match_buffered_to_sub_shots(shot_meta):
+                    promoted = True
         if promoted:
             self._broadcast()
         return promoted
@@ -1669,6 +1732,8 @@ class EnergyMeterManager:
             self._broadcast()
         # 主动撮合：锁外调 sync_sub_shots
         if self._per_shot_matching:
+            # 首帧放行：先提升静默缓冲中属于首帧的脉冲，再同步子发标签
+            self._promote_buffered_first_frame(trigger_mono, shot_meta, sync_window_s)
             self.sync_sub_shots(shot_meta)
         else:
             # 无子发提供者：仅提升窗口内最新的一条
@@ -1694,6 +1759,8 @@ class EnergyMeterManager:
             self._tolerance_map_cache = None
             self._last_sub_shot_ts = None
             self._deferred_buffer.clear()
+            self._seq_idx = 0
+            self._seq_labels = {}
             self._broadcast()
 
         return self.status()
@@ -1717,6 +1784,7 @@ class EnergyMeterManager:
                         return
                     data = client.request('measure', {'mode': mode})
                     now = time.monotonic()
+                    real_pulse = not bool(data.get('timeout'))
             except _EnergyMeterSessionLost as error:
                 # 等待生命周期操作结束后，核对拥有的会话。旧监控可以在暂停后报告会话丢失。
                 with self._lifecycle_lock, self._lock:
@@ -1761,9 +1829,9 @@ class EnergyMeterManager:
                     if value is not None and isinstance(value, (int, float)) and math.isfinite(value):
                         if self._deferred_display or self._per_shot_matching:
                             if self._per_shot_matching:
-                                # 逐发匹配模式：尝试将读数匹配到最近未匹配子发。
-                                if self._match_and_promote(float(value), now, meta):
-                                    self._broadcast()
+                                # 一键按顺序关联：真实脉冲立即提升，永不缓冲/丢弃
+                                self._promote_sequential_shot(
+                                    float(value), datetime.now().isoformat(), meta)
                             else:
                                 # 静默门控：真实脉冲只进缓冲，不写历史、不广播
                                 max_buf = max(128, self._averages_target * 8)
@@ -1795,7 +1863,10 @@ class EnergyMeterManager:
                         if len(self.history) > 500:
                             self.history = self.history[-500:]
                         self._broadcast()
-            stop_event.wait(0.005 if mode == 'energy' else self._interval)
+            # 仅在超时（无真实脉冲）时短暂等待，避免能量模式忙转；
+            # 真实脉冲读取后 measure 已阻塞等待下一发，无需再 sleep。
+            if not real_pulse:
+                stop_event.wait(0.005 if mode == 'energy' else self._interval)
 
     def set_collection_phase(self, phase):
         """联合采集阶段标记：pre_roll / stage_moving；None 释放。

@@ -702,7 +702,7 @@ const highlightBarText = computed(() => {
   if (shot.error) return shot.error
   if (shot.loading) return '正在加载该发光谱…'
   const parts = ['已高亮第 #' + shot.shotIndex + ' 发 · ' + shot.displayText]
-  if (shot.specFrameIndex != null) parts.push('按时间估算 · 光谱帧 #' + shot.specFrameIndex)
+  if (shot.specFrameIndex != null) parts.push('按顺序关联 · 光谱帧 #' + shot.specFrameIndex)
   if (shot.stageX != null && shot.stageY != null) parts.push('(' + shot.stageX.toFixed(2) + ', ' + shot.stageY.toFixed(2) + ') mm')
   if (shot.displacementMm != null) {
     parts.push('位移 ' + formatDistance(shot.displacementMm)

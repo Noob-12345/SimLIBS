@@ -345,7 +345,7 @@ class ExperimentCoordinator:
                         self._stage.stop()
                 except Exception:
                     pass
-            self._safe_stop_energy()
+            self._safe_stop_energy(drain=False)
             self._stop_spec_if_owned()
             self._release_energy_phase()
             self._phase = 'stopped'
@@ -377,8 +377,13 @@ class ExperimentCoordinator:
             except Exception:
                 pass
 
-    def _safe_stop_energy(self):
+    def _safe_stop_energy(self, drain=True):
         if self._use_energy and self._energy is not None:
+            if drain:
+                # 停能量计前短暂排空：等待最后一条真实脉冲被顺序记录（可取消，最多约 0.3s）
+                expected = self._energy_expected_shots()
+                if expected > 0:
+                    self._drain_energy_before_stop(expected)
             try:
                 self._energy.pause()
             except Exception:
@@ -389,6 +394,50 @@ class ExperimentCoordinator:
                 except Exception:
                     pass
             self._release_energy_phase()
+
+    def _energy_expected_shots(self):
+        """本轮期望能量脉冲数：光谱帧增量 × 每帧平均子发数（仅光谱参与时）。"""
+        if not (self._use_spec and self._spec is not None):
+            return 0
+        try:
+            n_avg = int(self._spec.status().get('averages_target')
+                        or self._spec.status().get('averages') or 1)
+        except Exception:
+            n_avg = 1
+        n_avg = max(1, n_avg)
+        try:
+            frames = max(0, self._spec_frame_count() - self._base_spec)
+        except Exception:
+            frames = 0
+        return max(1, frames * n_avg)
+
+    def _drain_energy_before_stop(self, expected_shots, my_epoch=None):
+        """停能量计前短暂排空：等待最后一条真实脉冲被顺序记录。
+        仅在能量计仍需补发、且本轮 epoch 未变、未手动停止时等待，最多约 0.3s；
+        能量计已停或非本轮时立即返回（快速/mock 运行额外开销约 0ms）。"""
+        if not (self._use_energy and self._energy is not None):
+            return
+        if my_epoch is None:
+            my_epoch = self._epoch
+        deadline = time.monotonic() + 0.3
+        while True:
+            try:
+                shots_delta = int((self._energy.status().get('shot_count', 0) or 0)
+                                  - self._base_energy)
+            except Exception:
+                shots_delta = 0
+            if shots_delta >= expected_shots:
+                return
+            if (self._stop_event.is_set() or my_epoch != self._epoch
+                    or time.monotonic() >= deadline):
+                return
+            try:
+                monitoring = bool(self._energy.status().get('monitoring'))
+            except Exception:
+                monitoring = True
+            if not monitoring:
+                return
+            time.sleep(0.01)
 
     def _fail(self, exc, prefix):
         self._release_energy_phase()
@@ -894,7 +943,7 @@ class ExperimentCoordinator:
                         n_avg = max(1, n_avg)
                         expected = (self._spec_frames_delta * n_avg
                                  if self._use_spec else 0)
-                        match_text = ('；按时间估算匹配 %d/%d 发'
+                        match_text = ('；按顺序关联 %d/%d 发'
                                % (self._energy_shots_delta, expected)
                                if (self._use_energy and self._use_spec and expected > 0)
                                else '')
