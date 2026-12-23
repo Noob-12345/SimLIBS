@@ -20,141 +20,277 @@ let observer: ResizeObserver | undefined
 let themeObserver: MutationObserver | undefined
 let renderToken = 0
 
-type DisplacementView = { following: true; span: number | null } | { following: false; span: number; t0: number }
-const view = ref<DisplacementView>({ following: true, span: null })
-const drag = ref<{ pointerId: number; x: number; t0: number; span: number } | null>(null)
-
 const WINDOW_SECONDS = 5
 const MIN_SPAN_SECONDS = 0.05
+const MAX_SPAN_SECONDS = 120
+const MIN_Y_SPAN = 0.01
 const MAX_POINTS = 600
 
+type TimeView = { following: true; span: number } | { following: false; span: number; t0: number }
+const xView = ref<TimeView>({ following: true, span: WINDOW_SECONDS })
+const yView = ref<{ v0: number; v1: number } | null>(null)
+const drag = ref<{ pointerId: number; x: number; y: number; t0: number; span: number; v0: number; v1: number } | null>(null)
+
 interface ChartPoint { seconds: number; d1: number; d2: number | null }
-interface ChartGeometry {
+interface ChartLayout {
   points: ChartPoint[]
   fullT0: number; fullT1: number
   padLeft: number; padRight: number; padTop: number; padBottom: number
   plotW: number; plotH: number
+  v0: number; v1: number; step: number; decimals: number; ticks: number[]
+}
+
+function clamp(value: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, value))
 }
 
 function timestampToSeconds(ts: number): number {
   return Math.abs(ts) < 1e12 ? ts : ts / 1000
 }
 
-function getChartGeometry(): ChartGeometry | null {
-  const canvas = canvasRef.value
-  if (!canvas) return null
-  const rect = canvas.getBoundingClientRect()
-  const compact = props.compact === true
-  const padLeft = compact ? 40 : 54
-  const padRight = compact ? 8 : 12
-  const padTop = compact ? 8 : 12
-  const padBottom = compact ? 18 : 26
-  const plotW = Math.max(10, rect.width - padLeft - padRight)
-  const plotH = Math.max(10, rect.height - padTop - padBottom)
+function targetTickCount(): number {
+  return props.compact === true ? 4 : 5
+}
+
+function collectPoints(): { points: ChartPoint[]; fullT0: number; fullT1: number } {
   const points = props.points
     .map(point => ({ seconds: timestampToSeconds(point.t), d1: point.d1, d2: point.d2 }))
     .filter(point => Number.isFinite(point.seconds) && Number.isFinite(point.d1))
     .sort((a, b) => a.seconds - b.seconds)
     .slice(-MAX_POINTS) as ChartPoint[]
-  const firstTs = points.length ? points[0].seconds : 0
-  const lastTs = points.length ? points[points.length - 1].seconds : 1
-  const fullT0 = lastTs > firstTs ? firstTs : lastTs - WINDOW_SECONDS
-  return { points, fullT0, fullT1: lastTs, padLeft, padRight, padTop, padBottom, plotW, plotH }
+  if (points.length) {
+    const firstTs = points[0].seconds
+    const lastTs = points[points.length - 1].seconds
+    const fullT0 = lastTs > firstTs ? firstTs : lastTs - WINDOW_SECONDS
+    return { points, fullT0, fullT1: lastTs }
+  }
+  return { points, fullT0: 0, fullT1: WINDOW_SECONDS }
 }
 
-function plotScales(geo: ChartGeometry, v0: number, v1: number) {
-  const { t0, t1 } = visibleWindow(geo)
+function visibleTimeWindow(fullT0: number, fullT1: number): { t0: number; t1: number } {
+  const vis = xView.value
+  const span = vis.span
+  const t1 = vis.following ? fullT1 : vis.t0 + span
+  const t0 = vis.following ? Math.max(fullT0, t1 - span) : vis.t0
+  return { t0, t1 }
+}
+
+function niceStep(span: number, targetCount: number): number {
+  const rawStep = span / Math.max(1, targetCount - 1)
+  const exp = Math.floor(Math.log10(rawStep))
+  const base = 10 ** exp
+  const norm = rawStep / base
+  const candidates = [1, 2, 2.5, 5]
+  const step = candidates.find(s => s >= norm - 1e-12) ?? 5
+  return step * base
+}
+
+function computeNiceTicks(v0: number, v1: number, targetCount: number): { ticks: number[]; step: number } {
+  const step = niceStep(Math.max(1e-9, v1 - v0), targetCount)
+  const ticks: number[] = []
+  const start = Math.ceil(v0 / step - 1e-9) * step
+  for (let t = start; t <= v1 + step * 1e-6; t += step) ticks.push(t)
+  return { ticks, step }
+}
+
+function niceBounds(lo: number, hi: number, targetCount: number): { v0: number; v1: number; step: number } {
+  const step = niceStep(Math.max(1e-9, hi - lo), targetCount)
+  const v0 = Math.floor(lo / step - 1e-9) * step
+  const v1 = Math.ceil(hi / step + 1e-9) * step
+  return { v0, v1, step }
+}
+
+function tickDecimals(step: number): number {
+  if (!Number.isFinite(step) || step <= 0) return 0
+  const exp = Math.floor(Math.log10(step))
+  const normalized = step / (10 ** exp)
+  const extra = Math.abs(normalized - 2.5) < 1e-9 ? 1 : 0
+  return Math.max(0, -exp) + extra
+}
+
+function formatTick(value: number, decimals: number): string {
+  if (!Number.isFinite(value)) return '--'
+  const fixed = value.toFixed(decimals)
+  if (fixed === '-' + (0).toFixed(decimals)) return (0).toFixed(decimals)
+  return fixed
+}
+
+function yBaseSpan(): number {
+  const lo = Math.min(props.fixedMin, props.fixedMax)
+  const hi = Math.max(props.fixedMin, props.fixedMax)
+  return Math.max(1, hi - lo)
+}
+
+function niceRangeFromFixed(targetCount: number): { v0: number; v1: number; step: number } {
+  let lo = Math.min(props.fixedMin, props.fixedMax)
+  let hi = Math.max(props.fixedMin, props.fixedMax)
+  if (hi - lo < 1e-6) { lo = -1; hi = 1 }
+  const margin = (hi - lo) * 0.05
+  return niceBounds(lo - margin, hi + margin, targetCount)
+}
+
+function computeYRange(points: ChartPoint[], t0: number, t1: number): { v0: number; v1: number; step: number } {
+  if (yView.value) {
+    const { v0, v1 } = yView.value
+    const { step } = computeNiceTicks(v0, v1, targetTickCount())
+    return { v0, v1, step }
+  }
+  const target = targetTickCount()
+  if (props.autoScale) {
+    let min = Infinity
+    let max = -Infinity
+    const tareCh1 = props.tareCh1 ?? 0
+    const tareCh2 = props.tareCh2 ?? 0
+    for (const point of points) {
+      if (point.seconds < t0 || point.seconds > t1) continue
+      const ch1 = point.d1 - tareCh1
+      if (ch1 < min) min = ch1
+      if (ch1 > max) max = ch1
+      if (props.dual && point.d2 != null && Number.isFinite(point.d2)) {
+        const ch2 = point.d2 - tareCh2
+        if (ch2 < min) min = ch2
+        if (ch2 > max) max = ch2
+      }
+    }
+    if (!Number.isFinite(min) || !Number.isFinite(max)) {
+      return niceRangeFromFixed(target)
+    }
+    if (min === max) { min -= 0.1; max += 0.1 }
+    const span = Math.max(0.2, max - min)
+    const margin = span * 0.12
+    return niceBounds(min - margin, max + margin, target)
+  }
+  return niceRangeFromFixed(target)
+}
+
+function computeLayout(): ChartLayout | null {
+  const canvas = canvasRef.value
+  if (!canvas) return null
+  const rect = canvas.getBoundingClientRect()
+  const compact = props.compact === true
+  const padRight = compact ? 10 : 14
+  const padTop = compact ? 14 : 18
+  const padBottom = compact ? 20 : 26
+  const { points, fullT0, fullT1 } = collectPoints()
+  const { t0, t1 } = visibleTimeWindow(fullT0, fullT1)
+  const { v0, v1, step } = computeYRange(points, t0, t1)
+  const decimals = tickDecimals(step)
+  const ticks: number[] = []
+  const start = Math.ceil(v0 / step - 1e-9) * step
+  for (let t = start; t <= v1 + step * 1e-6; t += step) ticks.push(t)
+  const ctx = canvas.getContext('2d')
+  let maxTickW = 0
+  if (ctx) {
+    ctx.font = '11px sans-serif'
+    for (const tick of ticks) {
+      maxTickW = Math.max(maxTickW, ctx.measureText(formatTick(tick, decimals)).width)
+    }
+  }
+  const titleLane = 18
+  const padLeft = compact
+    ? Math.max(44, Math.ceil(maxTickW + 12))
+    : Math.max(60, Math.ceil(titleLane + maxTickW + 14))
+  const plotW = Math.max(10, rect.width - padLeft - padRight)
+  const plotH = Math.max(10, rect.height - padTop - padBottom)
+  return { points, fullT0, fullT1, padLeft, padRight, padTop, padBottom, plotW, plotH, v0, v1, step, decimals, ticks }
+}
+
+function plotScales(layout: ChartLayout) {
+  const { t0, t1 } = visibleTimeWindow(layout.fullT0, layout.fullT1)
   const span = Math.max(1e-9, t1 - t0)
   return {
-    xAt: (ts: number) => geo.padLeft + ((ts - t0) / span) * geo.plotW,
-    yAt: (raw: number) => geo.padTop + geo.plotH - ((raw - v0) / (v1 - v0)) * geo.plotH,
+    xAt: (ts: number) => layout.padLeft + ((ts - t0) / span) * layout.plotW,
+    yAt: (raw: number) => layout.padTop + layout.plotH - ((raw - layout.v0) / (layout.v1 - layout.v0)) * layout.plotH,
   }
 }
 
-function visibleWindow(geo: ChartGeometry): { t0: number; t1: number } {
-  const vis = view.value
-  const t1 = vis.following ? geo.fullT1 : vis.t0 + vis.span
-  const t0 = vis.following ? Math.max(geo.fullT0, t1 - (vis.span ?? WINDOW_SECONDS)) : vis.t0
-  return { t0, t1 }
+function panToTime(layout: ChartLayout, t0: number, span: number) {
+  const { fullT0, fullT1, plotW } = layout
+  const latestStart = fullT1 - span
+  const snap = Math.max(span * 0.02, (12 / Math.max(1, plotW)) * span)
+  const clamped = clamp(t0, fullT0, Math.max(fullT0, fullT1 - span))
+  xView.value = clamped >= latestStart - snap
+    ? { following: true, span }
+    : { following: false, span, t0: clamped }
 }
 
 function resetView() {
   endDrag()
-  view.value = { following: true, span: null }
+  xView.value = { following: true, span: WINDOW_SECONDS }
+  yView.value = null
   render()
 }
 
 function resumeLive() {
   endDrag()
-  view.value = { following: true, span: view.value.span }
+  xView.value = { following: true, span: xView.value.span }
   render()
-}
-
-function plotPosition(event: MouseEvent) {
-  const geo = getChartGeometry()
-  const canvas = canvasRef.value
-  if (!geo || !canvas || !geo.points.length) return
-  const rect = canvas.getBoundingClientRect()
-  const px = event.clientX - rect.left
-  const py = event.clientY - rect.top
-  if (px < geo.padLeft || px > geo.padLeft + geo.plotW || py < geo.padTop || py > geo.padTop + geo.plotH) return
-  return { geo, fraction: (px - geo.padLeft) / geo.plotW }
-}
-
-function panTo(geo: ChartGeometry, t0: number, span: number) {
-  const latestStart = geo.fullT1 - span
-  const snapTolerance = Math.max(span * 0.02, (12 / geo.plotW) * span)
-  view.value = t0 >= latestStart - snapTolerance
-    ? { following: true, span }
-    : { following: false, span, t0: Math.max(geo.fullT0, t0) }
 }
 
 function onWheel(event: WheelEvent) {
   if (!event.deltaY) return
-  const plot = plotPosition(event)
-  if (!plot) return
-  const { geo, fraction } = plot
-  const factor = event.deltaY < 0 ? 1 / 1.15 : 1.15
-  const { t0, t1 } = visibleWindow(geo)
-  const fullSpanT = geo.fullT1 - geo.fullT0
-  const currentSpan = view.value.span ?? (t1 - t0)
-  const span = Math.max(currentSpan * factor, MIN_SPAN_SECONDS)
-  if (span >= fullSpanT * (1 - Number.EPSILON)) {
-    if (view.value.span !== null) resetView()
-    return
-  }
-  endDrag()
-  const snapTolerance = Math.max(span * 0.02, (12 / geo.plotW) * span)
-  if (view.value.following || t1 >= geo.fullT1 - snapTolerance) {
-    view.value = { following: true, span }
-  } else {
-    panTo(geo, t0 + fraction * ((t1 - t0) - span), span)
-  }
+  const layout = computeLayout()
+  const canvas = canvasRef.value
+  if (!layout || !canvas) return
+  const rect = canvas.getBoundingClientRect()
+  const px = event.clientX - rect.left
+  const py = event.clientY - rect.top
+  if (px < layout.padLeft || px > layout.padLeft + layout.plotW || py < layout.padTop || py > layout.padTop + layout.plotH) return
   event.preventDefault()
+  const fx = (px - layout.padLeft) / layout.plotW
+  const fy = (py - layout.padTop) / layout.plotH
+  const factor = event.deltaY < 0 ? 1 / 1.15 : 1.15
+  const curSpan = xView.value.span
+  const nextSpan = clamp(curSpan * factor, MIN_SPAN_SECONDS, MAX_SPAN_SECONDS)
+  if (xView.value.following) {
+    xView.value = { following: true, span: nextSpan }
+  } else {
+    const { t0, t1 } = visibleTimeWindow(layout.fullT0, layout.fullT1)
+    const tCursor = t0 + fx * (t1 - t0)
+    panToTime(layout, tCursor - fx * nextSpan, nextSpan)
+  }
+  const baseV0 = layout.v0
+  const baseV1 = layout.v1
+  const curYSpan = Math.max(1e-9, baseV1 - baseV0)
+  const maxYSpan = Math.max(1000, yBaseSpan() * 20)
+  const nextYSpan = clamp(curYSpan * factor, MIN_Y_SPAN, maxYSpan)
+  const anchorY = baseV1 - fy * curYSpan
+  const nextV1 = anchorY + fy * nextYSpan
+  const nextV0 = nextV1 - nextYSpan
+  yView.value = { v0: nextV0, v1: nextV1 }
   render()
 }
 
 function onPointerDown(event: PointerEvent) {
+  if (event.button === 1) { event.preventDefault(); return }
   if (event.button !== 0 || event.pointerType !== 'mouse') return
-  if (drag.value || view.value.span === null) return
-  const plot = plotPosition(event)
-  if (!plot) return
-  const { t0 } = visibleWindow(plot.geo)
-  canvasRef.value?.setPointerCapture(event.pointerId)
-  drag.value = { pointerId: event.pointerId, x: event.clientX, t0, span: view.value.span }
+  const layout = computeLayout()
+  const canvas = canvasRef.value
+  if (!layout || !canvas) return
+  const rect = canvas.getBoundingClientRect()
+  const px = event.clientX - rect.left
+  const py = event.clientY - rect.top
+  if (px < layout.padLeft || px > layout.padLeft + layout.plotW || py < layout.padTop || py > layout.padTop + layout.plotH) return
+  const { t0 } = visibleTimeWindow(layout.fullT0, layout.fullT1)
+  canvas.setPointerCapture(event.pointerId)
+  drag.value = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, t0, span: xView.value.span, v0: layout.v0, v1: layout.v1 }
   event.preventDefault()
 }
 
 function onPointerMove(event: PointerEvent) {
   const start = drag.value
-  if (start && start.pointerId === event.pointerId) {
-    const geo = getChartGeometry()
-    if (geo) {
-      panTo(geo, start.t0 - (event.clientX - start.x) / geo.plotW * start.span, start.span)
-      render()
-    }
-    return
+  if (!start || start.pointerId !== event.pointerId) return
+  const layout = computeLayout()
+  if (!layout) return
+  const dx = event.clientX - start.x
+  const dy = event.clientY - start.y
+  const nextT0 = start.t0 - (dx / layout.plotW) * start.span
+  panToTime(layout, nextT0, start.span)
+  if (Math.abs(dy) > 0.5) {
+    const deltaY = (dy / layout.plotH) * (start.v1 - start.v0)
+    yView.value = { v0: start.v0 + deltaY, v1: start.v1 + deltaY }
   }
+  render()
 }
 
 function onPointerUp(event: PointerEvent) {
@@ -168,6 +304,10 @@ function onPointerUp(event: PointerEvent) {
 
 function onPointerCancel() {
   endDrag()
+}
+
+function onMouseDown(event: MouseEvent) {
+  if (event.button === 1) event.preventDefault()
 }
 
 function endDrag(event?: PointerEvent) {
@@ -201,52 +341,14 @@ function withAlpha(color: string, alpha: number): string {
     const red = parseInt(expanded.slice(0, 2), 16)
     const green = parseInt(expanded.slice(2, 4), 16)
     const blue = parseInt(expanded.slice(4, 6), 16)
-    if ([red, green, blue].every(Number.isFinite)) return `rgba(${red}, ${green}, ${blue}, ${alpha})`
+    if ([red, green, blue].every(Number.isFinite)) return 'rgba(' + red + ', ' + green + ', ' + blue + ', ' + alpha + ')'
   }
-  const hslMatch = /^hsl\(\s*([-\d.]+)\s+([-\d.]+)%\s+([-\d.]+)%\s*\)$/.exec(hex)
+  const hslMatch = /^hsl(\s*([-\d.]+)\s+([-\d.]+)%\s+([-\d.]+)%\s*\)$/.exec(hex)
   if (hslMatch) {
     const h = hslMatch[1]!, s = hslMatch[2]!, l = hslMatch[3]!
-    return `hsl(${h} ${s}% ${l}% / ${alpha})`
+    return 'hsl(' + h + ' ' + s + '% ' + l + '% / ' + alpha + ')'
   }
   return color
-}
-
-function formatAxisValue(value: number): string {
-  if (!Number.isFinite(value)) return '--'
-  const abs = Math.abs(value)
-  if (abs >= 100) return value.toFixed(0)
-  if (abs >= 10) return value.toFixed(1)
-  if (abs >= 1) return value.toFixed(2)
-  return value.toFixed(3)
-}
-
-function computeYRange(geo: ChartGeometry): { v0: number; v1: number } {
-  const { t0, t1 } = visibleWindow(geo)
-  const visible = geo.points.filter(point => point.seconds >= t0 && point.seconds <= t1)
-  if (props.autoScale) {
-    let min = Infinity
-    let max = -Infinity
-    for (const point of visible) {
-      const ch1 = point.d1 - (props.tareCh1 ?? 0)
-      if (ch1 < min) min = ch1
-      if (ch1 > max) max = ch1
-      if (props.dual && point.d2 != null && Number.isFinite(point.d2)) {
-        const ch2 = point.d2 - (props.tareCh2 ?? 0)
-        if (ch2 < min) min = ch2
-        if (ch2 > max) max = ch2
-      }
-    }
-    if (!Number.isFinite(min) || !Number.isFinite(max)) {
-      const fixed = Math.max(Math.abs(props.fixedMin), Math.abs(props.fixedMax), 1)
-      return { v0: -fixed, v1: fixed }
-    }
-    if (min === max) { min -= 1; max += 1 }
-    const margin = (max - min) * 0.1
-    return { v0: min - margin, v1: max + margin }
-  }
-  const lo = Math.min(props.fixedMin, props.fixedMax)
-  const hi = Math.max(props.fixedMin, props.fixedMax)
-  return { v0: lo, v1: hi }
 }
 
 function draw() {
@@ -254,16 +356,12 @@ function draw() {
   if (!canvas) return
   const ctx = canvas.getContext('2d')
   if (!ctx) return
-  const geo = getChartGeometry()
-  if (!geo) return
-  const vis = view.value
-  if (vis.span !== null && (!geo.points.length || vis.span >= geo.fullT1 - geo.fullT0)) {
-    endDrag()
-    view.value = { following: true, span: null }
-  } else if (!vis.following && (vis.t0 + vis.span <= geo.fullT0 || vis.t0 >= geo.fullT1)) {
-    endDrag()
-    view.value = { following: true, span: vis.span }
+  const collected = collectPoints()
+  if (!xView.value.following && (xView.value.t0 + xView.value.span <= collected.fullT0 || xView.value.t0 >= collected.fullT1)) {
+    xView.value = { following: true, span: xView.value.span }
   }
+  const layout = computeLayout()
+  if (!layout) return
   const rect = canvas.getBoundingClientRect()
   const dpr = window.devicePixelRatio || 1
   canvas.width = Math.max(1, Math.round(rect.width * dpr))
@@ -271,24 +369,23 @@ function draw() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
   ctx.clearRect(0, 0, rect.width, rect.height)
 
-  const { padLeft, padTop, plotW, plotH, points } = geo
-  const { t0, t1 } = visibleWindow(geo)
-  const { v0, v1 } = computeYRange(geo)
-  const scales = plotScales(geo, v0, v1)
+  const { padLeft, padTop, plotW, plotH, v0, v1, decimals, ticks } = layout
+  const { t0, t1 } = visibleTimeWindow(layout.fullT0, layout.fullT1)
+  const scales = plotScales(layout)
   const colors = themeColors()
 
   ctx.font = '11px sans-serif'
   ctx.textAlign = 'right'
   ctx.textBaseline = 'middle'
-  for (let i = 0; i <= 4; i += 1) {
-    const y = padTop + (plotH * i) / 4
-    const tick = v1 - ((v1 - v0) * i) / 4
+  for (const tick of ticks) {
+    const y = scales.yAt(tick)
+    if (y < padTop - 0.5 || y > padTop + plotH + 0.5) continue
     ctx.beginPath(); ctx.moveTo(padLeft, y); ctx.lineTo(padLeft + plotW, y)
     ctx.strokeStyle = tick === 0 ? 'rgba(120,126,138,.55)' : 'rgba(140,145,155,.26)'
     ctx.lineWidth = 1
     ctx.stroke()
     ctx.fillStyle = colors.muted
-    ctx.fillText(formatAxisValue(tick), padLeft - 6, y)
+    ctx.fillText(formatTick(tick, decimals), padLeft - 8, y)
   }
   if (v0 <= 0 && v1 >= 0) {
     const zeroY = scales.yAt(0)
@@ -309,8 +406,27 @@ function draw() {
   }
   limitLine(props.upperLimit)
   limitLine(props.lowerLimit)
+
+  if (props.compact !== true) {
+    ctx.save()
+    ctx.translate(11, padTop + plotH / 2)
+    ctx.rotate(-Math.PI / 2)
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillStyle = colors.muted
+    ctx.fillText('距离 (mm)', 0, 0)
+    ctx.restore()
+  } else {
+    ctx.font = '10px sans-serif'
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'alphabetic'
+    ctx.fillStyle = colors.muted
+    ctx.fillText('mm', 2, padTop - 3)
+  }
+
   ctx.textAlign = 'center'
   ctx.textBaseline = 'top'
+  ctx.font = '11px sans-serif'
   const maxTicks = Math.max(2, plotW < 150 ? 2 : Math.floor(plotW / 90))
   const windowSpan = t1 - t0
   const tickStep = windowSpan >= 1 ? Math.max(1, Math.ceil(windowSpan / maxTicks)) : windowSpan / maxTicks
@@ -329,18 +445,14 @@ function draw() {
     if (ts > lastTick + 1e-9) break
     const rawX = scales.xAt(ts)
     ctx.beginPath(); ctx.moveTo(rawX, padTop); ctx.lineTo(rawX, padTop + plotH); ctx.stroke()
+    const label = formatTimeTick(ts)
+    const half = ctx.measureText(label).width / 2
+    const labelX = Math.max(padLeft + half, Math.min(rawX, rect.width - half))
     ctx.fillStyle = colors.muted
-    ctx.fillText(formatTimeTick(ts), rawX, padTop + plotH + 6)
+    ctx.fillText(label, labelX, padTop + plotH + 6)
   }
-  ctx.save()
-  ctx.translate(13, padTop + plotH / 2)
-  ctx.rotate(-Math.PI / 2)
-  ctx.textAlign = 'center'
-  ctx.fillStyle = colors.muted
-  ctx.fillText('距离 (mm)', 0, 0)
-  ctx.restore()
 
-  if (!points.length) {
+  if (!layout.points.length) {
     ctx.fillStyle = '#6d7280'
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
@@ -366,7 +478,7 @@ function draw() {
     ctx.strokeStyle = color
     ctx.beginPath()
     let started = false
-    for (const point of points) {
+    for (const point of layout.points) {
       if (point.seconds < t0 || point.seconds > t1) continue
       const val = getY(point)
       if (val == null || !Number.isFinite(val)) { started = false; continue }
@@ -443,27 +555,29 @@ onBeforeUnmount(() => {
   canvasRef.value?.removeEventListener('wheel', onWheel)
 })
 watch(() => [props.points, props.dual, props.autoScale, props.fixedMin, props.fixedMax, props.upperLimit, props.lowerLimit, props.tareCh1, props.tareCh2], render, { deep: true })
+watch(() => [props.autoScale, props.fixedMin, props.fixedMax], () => { yView.value = null; render() })
 </script>
 
 <template>
-  <div class="displacement-trend-wrap" :class="{ compact: compact }">
-    <canvas ref="canvasRef" class="displacement-trend-canvas" :class="{ zoomed: view.span !== null, dragging: drag !== null }" role="img"
-    title="滚轮以光标为中心缩放时间窗，放大后拖动回看历史，拖回右端恢复实时跟随，双击复位。"
-    aria-label="位移传感器实时距离曲线。滚轮缩放时间轴，放大后拖动回看历史，拖回右端恢复跟随，双击复位。"
-    @pointerdown="onPointerDown" @pointermove="onPointerMove" @pointerup="onPointerUp" @pointercancel="onPointerCancel" @lostpointercapture="endDrag" @dblclick="resetView()" />
-    <button v-if="!view.following && view.span !== null" class="displacement-trend-live" type="button"
-      title="回到实时跟随（保持当前放大倍数）" @click="resumeLive">回到实时</button>
+  <div class="displacement-trend-wrap" :class="{ compact }">
+    <canvas ref="canvasRef" class="displacement-trend-canvas" :class="{ dragging: drag !== null }" role="img"
+      title="滚轮以光标为中心缩放，左键拖动平移，双击复位。"
+      aria-label="位移传感器实时距离曲线。滚轮以光标为中心缩放，左键拖动平移，双击复位。"
+      @pointerdown="onPointerDown" @pointermove="onPointerMove" @pointerup="onPointerUp" @pointercancel="onPointerCancel" @lostpointercapture="endDrag" @mousedown="onMouseDown" @dblclick="resetView()" />
+    <div class="displacement-trend-actions">
+      <button v-if="!xView.following" class="displacement-trend-live" type="button" title="回到实时跟随（保持当前缩放）" @click="resumeLive">回到实时</button>
+      <button v-if="yView !== null || Math.abs(xView.span - WINDOW_SECONDS) > 1e-6 || !xView.following" class="displacement-trend-reset" type="button" title="复位视图" @click="resetView">复位视图</button>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .displacement-trend-wrap { position: relative; width: 100%; height: 100%; min-height: 100px }
 .displacement-trend-wrap.compact { min-height: 120px }
-.displacement-trend-canvas { display: block; width: 100%; height: 100%; min-height: 100px }
-.displacement-trend-canvas.zoomed { cursor: grab }
+.displacement-trend-canvas { display: block; width: 100%; height: 100%; min-height: 100px; cursor: grab }
 .displacement-trend-canvas.dragging { cursor: grabbing }
-.displacement-trend-live { position: absolute; top: 6px; right: 8px; z-index: 1; padding: 2px 8px; font-size: 11px; line-height: 1.4;
-  border: 1px solid var(--border, #e5e5e1); border-radius: 999px; background: var(--panel, #ffffff); color: var(--text, #242933);
-  cursor: pointer }
-.displacement-trend-live:hover { border-color: var(--accent, #0d8ea8); color: var(--accent-text, #0d6b80) }
+.displacement-trend-actions { position: absolute; top: 6px; right: 8px; z-index: 1; display: flex; gap: 6px; pointer-events: none }
+.displacement-trend-live, .displacement-trend-reset { padding: 2px 8px; font-size: 11px; line-height: 1.4; border: 1px solid var(--border, #e5e5e1); border-radius: 999px; background: var(--panel, #ffffff); color: var(--text, #242933); cursor: pointer; pointer-events: auto }
+.displacement-trend-live:hover, .displacement-trend-reset:hover { border-color: var(--accent, #0d8ea8); color: var(--accent-text, #0d6b80) }
 </style>
+
