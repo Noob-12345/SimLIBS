@@ -46,8 +46,9 @@ const experimentLight = computed<RuntimeLight>(() => {
   const stage = runtime.report?.experiment?.stage
   const spec = runtime.report?.experiment?.spectrometer
   const em = runtime.report?.experiment?.energymeter
-  if (!stage || !spec || !em) return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: busy.value ? '检查中' : '未检测' }
-  if (stage.state === 'ok' && spec.state === 'ok' && em.state === 'ok') return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: '正常' }
+  const dp = runtime.report?.experiment?.displacement
+  if (!stage || !spec || !em || !dp) return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: busy.value ? '检查中' : '未检测' }
+  if (stage.state === 'ok' && spec.state === 'ok' && em.state === 'ok' && dp.state === 'ok') return { id: 'experiment', label: '实验硬件', state: experimentState.value, text: '正常' }
   const failed: Array<{ name: string; text: string }> = []
   if (stage.state !== 'ok') {
     failed.push({ name: '位移平台', text: stage.user_exited ? '已退出' : '连接失败' })
@@ -59,6 +60,9 @@ const experimentLight = computed<RuntimeLight>(() => {
   if (em.state !== 'ok') {
     const occupied = (em.devices ?? []).some((d) => d.in_use_by_other)
     failed.push({ name: '能量计', text: occupied ? '被占用' : '连接失败' })
+  }
+  if (dp.state !== 'ok') {
+    failed.push({ name: '位移传感器', text: '连接失败' })
   }
   if (failed.length === 1) {
     const f = failed[0]
@@ -122,7 +126,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); window.removeEventList
       <dialog ref="dialog" class="runtime-dialog" aria-labelledby="runtime-title" aria-describedby="runtime-scope" @close="closed" @keydown="trapTab">
         <header class="runtime-dialog-heading"><h2 id="runtime-title">运行诊断</h2><button class="icon-btn" type="button" aria-label="关闭运行诊断" autofocus @click="close"><AppIcon name="close" :size="18" /></button></header>
         <div class="runtime-details">
-          <p id="runtime-scope" class="hint">只读检查服务、依赖导入、本地资源与实验硬件就绪情况（位移平台、光谱仪与能量计）。导入通过不代表模拟正确性；在线条件单独列为未检测。本次检查不触发控制卡初始化或电机运动。</p>
+          <p id="runtime-scope" class="hint">只读检查服务、依赖导入、本地资源与实验硬件就绪情况（位移平台、光谱仪、能量计与位移传感器）。导入通过不代表模拟正确性；在线条件单独列为未检测。本次检查不触发控制卡初始化或电机运动。</p>
           <p class="runtime-time" role="status" aria-live="polite">连接检查：{{ checkedTime(runtime.pingAt) }}<br />依赖检查：{{ checkedTime(runtime.checkedAt) }}{{ busy ? ' · 检查中' : '' }}</p>
           <section class="runtime-detail"><h3 :data-state="connection"><i aria-hidden="true" />后端连接 · {{ stateText[connection] }}</h3><p>{{ service.connected ? '当前服务已响应鉴权存活检查。' : safeRuntimeText(service.error) || '尚未取得服务连接证据。' }}</p><p v-if="!service.connected" class="hint">{{ connectionGuidance }}</p><p class="hint">所选 / 实际服务 Python：<span class="runtime-path">{{ selectedPython }}</span></p></section>
           <section class="runtime-detail"><h3 :data-state="dependencies"><i aria-hidden="true" />Python 依赖 · {{ stateText[dependencies] }}</h3>
@@ -170,6 +174,18 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); window.removeEventList
                 </ul>
                 <ul v-if="runtime.report.experiment.energymeter.evidence?.length" class="runtime-evidence"><li v-for="item in runtime.report.experiment.energymeter.evidence" :key="item">{{ item }}</li></ul>
                 <p class="hint">{{ runtime.report.experiment.energymeter.guidance }}</p>
+              </section>
+              <section v-if="runtime.report.experiment.displacement" class="runtime-detail runtime-subdetail">
+                <h4 :data-state="runtime.report.experiment.displacement.state"><i aria-hidden="true" />{{ runtime.report.experiment.displacement.name || '位移传感器（松下 HG-C1100）' }} · {{ stateText[runtime.report.experiment.displacement.state] }}</h4>
+                <p>{{ runtime.report.experiment.displacement.summary }}</p>
+                <ul v-if="runtime.report.experiment.displacement.devices && runtime.report.experiment.displacement.devices.length" class="runtime-devices">
+                  <li v-for="(item, index) in runtime.report.experiment.displacement.devices" :key="((item as any).port || (item as any).device || '未知端口') + '-' + index">
+                    <b>{{ (item as any).device || '未知端口' }} · {{ (item as any).description || '—' }}</b>
+                    <span>推荐：{{ (item as any).recommended ? '是' : '否' }}{{ (item as any).active ? ' · 已连接' : '' }}{{ (item as any).available === false ? ' · 不可用' : '' }}</span>
+                  </li>
+                </ul>
+                <ul v-if="runtime.report.experiment.displacement.evidence?.length" class="runtime-evidence"><li v-for="item in runtime.report.experiment.displacement.evidence" :key="item">{{ item }}</li></ul>
+                <p class="hint">{{ runtime.report.experiment.displacement.guidance }}</p>
               </section>
             </template>
             <p v-else>{{ runtime.note || (busy ? '正在读取实验硬件就绪证据…' : '未取得实验硬件证据；连接恢复后重新检查。') }}</p>

@@ -9,6 +9,7 @@ import {
   refreshEnergymeterConfig, saveEnergymeterConfig,
 } from '../lib/experiment'
 import { request } from '../lib/backend'
+import { displacementDraft, saveDisplacementConfig } from '../lib/experimentDisplacement'
 import AppIcon from './AppIcon.vue'
 
 interface DeviceConfigFile {
@@ -39,6 +40,7 @@ const desktopHost = isTauri()
 const stageDiagnostic = computed(() => runtime.report?.experiment?.stage ?? null)
 const spectrometerDiagnostic = computed(() => runtime.report?.experiment?.spectrometer ?? null)
 const energymeterDiagnostic = computed(() => runtime.report?.experiment?.energymeter ?? null)
+const displacementDiagnostic = computed(() => runtime.report?.experiment?.displacement ?? null)
 
 const avantesFiles = computed(() => scanResult.value?.files.filter(f => f.category === 'avantes') ?? [])
 const thorlabsFiles = computed(() => scanResult.value?.files.filter(f => f.category === 'thorlabs') ?? [])
@@ -134,6 +136,16 @@ async function saveEnergymeterDll() {
   await saveEnergymeterConfig()
 }
 
+async function saveDisplacementPort() {
+  await saveDisplacementConfig({ port: displacementDraft.port })
+  await recheckRuntime()
+}
+
+function clearDisplacementPort() {
+  displacementDraft.port = ''
+  void saveDisplacementPort()
+}
+
 function clearEnergymeterDll() {
   state.energymeterDllPath = ''
   void saveEnergymeterDll()
@@ -181,7 +193,7 @@ onMounted(async () => {
 <template>
   <section class="panel settings-section device-settings">
     <div class="panel-heading">
-      <div><h2>实验设备连接、驱动与 INI 管理</h2><p class="hint">集中管理三台实验设备的连接状态、驱动 DLL 路径与设备 INI / 用户配置文件。</p></div>
+    <div><h2>实验设备连接、驱动与 INI 管理</h2><p class="hint">集中管理四台实验设备的连接状态、驱动 DLL 路径与设备 INI / 用户配置文件。</p></div>
       <AppIcon name="cpu" :size="22" />
     </div>
 
@@ -199,6 +211,10 @@ onMounted(async () => {
       <div class="device-status-card" :data-state="energymeterDiagnostic?.state ?? 'unknown'">
         <span class="device-status-name">能量计 Thorlabs PM100USB</span>
         <span class="device-status-label" :class="energymeterDiagnostic?.state">{{ deviceState(energymeterDiagnostic) }}</span>
+      </div>
+      <div class="device-status-card" :data-state="displacementDiagnostic?.state ?? 'unknown'">
+        <span class="device-status-name">位移传感器 松下 HG-C1100</span>
+        <span class="device-status-label" :class="displacementDiagnostic?.state">{{ deviceState(displacementDiagnostic) }}</span>
       </div>
     </div>
     <div class="backend-action">
@@ -240,6 +256,16 @@ onMounted(async () => {
         <div class="dll-config-actions">
           <button class="btn sm" :disabled="state.busy" @click="saveEnergymeterDll">保存并检测</button>
           <button class="btn sm" @click="clearEnergymeterDll">清空</button>
+        </div>
+      </div>
+      <div class="dll-config-row">
+        <div class="dll-config-label">位移传感器默认串口（USB DAQ-280G）</div>
+        <div class="input-with-action">
+          <input v-model="displacementDraft.port" type="text" placeholder="留空自动检测 COM 端口" aria-label="位移传感器默认串口" />
+        </div>
+        <div class="dll-config-actions">
+          <button class="btn sm" :disabled="state.busy" @click="saveDisplacementPort">保存并检测</button>
+          <button class="btn sm" @click="clearDisplacementPort">清空</button>
         </div>
       </div>
     </div>
@@ -310,7 +336,7 @@ onMounted(async () => {
 .device-settings { margin-top: 16px }
 .settings-section-title { margin: 16px 0 8px }
 .settings-section-title h3 { font-size: var(--text-body); font-weight: 600; margin: 0 }
-.device-status-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 12px }
+.device-status-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-bottom: 12px }
 .device-status-card { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel) }
 .device-status-card[data-state="ok"] { border-color: color-mix(in srgb, var(--good) 40%, var(--border)) }
 .device-status-card[data-state="error"] { border-color: color-mix(in srgb, var(--bad) 40%, var(--border)) }

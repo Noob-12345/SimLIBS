@@ -6,6 +6,7 @@ import ExperimentDeviceArt from '../components/ExperimentDeviceArt.vue'
 import ExperimentStagePanel from '../components/ExperimentStagePanel.vue'
 import ExperimentEnergyPanel from '../components/ExperimentEnergyPanel.vue'
 import ExperimentSpectrometerPanel from '../components/ExperimentSpectrometerPanel.vue'
+import ExperimentDisplacementPanel from '../components/ExperimentDisplacementPanel.vue'
 import WorkbenchDeviceConnections from '../components/WorkbenchDeviceConnections.vue'
 import {
   state,
@@ -54,11 +55,12 @@ import { probeSpectrometers, selectedDevice, selectedDriver, spectrometerDevices
 import { andorDraft, andorState } from '../lib/experimentAndor'
 import { stageBoundsError, clearStageBoundsError, showStageBoundsError, STAGE_BOUNDS_ERROR_HOLD_MS, validateStageScriptBounds } from '../lib/stageTrajectory'
 import { energyState, energyDraft, energyDurationSeconds, energyAvgCountChange } from '../lib/experimentEnergy'
+import { displacementState, displacementDraft, formatDistance, saveDisplacementConfig } from '../lib/experimentDisplacement'
 import { page } from '../lib/workbench'
 import { spectrumBrowserSource } from '../lib/workbench'
 import { useWorkbenchResize } from '../lib/useWorkbenchResize'
 
-type ExperimentView = 'hub' | 'workbench' | 'stage' | 'spectrometer' | 'energymeter'
+type ExperimentView = 'hub' | 'workbench' | 'stage' | 'spectrometer' | 'energymeter' | 'displacement'
 
 const props = defineProps<{ initialView?: 'workbench' | 'hub' | null }>()
 // Initialize directly from the prop: a watch alone misses the first value on a fresh remount.
@@ -93,28 +95,33 @@ onMounted(() => {
 // 单设备页的「连接与诊断」折叠区：进入页面默认收起，从「去修复」直达时展开并聚焦
 const spectrometerDiagOpen = ref(false)
 const energymeterDiagOpen = ref(false)
+const displacementDiagOpen = ref(false)
 
-function openDeviceControl(view: 'spectrometer' | 'energymeter') {
+function openDeviceControl(view: 'spectrometer' | 'energymeter' | 'displacement') {
   activeView.value = view
   if (view === 'spectrometer') spectrometerDiagOpen.value = false
-  else energymeterDiagOpen.value = false
+  else if (view === 'energymeter') energymeterDiagOpen.value = false
+  else displacementDiagOpen.value = false
 }
 
-function openDeviceDiagnostic(view: 'spectrometer' | 'energymeter') {
+function openDeviceDiagnostic(view: 'spectrometer' | 'energymeter' | 'displacement') {
   activeView.value = view
   if (view === 'spectrometer') spectrometerDiagOpen.value = true
-  else energymeterDiagOpen.value = true
-  const targetId = view === 'spectrometer' ? 'spectrometer-diagnostic' : 'energymeter-diagnostic'
+  else if (view === 'energymeter') energymeterDiagOpen.value = true
+  else displacementDiagOpen.value = true
+  const targetId = view === 'spectrometer' ? 'spectrometer-diagnostic' : view === 'energymeter' ? 'energymeter-diagnostic' : 'displacement-diagnostic'
   void nextTick(() => {
     document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   })
 }
 
-function toggleDeviceDiagnostic(view: 'spectrometer' | 'energymeter') {
+function toggleDeviceDiagnostic(view: 'spectrometer' | 'energymeter' | 'displacement') {
   if (view === 'spectrometer') spectrometerDiagOpen.value = !spectrometerDiagOpen.value
-  else energymeterDiagOpen.value = !energymeterDiagOpen.value
-  if ((view === 'spectrometer' ? spectrometerDiagOpen.value : energymeterDiagOpen.value)) {
-    const targetId = view === 'spectrometer' ? 'spectrometer-diagnostic' : 'energymeter-diagnostic'
+  else if (view === 'energymeter') energymeterDiagOpen.value = !energymeterDiagOpen.value
+  else displacementDiagOpen.value = !displacementDiagOpen.value
+  const isOpen = view === 'spectrometer' ? spectrometerDiagOpen.value : view === 'energymeter' ? energymeterDiagOpen.value : displacementDiagOpen.value
+  if (isOpen) {
+    const targetId = view === 'spectrometer' ? 'spectrometer-diagnostic' : view === 'energymeter' ? 'energymeter-diagnostic' : 'displacement-diagnostic'
     void nextTick(() => {
       document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
     })
@@ -122,20 +129,22 @@ function toggleDeviceDiagnostic(view: 'spectrometer' | 'energymeter') {
 }
 
 // 原生 details 折叠被直接点击时同步状态，保证页头按钮 aria-expanded 与诊断区一致
-function syncDeviceDiagnosticToggle(view: 'spectrometer' | 'energymeter', event: Event) {
+function syncDeviceDiagnosticToggle(view: 'spectrometer' | 'energymeter' | 'displacement', event: Event) {
   const details = event.currentTarget as HTMLDetailsElement
   if (view === 'spectrometer') spectrometerDiagOpen.value = details.open
-  else energymeterDiagOpen.value = details.open
+  else if (view === 'energymeter') energymeterDiagOpen.value = details.open
+  else displacementDiagOpen.value = details.open
 }
 
 const stageDiagnostic = computed(() => runtime.report?.experiment?.stage ?? null)
 const spectrometerDiagnostic = computed(() => runtime.report?.experiment?.spectrometer ?? null)
 const energymeterDiagnostic = computed(() => runtime.report?.experiment?.energymeter ?? null)
+const displacementDiagnostic = computed(() => runtime.report?.experiment?.displacement ?? null)
 // 设备胶囊连接面板：点击胶囊就地打开锚定面板（不切路由、不丢读数/参数）。
-const connectionPopupDevice = ref<'stage' | 'spectrometer' | 'energymeter' | null>(null)
+const connectionPopupDevice = ref<'stage' | 'spectrometer' | 'energymeter' | 'displacement' | null>(null)
 const connectionTriggerEl = ref<HTMLElement | null>(null)
 function openConnectionPopup(device: ExperimentView, trigger: EventTarget | null) {
-  if (device !== 'stage' && device !== 'spectrometer' && device !== 'energymeter') return
+  if (device !== 'stage' && device !== 'spectrometer' && device !== 'energymeter' && device !== 'displacement') return
   const el = trigger instanceof HTMLElement ? trigger : null
   if (connectionPopupDevice.value === device && connectionTriggerEl.value === el) { closeConnectionPopup(); return }
   connectionTriggerEl.value = el
@@ -147,7 +156,7 @@ function closeConnectionPopup(restore = true) {
   connectionTriggerEl.value = null
   if (restore) trigger?.focus({ preventScroll: true })
 }
-function goStandaloneFromPopup(device: 'stage' | 'spectrometer' | 'energymeter', settings = false) {
+function goStandaloneFromPopup(device: 'stage' | 'spectrometer' | 'energymeter' | 'displacement', settings = false) {
   closeConnectionPopup(false)
   if (device !== 'stage') {
     if (settings) openDeviceDiagnostic(device)
@@ -229,12 +238,13 @@ const readyCount = computed(() => {
   if (stageDiagnostic.value?.state === 'ok') count++
   if (spectrometerDiagnostic.value?.state === 'ok') count++
   if (energymeterDiagnostic.value?.state === 'ok') count++
+  if (displacementDiagnostic.value?.state === 'ok') count++
   return count
 })
-const pendingCount = computed(() => 3 - readyCount.value)
+const pendingCount = computed(() => 4 - readyCount.value)
 const coverSubtitle = computed(() => {
   if (runtime.checking) return '正在检测实验硬件连接状态…'
-  if (readyCount.value === 3) return '3 / 3 台设备已就绪'
+  if (readyCount.value === 4) return '4 / 4 台设备已就绪'
   return readyCount.value + ' 台就绪 · ' + pendingCount.value + ' 台待检查/修复'
 })
 
@@ -297,6 +307,28 @@ const energymeterCardSummary = computed(() => {
 })
 const energymeterCardAction = computed(() => '进入控制 →')
 
+const displacementCardState = computed(() => {
+  const d = displacementDiagnostic.value
+  if (!d) return 'error'
+  return d.state === 'ok' ? 'ok' : d.state
+})
+const displacementCardClass = computed(() => displacementCardState.value === 'ok' ? 'is-ok' : displacementCardState.value === 'warning' ? 'is-warning' : 'is-error')
+const displacementCardLabel = computed(() => {
+  const d = displacementDiagnostic.value
+  if (d?.state === 'ok') return '已就绪'
+  if (d?.state === 'warning') return '待连接'
+  return '连接异常'
+})
+const displacementCardSummary = computed(() => {
+  if (displacementState.running) {
+    const ch1 = formatDistance(displacementState.ch1.distance_mm)
+    const hasCh2 = displacementState.ch2.distance_mm != null
+    return 'CH1 ' + ch1 + ' mm' + (hasCh2 ? ' · CH2 ' + formatDistance(displacementState.ch2.distance_mm) + ' mm' : '')
+  }
+  return displacementDiagnostic.value?.summary ?? '尚未取得检测结果'
+})
+const displacementCardAction = computed(() => '进入控制 →')
+
 // 独立页只展示本设备相关错误，避免把位移平台等其它设备的错误误带到单设备页
 const devicePageError = ref('')
 const devicePageNotice = ref('')
@@ -354,6 +386,7 @@ const deviceCapsules = computed<DeviceCapsule[]>(() => [
   { view: 'stage', label: '位移平台', icon: 'experiment', cls: capsuleClass(stageDiagnostic.value), title: capsuleTitle(stageDiagnostic.value, '位移平台'), stateText: stageCardLabel.value },
   { view: 'spectrometer', label: '光谱仪', icon: 'spectrum-browser', cls: capsuleClass(spectrometerDiagnostic.value), title: capsuleTitle(spectrometerDiagnostic.value, '光谱仪'), stateText: spectrometerCardLabel.value },
   { view: 'energymeter', label: '能量计', icon: 'scan', cls: capsuleClass(energymeterDiagnostic.value), title: capsuleTitle(energymeterDiagnostic.value, '能量计'), stateText: energymeterCardLabel.value },
+  { view: 'displacement', label: '位移传感器', icon: 'displacement', cls: capsuleClass(displacementDiagnostic.value), title: capsuleTitle(displacementDiagnostic.value, '位移传感器'), stateText: displacementCardLabel.value },
 ])
 
 // ---- 工作台按设备置灰：仅真正不可用（断开 / 驱动错误 / 被占用）才淡化并阻断提交 ----
@@ -370,6 +403,8 @@ const energymeterUnavailable = computed(() => {
   const deviceState = energymeterDiagnostic.value?.state
   return deviceState === 'error' || deviceState === 'warning'
 })
+// 位移传感器 warning（如未接真实串口）不阻塞联合采集，用户可直接切 Mock 或选 COM 口
+const displacementUnavailable = computed(() => displacementDiagnostic.value?.state === 'error')
 
 interface WorkbenchDeviceIssue { view: ExperimentView; label: string; cls: string; reason: string }
 // 顶部集中诊断：受影响设备 + 现有诊断中的具体原因。
@@ -392,6 +427,14 @@ const workbenchDeviceIssues = computed<WorkbenchDeviceIssue[]>(() => {
       label: '能量计',
       cls: energymeterDiagnostic.value?.state === 'warning' ? 'is-warning' : 'is-error',
       reason: energymeterDiagnostic.value?.summary || '能量计不可用',
+    })
+  }
+  if (displacementUnavailable.value) {
+    issues.push({
+      view: 'displacement',
+      label: '位移传感器',
+      cls: 'is-error',
+      reason: displacementDiagnostic.value?.summary || '位移传感器不可用',
     })
   }
   return issues
@@ -424,10 +467,13 @@ watch([
   () => specState.connected,
   () => energyState.connected,
   () => state.streamConnected,
-], ([specOk, energyOk, stageOk]) => {
+  () => displacementState.connected,
+  () => displacementState.running,
+], ([specOk, energyOk, stageOk, displacementOk, displacementRunning]) => {
   if (specOk) dismissedMasks.delete('spectrometer')
   if (energyOk) dismissedMasks.delete('energymeter')
   if (stageOk) dismissedMasks.delete('stage')
+  if (displacementOk || displacementRunning) dismissedMasks.delete('displacement')
 })
 
 // ---- 单设备详情视图的分层文案 ----
@@ -464,6 +510,12 @@ const energymeterDetailGuidance = computed(() => detailGuidance(energymeterDiagn
 const energymeterEvidence = computed(() => parseEvidence(energymeterDiagnostic.value?.evidence))
 const energymeterArch = computed(() => archLabel(energymeterDiagnostic.value))
 
+const displacementDetailClass = computed(() => detailState(displacementDiagnostic.value, 'is-warning'))
+const displacementDetailSummary = computed(() => detailSummary(displacementDiagnostic.value, '尚未取得位移传感器检测结果，请点击「重新检测」获取只读证据。'))
+const displacementDetailGuidance = computed(() => detailGuidance(displacementDiagnostic.value))
+const displacementEvidence = computed(() => parseEvidence(displacementDiagnostic.value?.evidence))
+const displacementArch = computed(() => archLabel(displacementDiagnostic.value))
+
 async function runAction(notice: string | undefined, fn: () => Promise<unknown>) {
   if (state.busy) return
   state.busy = true
@@ -488,6 +540,14 @@ function openSavedSpectrumBrowser() { spectrumBrowserSource.value = 'manual'; pa
 function clearStageDll() { state.dllPath = ''; void runAction('参数已设置', () => saveStageParams()) }
 function clearSpectrometerDll() { state.spectrometerDllPath = ''; void runDeviceAction('光谱仪 DLL 配置已保存', () => saveSpectrometerConfig()) }
 function clearEnergymeterDll() { state.energymeterDllPath = ''; void runDeviceAction('能量计 DLL 配置已保存', () => saveEnergymeterConfig()) }
+async function onSaveDisplacementPort() {
+  await runDeviceAction('位移传感器串口配置已保存', () => saveDisplacementConfig({ port: displacementDraft.port }))
+  void recheckRuntime()
+}
+function clearDisplacementPort() {
+  displacementDraft.port = ''
+  void onSaveDisplacementPort()
+}
 
 function backToHub() { activeView.value = 'hub' }
 // 可发现的恢复默认布局动作：左右与上下比例一起还原并写回
@@ -651,10 +711,10 @@ onMounted(() => {
 
 <template>
   <div class="experiment-page" :class="{ 'exposure-warning-active': exposureWarning }">
-    <p v-if="state.error && activeView !== 'spectrometer' && activeView !== 'energymeter' && state.error !== stageBoundsError?.message" class="error-text" role="alert">{{ state.error }}</p>
-    <p v-if="state.notice && activeView !== 'spectrometer' && activeView !== 'energymeter'" class="hint" role="status">{{ state.notice }}</p>
-    <p v-if="(activeView === 'spectrometer' || activeView === 'energymeter') && devicePageError" class="error-text" role="alert">{{ devicePageError }}</p>
-    <p v-if="(activeView === 'spectrometer' || activeView === 'energymeter') && devicePageNotice" class="hint" role="status">{{ devicePageNotice }}</p>
+    <p v-if="state.error && activeView !== 'spectrometer' && activeView !== 'energymeter' && activeView !== 'displacement' && state.error !== stageBoundsError?.message" class="error-text" role="alert">{{ state.error }}</p>
+    <p v-if="state.notice && activeView !== 'spectrometer' && activeView !== 'energymeter' && activeView !== 'displacement'" class="hint" role="status">{{ state.notice }}</p>
+    <p v-if="(activeView === 'spectrometer' || activeView === 'energymeter' || activeView === 'displacement') && devicePageError" class="error-text" role="alert">{{ devicePageError }}</p>
+    <p v-if="(activeView === 'spectrometer' || activeView === 'energymeter' || activeView === 'displacement') && devicePageNotice" class="hint" role="status">{{ devicePageNotice }}</p>
 
     <!-- 封面总览页 -->
     <section v-if="activeView === 'hub'" class="panel experiment-cover" aria-label="实验硬件总览">
@@ -708,6 +768,16 @@ onMounted(() => {
           </span>
           <ExperimentDeviceArt class="module-art" kind="energymeter" />
         </button>
+        <button type="button" class="module-card" :class="displacementCardClass" :aria-label="'位移传感器：' + displacementCardLabel" @click="openDeviceControl('displacement')">
+          <span class="module-card-main">
+            <span class="module-card-head"><span class="module-dot" /><strong>位移传感器</strong></span>
+            <span class="module-sub">松下 HG-C1100 · USB DAQ-280G</span>
+            <span class="module-state" :class="{ 'is-bad': displacementCardState === 'error' }">{{ displacementCardLabel }}</span>
+            <span class="module-summary">{{ displacementCardSummary }}</span>
+            <span class="module-action" :class="{ 'is-error': displacementCardState === 'error' }">{{ displacementCardAction }}</span>
+          </span>
+          <ExperimentDeviceArt class="module-art" kind="displacement" />
+        </button>
       </div>
     </section>
 
@@ -755,7 +825,7 @@ onMounted(() => {
           v-if="connectionPopupDevice"
           :device="connectionPopupDevice"
           :trigger="connectionTriggerEl"
-          :diagnostic="connectionPopupDevice === 'stage' ? stageDiagnostic : connectionPopupDevice === 'spectrometer' ? spectrometerDiagnostic : energymeterDiagnostic"
+          :diagnostic="connectionPopupDevice === 'stage' ? stageDiagnostic : connectionPopupDevice === 'spectrometer' ? spectrometerDiagnostic : connectionPopupDevice === 'energymeter' ? energymeterDiagnostic : displacementDiagnostic"
           @close="closeConnectionPopup"
           @go-standalone="goStandaloneFromPopup"
           @open-settings="goStandaloneFromPopup($event, true)"
@@ -798,7 +868,7 @@ onMounted(() => {
         <div
           :ref="(el) => resize.bindColContainer(el as HTMLElement | null)"
           class="workbench-grid"
-          :style="{ '--wb-left-pct': 'calc((100% - 12px) * ' + resize.leftRatio.value + ')', '--wb-stage-pct': 'calc((100% - 12px) * ' + resize.stageRatio.value + ')' }"
+          :style="{ '--wb-left-pct': 'calc((100% - 12px) * ' + resize.leftRatio.value + ')', '--wb-stage-pct': 'calc((100% - 12px) * ' + resize.stageRatio.value + ')', '--wb-right-stage-pct': 'calc((100% - 12px) * ' + resize.rightStageRatio.value + ')' }"
         >
           <div
             :ref="(el) => resize.bindRowContainer(el as HTMLElement | null)"
@@ -871,7 +941,10 @@ onMounted(() => {
             @dblclick="resize.resetCol"
             @keydown="resize.onColKeydown"
           ></div>
-          <div class="workbench-right">
+          <div
+            :ref="(el) => resize.bindRightRowContainer(el as HTMLElement | null)"
+            class="workbench-right"
+          >
             <div class="workbench-module-card workbench-stage-card">
               <div v-if="stageNeedsAttention && !stageUnavailable" class="workbench-alert" :class="stageBannerClass" role="alert">
                 <span>{{ stageDiagnostic?.summary ?? '尚未取得位移平台检测结果' }}</span>
@@ -887,6 +960,38 @@ onMounted(() => {
                   <span>{{ stageDiagnostic?.summary || '连接异常' }}</span>
                   <div class="workbench-unavailable-actions">
                     <button type="button" class="btn sm" @click="openConnectionPopup('stage', $event.currentTarget)">去修复</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div
+              class="wb-splitter is-row"
+              role="separator"
+              aria-orientation="horizontal"
+              tabindex="0"
+              title="上下拖动调整位移平台与位移传感器高度，双击恢复默认"
+              :class="{ 'is-active': resize.rightRowDragging.value }"
+              @pointerdown="resize.startRightRowResize($event, resize.rightRowContainerEl.value)"
+              @dblclick="resize.resetRightRow"
+              @keydown="resize.onRightRowKeydown"
+            ></div>
+            <div class="workbench-module-card workbench-displacement-card">
+              <div class="workbench-device-content" :class="{ 'is-unavailable': displacementUnavailable && !dismissedMasks.has('displacement') }" :inert="displacementUnavailable && !dismissedMasks.has('displacement') ? true : undefined">
+                <ExperimentDisplacementPanel
+                  :diagnostic="displacementDiagnostic"
+                  :checking="runtime.checking"
+                  :compact-workbench="true"
+                  @repair="openDeviceDiagnostic('displacement')"
+                  @recheck="recheckRuntime"
+                />
+              </div>
+              <div v-if="displacementUnavailable && !dismissedMasks.has('displacement')" class="workbench-unavailable-overlay is-error" role="status">
+                <div class="workbench-unavailable-card">
+                  <button type="button" class="workbench-unavailable-close" aria-label="关闭位移传感器不可用遮罩，离线查看界面" @click="dismissOverlay('displacement')">×</button>
+                  <strong>位移传感器不可用</strong>
+                  <span>{{ displacementDiagnostic?.summary || '连接异常' }}</span>
+                  <div class="workbench-unavailable-actions">
+                    <button type="button" class="btn sm" @click="openConnectionPopup('displacement', $event.currentTarget)">去修复</button>
                   </div>
                 </div>
               </div>
@@ -1169,6 +1274,84 @@ onMounted(() => {
       </div>
     </template>
 
+    <!-- 位移传感器详情与控制：面板负责连接/参数/实时读数，诊断与配置折叠在主操作区之后 -->
+    <template v-else-if="activeView === 'displacement'">
+      <div class="detail-shell is-device">
+        <div class="detail-topbar">
+          <button type="button" class="btn sm" @click="backToHub"><AppIcon name="arrow" :size="14" />返回总览</button>
+          <h2>位移传感器控制</h2>
+          <div class="detail-topbar-actions">
+            <button type="button" class="btn sm" :aria-expanded="displacementDiagOpen" :aria-controls="'displacement-diagnostic'" @click="toggleDeviceDiagnostic('displacement')"><AppIcon name="settings" :size="14" />连接与诊断</button>
+            <button type="button" class="btn sm primary" @click="openModule('workbench')"><AppIcon name="experiment" :size="14" />联合工作台</button>
+          </div>
+        </div>
+
+        <ExperimentDisplacementPanel
+          standalone
+          :diagnostic="displacementDiagnostic"
+          :checking="runtime.checking"
+          @repair="openDeviceDiagnostic('displacement')"
+          @recheck="recheckRuntime"
+        />
+
+        <details id="displacement-diagnostic" class="device-diagnostic-fold" :open="displacementDiagOpen" @toggle="syncDeviceDiagnosticToggle('displacement', $event)">
+          <div class="repair-fold-title"><AppIcon name="settings" :size="14" />连接与诊断</div>
+          <section class="panel repair-panel" :class="displacementDetailClass" role="alert">
+          <header class="repair-head">
+            <div class="repair-head-main">
+              <span class="repair-dot" aria-hidden="true"></span>
+              <h3>连接状态与诊断详情</h3>
+              <span v-if="displacementArch" class="repair-arch">{{ displacementArch }}</span>
+            </div>
+            <span v-if="runtime.checking" class="hint">检测中…</span>
+          </header>
+
+          <p class="repair-summary">{{ displacementDetailSummary }}</p>
+
+          <div v-if="displacementDetailGuidance" class="repair-guidance">
+            <span class="repair-guidance-label">排查建议</span>
+            <p>{{ displacementDetailGuidance }}</p>
+          </div>
+
+          <div v-if="displacementDiagnostic?.last_error" class="repair-meta">
+            <span class="meta-key">最近错误</span>
+            <span class="meta-value is-error">{{ displacementDiagnostic.last_error }}</span>
+          </div>
+
+          <div v-if="displacementDiagnostic?.devices?.length" class="device-list">
+            <article v-for="(device, i) in displacementDiagnostic.devices" :key="i" class="device-item">
+              <strong>{{ (device as any).device || '未知端口' }}</strong>
+              <span>{{ (device as any).description || (device as any).status_label || '—' }}</span>
+            </article>
+          </div>
+
+          <div v-if="displacementEvidence.length" class="evidence-box">
+            <h4>诊断依据</h4>
+            <ul>
+              <li v-for="(line, i) in displacementEvidence" :key="i">
+                <span v-if="line.label" class="evidence-key">{{ line.label }}</span>
+                <span class="evidence-values">
+                  <span v-for="(value, j) in line.values" :key="j" :class="{ mono: line.isPath }">{{ value }}</span>
+                </span>
+              </li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="panel repair-config-panel">
+          <h3>默认串口配置（USB DAQ-280G）</h3>
+          <p class="hint">留空自动检测 COM 端口；选择后保存并立即重新检测。</p>
+          <input v-model="displacementDraft.port" class="repair-path-input" type="text" placeholder="留空自动检测 COM 端口" aria-label="位移传感器默认串口" />
+          <div class="repair-config-actions">
+            <button type="button" class="btn primary" :disabled="state.busy" @click="onSaveDisplacementPort">保存并检测</button>
+            <button type="button" class="btn" :disabled="state.busy" @click="clearDisplacementPort">清空</button>
+            <button type="button" class="btn" :disabled="runtime.checking" @click="recheckRuntime"><AppIcon name="refresh" :size="14" />重新检测</button>
+          </div>
+        </section>
+        </details>
+      </div>
+    </template>
+
     <!-- 积分时间超量程预警：整实验模块模糊，居中清晰对话框；确认后解除相同设备与同一参数的重复提示 -->
     <dialog
       v-if="exposureWarning && !exposureRunning"
@@ -1376,6 +1559,8 @@ onMounted(() => {
 .workbench-shell.is-stacked .workbench-spec-card { min-height: 340px }
 .workbench-shell.is-stacked .workbench-energy-card { min-height: 240px }
 .workbench-shell.is-stacked .workbench-stage-card { min-height: 320px }
+.workbench-shell.is-stacked .workbench-right { display: flex; flex-direction: column; gap: 12px; min-height: 0 }
+.workbench-shell.is-stacked .workbench-displacement-card { min-height: 240px }
 .workbench-module-card { position: relative; display: flex; flex-direction: column; min-height: 0; overflow: hidden; background: var(--panel); border: 1px solid color-mix(in srgb, var(--border) 88%, transparent); border-radius: 14px; padding: 16px 18px; box-shadow: 0 1px 4px color-mix(in srgb, var(--text) 4%, transparent) }
 /* 父卡 10–12px 内边距与细边框；.workbench-device-content 是唯一内容滚动容器 */
 .workbench-module-card { border-radius: 12px; padding: 12px }
@@ -1384,8 +1569,10 @@ onMounted(() => {
 .workbench-stage-card { border-top: 2px solid color-mix(in srgb, var(--good) 40%, transparent) }
 .workbench-energy-card { border-top: 2px solid color-mix(in srgb, var(--runtime-warning) 40%, transparent) }
 .workbench-left { display: grid; grid-template-rows: minmax(260px, var(--wb-stage-pct)) 12px minmax(180px, 1fr); min-width: 0; min-height: 0 }
-.workbench-right { display: flex; flex-direction: column; min-width: 0; min-height: 0 }
+.workbench-right { display: grid; grid-template-rows: minmax(220px, var(--wb-right-stage-pct)) 12px minmax(180px, 1fr); min-width: 0; min-height: 0 }
 .workbench-spec-card, .workbench-stage-card { flex: 1 1 auto; min-height: 0 }
+.workbench-displacement-card { border-top: 2px solid color-mix(in srgb, #0d8ea8 48%, transparent) }
+:global(:root[data-theme=dark] .workbench-displacement-card) { border-top-color: #5fd4e8 }
 .wb-splitter { position: relative; display: grid; place-items: center; touch-action: none; outline: none }
 .wb-splitter::before { content: ""; display: block; border-radius: 999px; background: color-mix(in srgb, var(--border) 90%, var(--text) 22%); transition: background .15s ease, box-shadow .15s ease }
 .wb-splitter.is-col { cursor: col-resize }

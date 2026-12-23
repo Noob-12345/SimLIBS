@@ -7,23 +7,24 @@ import { specState, specRunBlockedForStart, refreshSpecStatus, disconnectSpec } 
 import { andorState, andorRunBlockedForStart, refreshAndorStatus, andorDisconnect } from '../lib/experimentAndor'
 import { spectrometerDevices as devices, selectedDevice, selectedDriver, probeSpectrometers, selectSpectrometer, spectrometerSelectionMatchesSession } from '../lib/spectrometerDevices'
 import { energyState as energy, refreshEnergyStatus, stopEnergyMonitor } from '../lib/experimentEnergy'
+import { displacementState as displacement, refreshDisplacementPorts, refreshDisplacementStatus, startDisplacement, stopDisplacement } from '../lib/experimentDisplacement'
 import { recheckRuntime, runtime, service, safeRuntimeText, type ExperimentDeviceDiagnostic, type EnergyMeterDeviceInfo } from '../lib/backend'
 
-type DeviceKey = 'stage' | 'spectrometer' | 'energymeter'
+type DeviceKey = 'stage' | 'spectrometer' | 'energymeter' | 'displacement'
 const props = defineProps<{ device: DeviceKey; trigger: HTMLElement | null; diagnostic: ExperimentDeviceDiagnostic | null }>()
 const emit = defineEmits<{ close: [restore?: boolean]; 'go-standalone': [device: DeviceKey]; 'open-settings': [device: DeviceKey] }>()
 const panel = ref<HTMLElement>()
-const title = computed(() => ({ stage: '位移平台', spectrometer: '光谱仪', energymeter: '能量计' })[props.device])
+const title = computed(() => ({ stage: '位移平台', spectrometer: '光谱仪', energymeter: '能量计', displacement: '位移传感器' })[props.device])
 const meter = computed(() => props.diagnostic?.devices?.[0] as EnergyMeterDeviceInfo | undefined)
 const spec = computed(() => selectedDriver.value === 'andor' ? andorState : specState)
 const matches = computed(() => Boolean(spec.value.serialNumber) && spectrometerSelectionMatchesSession())
-const connected = computed(() => props.device === 'stage' ? stage.initialized : props.device === 'spectrometer' ? spec.value.connected : energy.connected)
-const probing = computed(() => props.device === 'spectrometer' ? devices.probing : runtime.checking)
+const connected = computed(() => props.device === 'stage' ? stage.initialized : props.device === 'spectrometer' ? spec.value.connected : props.device === 'displacement' ? (displacement.connected || displacement.running) : energy.connected)
+const probing = computed(() => props.device === 'spectrometer' ? devices.probing : props.device === 'displacement' ? displacement.portsLoading : runtime.checking)
 const pending = ref(false)
 const failure = ref('')
 const message = computed(() => {
   const diagnostic = props.diagnostic
-  const detail = props.device === 'stage' ? stage.error : props.device === 'energymeter' ? energy.error || energy.lastError
+  const detail = props.device === 'stage' ? stage.error : props.device === 'energymeter' ? energy.error || energy.lastError : props.device === 'displacement' ? displacement.lastError || displacement.error
     : devices.error || spec.value.error || spec.value.lastError || devices.errors[selectedDriver.value]
   return safeRuntimeText(failure.value || detail || (!connected.value && !probing.value && diagnostic?.state !== 'ok' && !(props.device === 'spectrometer' && selectedDriver.value === 'andor') ? diagnostic?.last_error || diagnostic?.summary : '') || '').slice(0, 128)
 })
@@ -88,13 +89,15 @@ const blocked = computed(() => {
   } else if (props.device === 'spectrometer') {
     if (devices.switching || specState.busy || andorState.busy) return '光谱仪操作中'
     if (specRunBlockedForStart() || andorRunBlockedForStart() || [specState, andorState].some(s => s.acquiring || !['idle', 'error'].includes(s.phase))) return '请等待光谱采集结束'
+  } else if (props.device === 'displacement') {
+    if (displacement.busy || displacement.portsLoading) return '位移传感器操作中'
   } else {
     if (energy.busy) return '能量计操作中'
     if (energy.monitoring) return '请先停止监控'
   }
   return ''
 })
-const queryBusy = computed(() => pending.value || service.busy || (props.device === 'stage' ? stage.busy : props.device === 'energymeter' ? energy.busy : devices.switching || spec.value.busy))
+const queryBusy = computed(() => pending.value || service.busy || (props.device === 'stage' ? stage.busy : props.device === 'energymeter' ? energy.busy : props.device === 'displacement' ? displacement.busy : devices.switching || spec.value.busy))
 async function run(action: () => Promise<unknown>, query = false) {
   if (query ? queryBusy.value : blocked.value) return
   const device = props.device
@@ -116,10 +119,12 @@ async function stageAction(action: () => Promise<void>) {
 function queryStatus() {
   if (props.device === 'stage') return run(() => stageAction(refreshExperimentStatus), true)
   if (props.device === 'energymeter') return run(refreshEnergyStatus, true)
+  if (props.device === 'displacement') return run(refreshDisplacementStatus, true)
   return run(selectedDriver.value === 'andor' ? refreshAndorStatus : refreshSpecStatus, true)
 }
 function recheck() {
   if (props.device === 'spectrometer') return run(probeSpectrometers)
+  if (props.device === 'displacement') return run(async () => { await refreshDisplacementPorts(); await recheckRuntime() })
   return run(async () => {
     await recheckRuntime()
     if (!runtime.report) throw new Error(runtime.note || service.error || '未取得检测结果')
@@ -128,11 +133,13 @@ function recheck() {
 function connectDevice(id?: string) {
   if (props.device === 'stage') return run(() => stageAction(initStage))
   if (props.device === 'spectrometer' && id && devices.devices.some(d => d.id === id && d.available)) return run(() => selectSpectrometer(id))
+  if (props.device === 'displacement') return run(() => startDisplacement(id ? { port: id } : undefined))
 }
 function release() {
   if (!connected.value) return
   if (props.device === 'stage') return run(() => stageAction(exitStage))
   if (props.device === 'energymeter') return run(stopEnergyMonitor)
+  if (props.device === 'displacement') return run(stopDisplacement)
   return run(selectedDriver.value === 'andor' ? andorDisconnect : disconnectSpec)
 }
 </script>
@@ -168,6 +175,24 @@ function release() {
           </button>
         </div>
       </template>
+      <template v-else-if="device === 'displacement'">
+        <dl class="dc-meta">
+          <dt>型号</dt><dd>松下 HG-C1100 · DAQ-280G</dd>
+          <dt>端口</dt><dd>{{ displacement.port || '自动检测' }}</dd>
+          <dt>模式</dt><dd>{{ displacement.mock ? '模拟' : '真实串口' }}</dd>
+        </dl>
+        <span class="dc-match" :class="{ 'is-match': displacement.connected || displacement.running }">{{ displacement.connected || displacement.running ? '已连接' : '未连接' }}</span>
+        <div v-if="!displacement.portsLoading && !displacement.ports.length" class="dc-probe">未检测到串口</div>
+        <div v-else class="dc-choices" role="group" aria-label="选择并连接位移传感器">
+          <button v-for="p in displacement.ports" :key="p.port" type="button" :aria-pressed="displacement.port === p.port"
+            :class="{ 'is-selected': displacement.port === p.port }" :disabled="!!blocked"
+            :title="p.recommended ? '推荐端口' : '选择并连接'" @click="connectDevice(p.port)">
+            <span class="choice-model">{{ p.device || p.port }}</span>
+            <span class="choice-serial">{{ p.description || '—' }}</span>
+            <span class="choice-driver">{{ p.recommended ? '推荐' : (p.available === false ? '不可用' : '可连接') }}</span>
+          </button>
+        </div>
+      </template>
       <dl v-else class="dc-meta">
         <dt>型号</dt><dd>{{ energy.modelName || meter?.model_name || '—' }}</dd>
         <dt>序列号</dt><dd>{{ energy.serialNumber || meter?.serial_number || '—' }}</dd>
@@ -178,10 +203,10 @@ function release() {
       <div class="dc-actions">
         <button type="button" class="btn sm ghost" :disabled="!!blocked" @click="recheck">{{ device === 'spectrometer' ? '检测设备' : '重新检测' }}</button>
         <button type="button" class="btn sm ghost" :disabled="queryBusy" @click="queryStatus">查询状态</button>
-        <button v-if="device !== 'energymeter'" type="button" class="btn sm" :disabled="!!blocked || (device === 'spectrometer' && !selectedDevice?.available)" @click="connectDevice(selectedDevice?.id)">
-          {{ device === 'stage' ? connected ? '重新连接' : '初始化' : matches ? '重新连接' : '连接所选设备' }}
+        <button v-if="device !== 'energymeter'" type="button" class="btn sm" :disabled="!!blocked || (device === 'spectrometer' && !selectedDevice?.available)" @click="connectDevice(device === 'displacement' ? displacement.port : selectedDevice?.id)">
+          {{ device === 'stage' ? connected ? '重新连接' : '初始化' : device === 'displacement' ? '连接位移传感器' : matches ? '重新连接' : '连接所选设备' }}
         </button>
-        <button type="button" class="btn sm danger-soft" :disabled="!!blocked || !connected" @click="release">{{ device === 'stage' ? '断开并退出' : device === 'spectrometer' ? '释放设备' : '释放能量计' }}</button>
+        <button type="button" class="btn sm danger-soft" :disabled="!!blocked || !connected" @click="release">{{ device === 'stage' ? '断开并退出' : device === 'spectrometer' ? '释放设备' : device === 'displacement' ? '停止并释放' : '释放能量计' }}</button>
       </div>
       <div class="dc-actions">
         <button type="button" class="btn sm ghost dc-standalone" @click="emit('go-standalone', device)">在独立页打开 <AppIcon name="external-link" :size="13" /></button>

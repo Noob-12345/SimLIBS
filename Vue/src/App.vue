@@ -26,6 +26,7 @@ import { connectBackend, service } from './lib/backend'
 import { disposeExperimentStream } from './lib/experiment'
 import { disposeWatchStream } from './lib/experimentWatch'
 import { disposeEnergyStream } from './lib/experimentEnergy'
+import { disposeDisplacementStream } from './lib/experimentDisplacement'
 import { disposeSpecStream } from './lib/experimentSpectrometer'
 import { disposeCoordinatorStream } from './lib/experimentCoordinator'
 import { onboarding, maybeStartOnboardingOnFirstLaunch } from './lib/onboarding'
@@ -52,6 +53,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onZoomKeydown, true); 
 onUnmounted(() => { disposeExperimentStream() })
 onUnmounted(() => { disposeWatchStream() })
 onUnmounted(() => { disposeEnergyStream() })
+onUnmounted(() => { disposeDisplacementStream() })
 onUnmounted(() => { disposeSpecStream() })
 onUnmounted(() => { disposeCoordinatorStream() })
 const SIM_MODES: Page[] = ['single', 'batch', 'scan', 'advanced']

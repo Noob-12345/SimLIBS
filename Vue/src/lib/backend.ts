@@ -25,7 +25,7 @@ export interface ExperimentDeviceDiagnostic {
   dll_dir?: string | null
   dll_found?: boolean
   dll_path?: string | null
-  devices?: Array<SpectrometerDeviceInfo | EnergyMeterDeviceInfo>
+  devices?: Array<SpectrometerDeviceInfo | EnergyMeterDeviceInfo | DisplacementDeviceInfo>
   last_error?: string | null
   configured?: boolean
   user_exited?: boolean
@@ -86,6 +86,19 @@ export interface EnergyMeterPresets {
   trigger_max: number | null
 }
 
+export interface DisplacementDeviceInfo {
+  port?: string
+  device?: string
+  description?: string
+  hwid?: string
+  serial_number?: string
+  recommended?: boolean
+  active?: boolean
+  status_label?: string
+  available?: boolean
+  in_use_by_other?: boolean
+}
+
 export interface ExperimentDiagnostics {
   id: string
   name: string
@@ -93,6 +106,7 @@ export interface ExperimentDiagnostics {
   stage: ExperimentDeviceDiagnostic
   spectrometer: ExperimentDeviceDiagnostic
   energymeter?: ExperimentDeviceDiagnostic
+  displacement?: ExperimentDeviceDiagnostic
   summary: string
   guidance: string
 }
