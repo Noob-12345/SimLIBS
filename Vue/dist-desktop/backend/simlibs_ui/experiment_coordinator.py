@@ -676,7 +676,7 @@ class ExperimentCoordinator:
                                         n_avg = int(st.get('averages_target')
                                                     or st.get('averages') or 1)
                                     except Exception:
-                                        n_avg = int((spec_params or {}).get('averages') or 1)
+                                        n_avg = 1
                                     provider = self._make_sub_shot_provider(
                                         my_epoch, self._owned_spec_run_id)
                                     self._energy.set_sub_shot_provider(
@@ -1011,9 +1011,20 @@ class ExperimentCoordinator:
                                 self._broadcast()
                                 return
                             self._stop_spec_if_owned()
+                            if self._use_energy and self._energy is not None:
+                                try:
+                                    self._energy.sync_sub_shots(self._shot_meta())
+                                except Exception:
+                                    pass
                             self._safe_stop_energy()
                             with self._lock:
                                 if my_epoch == self._epoch and self._active:
+                                    if self._use_spec:
+                                        self._spec_frames_delta = max(
+                                            self._spec_frames_delta,
+                                            self._spec_frame_count() - self._base_spec)
+                                    if self._use_energy:
+                                        self._energy_shots_delta = self._energy_shots() - self._base_energy
                                     self._phase = 'completed'
                                     self._active = False
                                     self._ended_at = time.time()

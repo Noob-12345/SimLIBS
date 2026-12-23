@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-23T11:29:37.800Z",
+  "collectedAt": "2026-12-23T12:16:02.264Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -11,15 +11,15 @@
       "kind": "windows-x64-application",
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
-      "bytes": 5359616,
-      "sha256": "3476303f7abae31e7d99e19849101a16399c5cc82acbce059a528df223db5ad7"
+      "bytes": 5360128,
+      "sha256": "2ec6abd67dc6b80267a0f5e865600b83bba56b6b44b0454f237c9b8e156942c0"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6317162,
-      "sha256": "ba066dc8220340209d4c2f631582128a64517db375f42196b97035b6574c0642"
+      "bytes": 6317925,
+      "sha256": "5a1b4e42a4c03a465eb1cf32cea6dbbc0f614c0363cd29c73a7950aeb8909ca7"
     },
     {
       "kind": "python-backend-resource",
@@ -90,8 +90,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_coordinator.py",
-      "bytes": 50860,
-      "sha256": "3f12f8aa52bba79552eb94a6312d0f80b4e4a9b8994ae82227b3216a2403eb58"
+      "bytes": 51564,
+      "sha256": "37f7e983123d762bc034e2749e6678b7b535d45ec582ae0176bd64b6c1d7450e"
     },
     {
       "kind": "python-backend-resource",
@@ -114,8 +114,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_spectrometer.py",
-      "bytes": 101718,
-      "sha256": "4d4e5824b0a3c956baad7791f2c43de53b1cdd8c6ac21d6b1592b73d82fe0b87"
+      "bytes": 102442,
+      "sha256": "504e1be0d57a4b7b068e51a33b4e12768a50e19735e711a14cf0d719034b66ba"
     },
     {
       "kind": "python-backend-resource",
@@ -816,8 +816,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/spectrometer_bridge/SimLIBS.AvantesBridge.exe",
-      "bytes": 26112,
-      "sha256": "43323e5df17b360cfe4e9030fdc4686ac4f8552d8b0b5ea42568c4496d77f349"
+      "bytes": 27136,
+      "sha256": "8b8efa56534ef6493a6db33f71a667c7af383391f912917156f7fa6ab4892739"
     },
     {
       "kind": "python-backend-resource",

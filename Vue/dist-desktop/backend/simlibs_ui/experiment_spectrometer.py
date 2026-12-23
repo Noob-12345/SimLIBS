@@ -960,6 +960,8 @@ class MockSpectrometerClient:
             'user_friendly_name': 'AvaSpec-ULS2048CL-EVO-RS (Mock)',
             'num_pixels': self.num_pixels,
             'wavelengths': list(self.wavelengths),
+            'high_res_adc': True,
+            'high_res_adc_error': None,
         }
 
     def start_scan(self, integration_time_ms=1.05, averages=1, trigger_mode='software',
@@ -1074,6 +1076,8 @@ class SpectrometerManager:
         self.dark_captured_at = None
         self._dark_settings = None
         self._latest_frame = None
+        self.high_res_adc = None
+        self.high_res_adc_error = None
 
     # ---- 客户端 ----
 
@@ -1146,6 +1150,10 @@ class SpectrometerManager:
             self.num_pixels = int(data.get('num_pixels') or 0)
             self.wavelengths = list(data.get('wavelengths') or [])
             self.driver = str(getattr(client, 'dll_path', '') or '')
+            hr = data.get('high_res_adc')
+            self.high_res_adc = hr if isinstance(hr, bool) else None
+            hr_err = data.get('high_res_adc_error')
+            self.high_res_adc_error = hr_err if isinstance(hr_err, int) and not isinstance(hr_err, bool) else None
         self._broadcast()
         return self.status()
 
@@ -1609,7 +1617,8 @@ class SpectrometerManager:
                 self.peak_wavelength_nm = run.wavelengths[displayed.index(self.peak_intensity)]
             else:
                 self.peak_wavelength_nm = None
-            self.saturated = bool(max(raw) >= 65000.0)
+            sat_threshold = 16200.0 if self.high_res_adc is False else 65000.0
+            self.saturated = bool(max(raw) >= sat_threshold)
             run.last_acquired_at = time.time()
             self.last_acquired_at = run.last_acquired_at
             self._preview_frames.append({
@@ -1897,6 +1906,8 @@ class SpectrometerManager:
                 client = self._client
                 self._client = None
                 self.connected = False
+                self.high_res_adc = None
+                self.high_res_adc_error = None
             if client is not None:
                 try:
                     client.disconnect()
@@ -2061,6 +2072,8 @@ class SpectrometerManager:
                 'peak_intensity': self.peak_intensity,
                 'peak_wavelength_nm': self.peak_wavelength_nm,
                 'saturated': self.saturated,
+                'high_res_adc': self.high_res_adc,
+                'high_res_adc_error': self.high_res_adc_error,
                 'wavelengths': list(self.wavelengths),
                 'intensities': list(self.intensities),
                 'last_acquired_at': self.last_acquired_at,
