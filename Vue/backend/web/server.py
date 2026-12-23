@@ -14,6 +14,7 @@ import math
 import os
 import sys
 import threading
+import queue
 import hmac
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -280,6 +281,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(404, 'file not found', 'not_found')
             elif parts == ['api', 'experiment', 'stream']:
                 self._experiment_stream()
+            elif parts == ['api', 'experiment', 'events']:
+                self._experiment_events_stream()
             elif parts == ['api', 'experiment', 'watch', 'status']:
                 self._json(HOT_FOLDER_WATCHER.status())
             elif parts == ['api', 'experiment', 'watch', 'stream']:
@@ -870,6 +873,124 @@ class Handler(BaseHTTPRequestHandler):
                     return
         finally:
             STAGE_MANAGER.unsubscribe(q)
+
+    def _experiment_events_stream(self) -> None:
+        """GET /api/experiment/events：单连接多路复用 SSE。
+
+        把 7 个实验管理器（stage/spectrometer/andor/energymeter/displacement/
+        one-click/watch）的状态流合并到一条 HTTP/1.1 连接上，避免浏览器对
+        127.0.0.1:<port> 的 6 条并发 HTTP/1.1 连接上限被长流占满导致存活检查超时。
+        每个通道先订阅再发首帧快照，之后由独立 forwarder 线程把各管理器队列
+        转发到共享 out_q，主循环统一写出；断开时 finally 必 unsubscribe 并唤醒
+        forwarder，保证零泄漏订阅与线程。
+        """
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        channels = [
+            ('stage', STAGE_MANAGER, CLOSE_SENTINEL, lambda item: item),
+            ('spectrometer', SPECTROMETER_MANAGER, SPECTROMETER_CLOSE_SENTINEL,
+             lambda item: {'type': 'status', 'status': item}),
+            ('andor', ANDOR_MANAGER, SPECTROMETER_CLOSE_SENTINEL,
+             lambda item: {'type': 'status', 'status': item}),
+            ('energymeter', ENERGYMETER_MANAGER, ENERGYMETER_CLOSE_SENTINEL,
+             lambda item: {'type': 'status', 'status': item}),
+            ('displacement', DISPLACEMENT_MANAGER, DISPLACEMENT_CLOSE_SENTINEL,
+             lambda item: {'type': 'status', 'status': item}),
+            ('one-click', EXPERIMENT_COORDINATOR, COORDINATOR_CLOSE_SENTINEL,
+             lambda item: {'type': 'status', 'status': item}),
+            ('watch', HOT_FOLDER_WATCHER, WATCH_CLOSE_SENTINEL, lambda item: item),
+        ]
+        snapshots = [
+            STAGE_MANAGER.read_status(),
+            {'type': 'status', 'status': SPECTROMETER_MANAGER.status()},
+            {'type': 'status', 'status': ANDOR_MANAGER.status()},
+            {'type': 'status', 'status': ENERGYMETER_MANAGER.status()},
+            {'type': 'status', 'status': DISPLACEMENT_MANAGER.status()},
+            {'type': 'status', 'status': EXPERIMENT_COORDINATOR.status()},
+            {'type': 'status', 'status': HOT_FOLDER_WATCHER.status()},
+        ]
+
+        out_q = queue.Queue(maxsize=128)
+        stop_event = threading.Event()
+
+        def _drain_full(q):
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                pass
+
+        def _forward(channel_name, q, sentinel, wrap):
+            while not stop_event.is_set():
+                item = q.get(timeout=12)
+                if item is None:
+                    continue
+                if item is sentinel:
+                    if not stop_event.is_set():
+                        try:
+                            out_q.put_nowait(('_close', None))
+                        except queue.Full:
+                            _drain_full(out_q)
+                            try:
+                                out_q.put_nowait(('_close', None))
+                            except queue.Full:
+                                pass
+                    return
+                payload = (channel_name, wrap(item))
+                try:
+                    out_q.put_nowait(payload)
+                except queue.Full:
+                    _drain_full(out_q)
+                    try:
+                        out_q.put_nowait(payload)
+                    except queue.Full:
+                        pass
+
+        subs = []
+        for (channel_name, manager, sentinel, wrap) in channels:
+            q = manager.subscribe()
+            subs.append((manager, q, sentinel))
+        threads = [
+            threading.Thread(
+                target=_forward,
+                args=(channels[i][0], subs[i][1], subs[i][2], channels[i][3]),
+                daemon=True,
+            )
+            for i in range(len(channels))
+        ]
+        for t in threads:
+            t.start()
+
+        try:
+            for i, (channel_name, _manager, _sentinel, _wrap) in enumerate(channels):
+                if not self._write_sse({'channel': channel_name, 'event': snapshots[i]}):
+                    return
+            while not stop_event.is_set():
+                try:
+                    ch, payload = out_q.get(timeout=12)
+                except queue.Empty:
+                    if not self._write_sse(None):
+                        return
+                    continue
+                if ch == '_close':
+                    return
+                if not self._write_sse({'channel': ch, 'event': payload}):
+                    return
+        finally:
+            stop_event.set()
+            for (manager, q, sentinel) in subs:
+                try:
+                    manager.unsubscribe(q)
+                except Exception:
+                    pass
+                try:
+                    q.put(sentinel)
+                except Exception:
+                    pass
 
     def _watch_stream(self) -> None:
         """GET /api/experiment/watch/stream：SSE。连接即先推状态帧，后续推

@@ -2264,6 +2264,67 @@ class MatchingEdgeCaseTests(unittest.TestCase):
         labels = [p["spec_label"] for p in z.history]
         self.assertEqual(labels, [1, 2, 3])
 
+class RealHardwareLatencyToleranceTests(unittest.TestCase):
+    """真实硬件容差：1Hz/2Hz 激光 80ms USB/VISA 偏移应干净匹配；无关脉冲与
+    高重频 20Hz 仍必须被拒绝。"""
+
+    def _match(self, spacing, offset, n=5):
+        base = time.monotonic()
+        sub_shots = [(base + i * spacing, f"shot{i}", i + 1, 1) for i in range(n)]
+        energy_buffer = [(base + i * spacing + offset, float((i + 1) * 10.0),
+                         "2026-12-15T08:00:00") for i in range(n)]
+        energy = em.EnergyMeterManager()
+        energy._pending_sub_shots = list(sub_shots)
+        energy._deferred_buffer = list(energy_buffer)
+        energy._per_shot_matching = True
+        energy._averages_target = 1
+        energy._match_buffered_to_sub_shots({"spec_run_id": "test"})
+        return energy
+
+    def test_1hz_laser_80ms_offset_matches_cleanly(self):
+        energy = self._match(spacing=0.5, offset=0.08)
+        history = energy.status()["history"]
+        self.assertEqual(len(history), 5, "1Hz/80ms 偏移应全部匹配")
+        self.assertEqual(energy.status()["shot_count"], 5)
+        for p in history:
+            self.assertAlmostEqual(p["match_diff_s"], 0.08, places=6)
+
+    def test_2hz_laser_80ms_offset_matches_cleanly(self):
+        energy = self._match(spacing=1.0, offset=0.08)
+        history = energy.status()["history"]
+        self.assertEqual(len(history), 5, "2Hz/80ms 偏移应全部匹配")
+        for p in history:
+            self.assertAlmostEqual(p["match_diff_s"], 0.08, places=6)
+
+    def test_unrelated_pulse_half_second_away_is_rejected(self):
+        base = time.monotonic()
+        energy = em.EnergyMeterManager()
+        energy._pending_sub_shots = [(base, "shot0", 1, 1)]
+        energy._deferred_buffer = [(base + 0.5, 9.9, "2026-12-15T08:00:00")]
+        energy._per_shot_matching = True
+        energy._averages_target = 1
+        energy._match_buffered_to_sub_shots({"spec_run_id": "test"})
+        self.assertEqual(len(energy.status()["history"]), 0)
+        self.assertEqual(len(energy._deferred_buffer), 1, "无关脉冲必须留在缓冲区")
+
+    def test_20hz_high_rep_rate_still_rejects_30ms_offset(self):
+        # 20Hz：半间距 25ms。把能量读数放在首个子发之前 30ms（早到），
+        # 与其自身 diff=0.03 >= half_spacing=0.025，且与下一个子发 0.08s，
+        # 不得匹配任何子发。注意：20Hz 下能量若晚到 30ms 会天然更靠近下一个
+        # 子发（0.02s），这是高重频固有的相邻歧义，本用例用早到场景验证拒绝。
+        base = time.monotonic()
+        energy = em.EnergyMeterManager()
+        energy._pending_sub_shots = [
+            (base, "shot0", 1, 1),
+            (base + 0.05, "shot1", 2, 1),
+        ]
+        energy._deferred_buffer = [(base - 0.03, 9.9, "2026-12-15T08:00:00")]
+        energy._per_shot_matching = True
+        energy._averages_target = 1
+        energy._match_buffered_to_sub_shots({"spec_run_id": "test"})
+        self.assertEqual(len(energy.status()["history"]), 0, "20Hz 半间距 25ms，30ms 偏移不得匹配")
+        self.assertEqual(len(energy._deferred_buffer), 1, "未匹配读数必须留在缓冲区")
+
 
 if __name__ == '__main__':
     unittest.main()
