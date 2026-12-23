@@ -10,6 +10,7 @@
    DUAL_CONT_RATES,
    FILTER_SAMPLES,
    SMOOTH_WINDOWS,
+  TIME_WINDOWS,
    ensureDisplacementConnected,
    refreshDisplacementPorts,
    startDisplacement,
@@ -114,10 +115,24 @@
 
  const smoothOptions = SMOOTH_WINDOWS.map(w => ({ label: w === 1 ? '1 (关)' : String(w), value: w }))
 
+function timeWindowLabel(s: number): string {
+  if (s >= 60 && s % 60 === 0) return (s / 60) + ' 分钟'
+  return s + ' 秒'
+}
+const timeWindowOptions = computed(() => {
+  const source = displacementState.options.time_windows?.length ? displacementState.options.time_windows : TIME_WINDOWS
+  return source.map(s => ({ label: timeWindowLabel(s), value: s }))
+})
+
+
  // 显示平滑仅作用于波形展示；运行中修改时即时下发，CSV 仍记录原始值。
  watch(() => displacementDraft.smoothWindow, async (value) => {
    if (displacementState.running) await saveDisplacementConfig({ smooth_window: value })
  })
+watch(() => displacementDraft.timeWindowSec, async (value) => {
+  if (displacementState.running || displacementState.connected) await saveDisplacementConfig({ time_window_s: value })
+})
+
 
  const portOptions = computed(() => displacementState.ports.map(p => ({ device: p.device, label: p.device + ' · ' + p.description })))
  const showMissingDraftPort = computed(() => Boolean(displacementDraft.port) && !portOptions.value.some(p => p.device === displacementDraft.port))
@@ -268,6 +283,7 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
 
  // ---- 操作 ----
  async function onStart() {
+  await saveDisplacementConfig({ time_window_s: displacementDraft.timeWindowSec })
    await startDisplacement({
      port: displacementDraft.port,
      mode: displacementDraft.mode,
@@ -275,6 +291,7 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
      rate: displacementDraft.rate,
      filter: displacementDraft.filter,
      smooth_window: displacementDraft.smoothWindow,
+    time_window_s: displacementDraft.timeWindowSec,
    })
  }
  async function onStop() { await stopDisplacement() }
@@ -364,6 +381,13 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
                <option v-for="opt in smoothOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
              </select>
            </label>
+            <label class="ctl">
+              时间范围
+              <select v-model.number="displacementDraft.timeWindowSec" aria-label="时间范围">
+                <option v-for="opt in timeWindowOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+              </select>
+            </label>
+
          </div>
          <p v-if="displacementState.running" class="disp-hint">仅显示平滑，CSV 记录原始值</p>
 
@@ -472,6 +496,7 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
                :lower-limit="displacementDraft.sensor.ch1.lower_limit"
                :tare-ch1="displacementState.ch1.tare_mm"
                :tare-ch2="displacementState.ch2.tare_mm"
+               :window-seconds="displacementDraft.timeWindowSec"
              />
            </div>
          </div>
@@ -534,6 +559,13 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
                <option v-for="opt in smoothOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
              </select>
            </label>
+            <label class="ctl">
+              时间范围
+              <select v-model.number="displacementDraft.timeWindowSec" aria-label="时间范围">
+                <option v-for="opt in timeWindowOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+              </select>
+            </label>
+
            <label class="ctl disp-check-ctl"><input type="checkbox" v-model="displacementDraft.yAutoScale" /> Y 自动</label>
          </div>
          <details class="disp-cal-fold disp-cal-fold-compact">
@@ -601,6 +633,7 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
              :lower-limit="displacementDraft.sensor.ch1.lower_limit"
              :tare-ch1="displacementState.ch1.tare_mm"
              :tare-ch2="displacementState.ch2.tare_mm"
+             :window-seconds="displacementDraft.timeWindowSec"
              :compact="true"
            />
          </div>

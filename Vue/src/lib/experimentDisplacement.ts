@@ -22,6 +22,7 @@ export interface DisplacementConfigData {
   gain: number
   output_dir: string
   smooth_window: number
+  time_window_s: number
   sensor: {
     ch1: DisplacementSensorChannelConfig
     ch2: DisplacementSensorChannelConfig
@@ -70,6 +71,7 @@ export interface DisplacementStatus {
   filter: number
   gain: number
   smooth_window: number
+  time_window_s: number
   measured_rate_hz: number | null
   sample_count: number
   ch1: DisplacementChannelReading
@@ -91,6 +93,7 @@ export interface DisplacementStatus {
     dual_cont_rates: number[]
     filter_samples: number[]
     smooth_windows: number[]
+    time_windows?: number[]
   }
 }
 
@@ -101,6 +104,7 @@ export interface StartDisplacementOptions {
   rate?: number
   filter?: number
   smooth_window?: number
+  time_window_s?: number
 }
 
 export interface DisplacementConfigPatch {
@@ -111,6 +115,7 @@ export interface DisplacementConfigPatch {
   filter?: number
   gain?: number
   smooth_window?: number
+  time_window_s?: number
   output_dir?: string
   sensor?: {
     ch1?: Partial<DisplacementSensorChannelConfig>
@@ -123,6 +128,7 @@ export const SINGLE_CONT_RATES = [49.5363, 59.3317, 98.1543, 456.861, 841.163, 1
 export const DUAL_CONT_RATES = [29.5814, 48.8448, 223.514, 404.204, 678.38, 992.457, 1349.89, 1646.09, 1849.35]
 export const FILTER_SAMPLES = [1, 2, 4, 8, 15, 30, 60, 300, 500, 600, 1000, 1200, 2000, 3000, 6000, 12000]
 export const SMOOTH_WINDOWS = [1, 5, 10, 20, 50]
+export const TIME_WINDOWS = [5, 10, 30, 60, 120, 300]
 
 const DEFAULT_SENSOR_CHANNEL: DisplacementSensorChannelConfig = {
   vout_min: 0,
@@ -143,6 +149,7 @@ export const DEFAULT_DISPLACEMENT_CONFIG: DisplacementConfigData = {
   gain: 1,
   output_dir: '',
   smooth_window: 1,
+  time_window_s: 30,
   sensor: {
     ch1: { ...DEFAULT_SENSOR_CHANNEL },
     ch2: { ...DEFAULT_SENSOR_CHANNEL },
@@ -162,6 +169,7 @@ export const displacementState = reactive({
   filter: 30,
   gain: 1,
   smoothWindow: 1,
+  timeWindowSec: 30,
   measuredRateHz: null as number | null,
   sampleCount: 0,
   ch1: { distance_mm: null, raw_distance_mm: null, voltage_v: null, tare_mm: 0, alarm: false, overvoltage: false } as DisplacementChannelReading,
@@ -192,6 +200,7 @@ export const displacementDraft = reactive({
   rate: 98.1543 as number,
   filter: 30 as number,
   smoothWindow: 1 as number,
+  timeWindowSec: 30 as number,
   outputDir: '' as string,
   yAutoScale: false as boolean,
   sensor: {
@@ -210,6 +219,7 @@ interface DisplacementDraftSnapshot {
   rate: number
   filter: number
   smoothWindow: number
+  timeWindowSec: number
   outputDir: string
   yAutoScale: boolean
   sensor: {
@@ -244,6 +254,7 @@ function loadDisplacementDraftSnapshot(): DisplacementDraftSnapshot | null {
       rate: Number.isFinite(parsed.rate) && parsed.rate! > 0 ? parsed.rate! : 98.1543,
       filter: Number.isFinite(parsed.filter) && parsed.filter! > 0 ? parsed.filter! : 30,
       smoothWindow: Number.isFinite(parsed.smoothWindow) && SMOOTH_WINDOWS.includes(parsed.smoothWindow!) ? parsed.smoothWindow! : 1,
+      timeWindowSec: Number.isFinite(parsed.timeWindowSec) && parsed.timeWindowSec! >= 1 && parsed.timeWindowSec! <= 300 ? parsed.timeWindowSec! : 30,
       outputDir: typeof parsed.outputDir === 'string' ? parsed.outputDir : '',
       yAutoScale: typeof parsed.yAutoScale === 'boolean' ? parsed.yAutoScale : false,
       sensor: {
@@ -265,6 +276,7 @@ function saveDisplacementDraftSnapshot() {
       rate: displacementDraft.rate,
       filter: displacementDraft.filter,
       smoothWindow: displacementDraft.smoothWindow,
+      timeWindowSec: displacementDraft.timeWindowSec,
       outputDir: displacementDraft.outputDir,
       yAutoScale: displacementDraft.yAutoScale,
       sensor: {
@@ -326,6 +338,7 @@ function applyStatus(status: DisplacementStatus | null | undefined) {
   displacementState.filter = status.filter
   displacementState.gain = status.gain
   displacementState.smoothWindow = status.smooth_window
+  displacementState.timeWindowSec = status.time_window_s
   displacementState.measuredRateHz = status.measured_rate_hz
   displacementState.sampleCount = status.sample_count
   displacementState.ch1 = status.ch1
@@ -385,6 +398,7 @@ export async function startDisplacement(options?: StartDisplacementOptions): Pro
     if (options?.rate != null) body.rate = options.rate
     if (options?.filter != null) body.filter = options.filter
     if (options?.smooth_window != null) body.smooth_window = options.smooth_window
+    if (options?.time_window_s != null) body.time_window_s = options.time_window_s
     const status = await request<DisplacementStatus>('/experiment/displacement/start', body)
     applyStatus(status)
     displacementState.notice = '已启动位移传感器采集'

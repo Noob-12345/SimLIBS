@@ -13,6 +13,7 @@ const props = defineProps<{
   tareCh1?: number
   tareCh2?: number
   compact?: boolean
+  windowSeconds?: number
 }>()
 
 const canvasRef = ref<HTMLCanvasElement | null>(null)
@@ -20,14 +21,22 @@ let observer: ResizeObserver | undefined
 let themeObserver: MutationObserver | undefined
 let renderToken = 0
 
-const WINDOW_SECONDS = 5
 const MIN_SPAN_SECONDS = 0.05
-const MAX_SPAN_SECONDS = 120
 const MIN_Y_SPAN = 0.01
-const MAX_POINTS = 600
+const MAX_POINTS = 2000
+
+function configuredWindowSeconds(): number {
+  const raw = props.windowSeconds ?? 30
+  if (!Number.isFinite(raw)) return 30
+  return Math.min(300, Math.max(1, raw))
+}
+
+function maxSpanSeconds(): number {
+  return Math.max(300, configuredWindowSeconds() * 2)
+}
 
 type TimeView = { following: true; span: number } | { following: false; span: number; t0: number }
-const xView = ref<TimeView>({ following: true, span: WINDOW_SECONDS })
+const xView = ref<TimeView>({ following: true, span: configuredWindowSeconds() })
 const yView = ref<{ v0: number; v1: number } | null>(null)
 const drag = ref<{ pointerId: number; x: number; y: number; t0: number; span: number; v0: number; v1: number } | null>(null)
 
@@ -61,10 +70,9 @@ function collectPoints(): { points: ChartPoint[]; fullT0: number; fullT1: number
   if (points.length) {
     const firstTs = points[0].seconds
     const lastTs = points[points.length - 1].seconds
-    const fullT0 = lastTs > firstTs ? firstTs : lastTs - WINDOW_SECONDS
-    return { points, fullT0, fullT1: lastTs }
+    return { points, fullT0: firstTs, fullT1: lastTs }
   }
-  return { points, fullT0: 0, fullT1: WINDOW_SECONDS }
+  return { points, fullT0: 0, fullT1: configuredWindowSeconds() }
 }
 
 function visibleTimeWindow(fullT0: number, fullT1: number): { t0: number; t1: number } {
@@ -228,7 +236,7 @@ function panToTime(layout: ChartLayout, t0: number, span: number) {
 
 function resetView() {
   endDrag()
-  xView.value = { following: true, span: WINDOW_SECONDS }
+  xView.value = { following: true, span: configuredWindowSeconds() }
   yView.value = null
   render()
 }
@@ -253,7 +261,7 @@ function onWheel(event: WheelEvent) {
   const fy = (py - layout.padTop) / layout.plotH
   const factor = event.deltaY < 0 ? 1 / 1.15 : 1.15
   const curSpan = xView.value.span
-  const nextSpan = clamp(curSpan * factor, MIN_SPAN_SECONDS, MAX_SPAN_SECONDS)
+  const nextSpan = clamp(curSpan * factor, MIN_SPAN_SECONDS, maxSpanSeconds())
   if (xView.value.following) {
     xView.value = { following: true, span: nextSpan }
   } else {
@@ -451,20 +459,19 @@ function draw() {
   ctx.font = '11px sans-serif'
   const maxTicks = Math.max(2, plotW < 150 ? 2 : Math.floor(plotW / 90))
   const windowSpan = t1 - t0
-  const tickStep = windowSpan >= 1 ? Math.max(1, Math.ceil(windowSpan / maxTicks)) : windowSpan / maxTicks
-  const firstTick = windowSpan >= 1 ? Math.ceil(t0) : t0
-  const lastTick = windowSpan >= 1 ? Math.max(firstTick, Math.floor(t1)) : t1
   const formatTimeTick = (ts: number) => {
     if (ts >= 1e9) {
       return new Date(ts * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
     }
-    return ts.toFixed(windowSpan < 2 ? 2 : 1) + 's'
+    const rounded = Math.round(ts)
+    if (Math.abs(ts - rounded) < 1e-9) return rounded + 's'
+    return ts.toFixed(1) + 's'
   }
   ctx.strokeStyle = 'rgba(140,145,155,.16)'
   ctx.lineWidth = 1
-  for (let i = 0; i <= maxTicks; i++) {
-    const ts = firstTick + i * tickStep
-    if (ts > lastTick + 1e-9) break
+  const tickStep = niceStep(windowSpan, maxTicks + 1)
+  const firstTick = Math.ceil(t0 / tickStep - 1e-9) * tickStep
+  for (let ts = firstTick; ts <= t1 + tickStep * 1e-6; ts += tickStep) {
     const rawX = scales.xAt(ts)
     ctx.beginPath(); ctx.moveTo(rawX, padTop); ctx.lineTo(rawX, padTop + plotH); ctx.stroke()
     const label = formatTimeTick(ts)
@@ -588,7 +595,7 @@ watch(() => [props.autoScale, props.fixedMin, props.fixedMax], () => { yView.val
       @pointerdown="onPointerDown" @pointermove="onPointerMove" @pointerup="onPointerUp" @pointercancel="onPointerCancel" @lostpointercapture="endDrag" @mousedown="onMouseDown" @dblclick="resetView()" />
     <div class="displacement-trend-actions">
       <button v-if="!xView.following" class="displacement-trend-live" type="button" title="回到实时跟随（保持当前缩放）" @click="resumeLive">回到实时</button>
-      <button v-if="yView !== null || Math.abs(xView.span - WINDOW_SECONDS) > 1e-6 || !xView.following" class="displacement-trend-reset" type="button" title="复位视图" @click="resetView">复位视图</button>
+      <button v-if="yView !== null || Math.abs(xView.span - configuredWindowSeconds()) > 1e-6 || !xView.following" class="displacement-trend-reset" type="button" title="复位视图" @click="resetView">复位视图</button>
     </div>
   </div>
 </template>

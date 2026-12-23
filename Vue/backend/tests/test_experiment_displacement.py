@@ -539,6 +539,84 @@ class ServerRouteTests(unittest.TestCase):
             self.assertEqual(exc.code, 401)
 
 
+class DisplacementTimeWindowTests(unittest.TestCase):
+    def _manager(self, **cfg):
+        tmp = tempfile.mkdtemp()
+        config = ed.DisplacementConfig(data_dir=tmp)
+        config.update_config(dict({'mode': 'single_cont', 'smooth_window': 1}, **cfg))
+        return ed.DisplacementManager(config=config), tmp
+
+    def _seed_history(self, manager, count, span_seconds):
+        now = time.time()
+        for i in range(count):
+            t_abs = now - span_seconds + (span_seconds * i / max(1, count - 1))
+            manager._history.append({'t': t_abs, 't_abs': t_abs, 'd1': float(i),
+                                    'v1': 2.5, 'd2': None, 'v2': None, 'formula': None})
+
+    def test_default_time_window_and_options(self):
+        manager, _ = self._manager()
+        status = manager.status()
+        self.assertEqual(status['time_window_s'], 30.0)
+        self.assertEqual(status['options']['time_windows'], [5, 10, 30, 60, 120, 300])
+
+    def test_update_config_clamps_and_validates_time_window(self):
+        manager, _ = self._manager()
+        manager.update_config({'time_window_s': 0.5})
+        self.assertEqual(manager.status()['time_window_s'], 1.0)
+        manager.update_config({'time_window_s': 400})
+        self.assertEqual(manager.status()['time_window_s'], 300.0)
+        with self.assertRaises(ed.DisplacementError):
+            manager._config.update_config({'time_window_s': 'abc'})
+
+    def test_visible_history_respects_window(self):
+        manager, _ = self._manager(time_window_s=30)
+        self._seed_history(manager, 41, 40.0)
+        visible = manager._visible_history_locked()
+        self.assertGreater(len(visible), 0)
+        self.assertLessEqual(visible[-1]['t'] - visible[0]['t'], 30.0 + 1e-6)
+        manager.update_config({'time_window_s': 5})
+        visible5 = manager._visible_history_locked()
+        self.assertLessEqual(visible5[-1]['t'] - visible5[0]['t'], 5.0 + 1e-6)
+        self.assertLessEqual(len(visible5), ed._STATUS_HISTORY_MAX)
+
+    def test_switching_window_keeps_buffer_and_changes_span(self):
+        manager, _ = self._manager(time_window_s=30)
+        self._seed_history(manager, 41, 40.0)
+        buffer_len = len(manager._history)
+        wide = manager.status()['history']
+        self.assertGreater(len(wide), 0)
+        manager.update_config({'time_window_s': 5})
+        narrow = manager.status()['history']
+        self.assertLessEqual(narrow[-1]['t'] - narrow[0]['t'], 5.0 + 1e-6)
+        self.assertEqual(len(manager._history), buffer_len)
+
+    def test_old_data_retained_beyond_5s(self):
+        manager, _ = self._manager(time_window_s=30)
+        now = time.time()
+        manager._history.append({'t': now - 20.0, 't_abs': now - 20.0, 'd1': 1.0,
+                                 'v1': 2.5, 'd2': None, 'v2': None, 'formula': None})
+        manager._history.append({'t': now, 't_abs': now, 'd1': 2.0,
+                                 'v1': 2.5, 'd2': None, 'v2': None, 'formula': None})
+        visible = manager._visible_history_locked()
+        self.assertEqual(len(visible), 2)
+
+    def test_pump_once_retains_data_older_than_5s(self):
+        manager, _ = self._manager(time_window_s=30)
+        manager.smooth_window = 1
+        now = time.time()
+        manager._history.append({'t': now - 20.0, 't_abs': now - 20.0, 'd1': 1.0,
+                                 'v1': 2.5, 'd2': None, 'v2': None, 'formula': None})
+
+        class _StubDriver(object):
+            def drain(self):
+                return [ed.Sample(t=now, ad1=0, v1=2.5, d1=2.0)]
+
+        manager._driver = _StubDriver()
+        manager._pump_once()
+        self.assertEqual(len(manager._history), 2)
+        self.assertAlmostEqual(manager._history[0]['t_abs'], now - 20.0, places=3)
+
+
 if __name__ == '__main__':
     unittest.main()
 
