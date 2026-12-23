@@ -1,5 +1,6 @@
 import { reactive, watch } from 'vue'
 import { request, service } from './backend'
+import { isExperimentBusUnsupported, subscribeExperimentChannel } from './experimentEventBus'
 
 export type DisplacementMode = 'single_cont' | 'single_poll' | 'dual_cont'
 
@@ -500,8 +501,38 @@ let streamSuspended = false
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 let streamBackoff = 1000
 let displacementDisposed = false
+let displacementUnsubscribe: (() => void) | undefined
+
+function handleDisplacementEvent(event: { type?: string; status?: DisplacementStatus }) {
+  if (event.type === 'status' && event.status) applyStatus(event.status)
+  else if (event.status) applyStatus(event.status)
+}
 
 function startDisplacementStream() {
+  if (streamActive || displacementDisposed || streamSuspended) return
+  if (!service.connected || !service.endpoint) return
+  if (displacementUnsubscribe) return
+  if (isExperimentBusUnsupported()) {
+    startDisplacementFallbackStream()
+    return
+  }
+  displacementUnsubscribe = subscribeExperimentChannel('displacement', {
+    onEvent: (event) => {
+      handleDisplacementEvent(event as { type?: string; status?: DisplacementStatus })
+    },
+    onConnectedChange: (connected) => {
+      displacementState.streamConnected = connected
+    },
+    onUnsupported: () => {
+      const unsubscribe = displacementUnsubscribe
+      displacementUnsubscribe = undefined
+      unsubscribe?.()
+      startDisplacementFallbackStream()
+    },
+  })
+}
+
+function startDisplacementFallbackStream() {
   if (streamActive || displacementDisposed || streamSuspended) return
   if (!service.connected || !service.endpoint) return
   streamActive = true
@@ -513,6 +544,8 @@ function startDisplacementStream() {
 
 function stopDisplacementStream() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = undefined }
+  displacementUnsubscribe?.()
+  displacementUnsubscribe = undefined
   streamController?.abort()
   streamController = undefined
   streamActive = false
@@ -562,8 +595,7 @@ async function consumeDisplacementStream(signal: AbortSignal, generation: number
         if (!payload) continue
         try {
           const event = JSON.parse(payload) as { type?: string; status?: DisplacementStatus }
-          if (event.type === 'status' && event.status) applyStatus(event.status)
-          else if (event.status) applyStatus(event.status)
+          handleDisplacementEvent(event)
         } catch {
           // 忽略无法解析的单行
         }

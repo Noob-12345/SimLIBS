@@ -161,11 +161,30 @@ export function checkRuntime(full = true, recheck = false): Promise<void> {
       let status: Record<string, unknown>
       try { status = await read('/status', 5000); if (!status || typeof status !== 'object' || Array.isArray(status)) throw new Error('状态响应无效') }
       catch (error) {
-        if (current()) {
-          resetRuntime('error'); service.connected = false; service.capabilities = null; service.status = {}; service.defaults = null
-          service.error = '后端存活检查失败：' + safeRuntimeText(error instanceof Error ? error.message : error); service.label = '连接中断'
+        const isTimeout = error instanceof Error && (error.name === 'TimeoutError' || /timed out/i.test(error.message))
+        if (isTimeout && current()) {
+          await new Promise(resolve => setTimeout(resolve, 400))
+          if (current()) {
+            try {
+              status = await read('/status', 5000)
+              if (!status || typeof status !== 'object' || Array.isArray(status)) throw new Error('状态响应无效')
+            } catch (retryError) {
+              if (current()) {
+                resetRuntime('error'); service.connected = false; service.capabilities = null; service.status = {}; service.defaults = null
+                service.error = '后端存活检查失败：' + safeRuntimeText(retryError instanceof Error ? retryError.message : retryError); service.label = '连接中断'
+              }
+              return
+            }
+          } else {
+            return
+          }
+        } else {
+          if (current()) {
+            resetRuntime('error'); service.connected = false; service.capabilities = null; service.status = {}; service.defaults = null
+            service.error = '后端存活检查失败：' + safeRuntimeText(error instanceof Error ? error.message : error); service.label = '连接中断'
+          }
+          return
         }
-        return
       }
       if (!current()) return
       service.status = status; runtime.heartbeat = 'ok'; runtime.pingAt = Date.now()

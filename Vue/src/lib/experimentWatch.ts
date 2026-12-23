@@ -3,6 +3,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { request, service } from './backend'
 import { page } from './workbench'
+import { isExperimentBusUnsupported, subscribeExperimentChannel } from './experimentEventBus'
 import { ingestWatchedSpectrum, type ImportInfo, type Measurement, type Selection } from './spectrumBrowser'
 
 export interface WatchStatus {
@@ -152,8 +153,40 @@ let streamActive = false
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 let streamBackoff = 1000
 let watchDisposed = false
+let watchUnsubscribe: (() => void) | undefined
+
+function handleWatchEvent(event: { type: string; status?: WatchStatus; payload?: { info?: ImportInfo; measurement?: Measurement; selection?: Selection } }) {
+  if (event.type === 'status' && event.status) applyStatus(event.status)
+  else if (event.type === 'spectrum' && event.status && event.payload?.info && event.payload?.measurement && event.payload?.selection) {
+    applyStatus(event.status)
+    handleIncomingSpectrum({ info: event.payload.info, measurement: event.payload.measurement, selection: event.payload.selection })
+  }
+}
 
 function startWatchStream() {
+  if (watchUnsubscribe || streamActive || watchDisposed) return
+  if (!service.connected || !service.endpoint) return
+  if (isExperimentBusUnsupported()) {
+    startWatchFallbackStream()
+    return
+  }
+  watchUnsubscribe = subscribeExperimentChannel('watch', {
+    onEvent: (event) => {
+      handleWatchEvent(event as { type: string; status?: WatchStatus; payload?: { info?: ImportInfo; measurement?: Measurement; selection?: Selection } })
+    },
+    onConnectedChange: (connected) => {
+      watchState.streamConnected = connected
+    },
+    onUnsupported: () => {
+      const unsubscribe = watchUnsubscribe
+      watchUnsubscribe = undefined
+      unsubscribe?.()
+      startWatchFallbackStream()
+    },
+  })
+}
+
+function startWatchFallbackStream() {
   if (streamActive || watchDisposed) return
   if (!service.connected || !service.endpoint) return
   streamActive = true
@@ -164,6 +197,8 @@ function startWatchStream() {
 
 function stopWatchStream() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = undefined }
+  watchUnsubscribe?.()
+  watchUnsubscribe = undefined
   streamController?.abort()
   streamController = undefined
   streamActive = false
@@ -205,11 +240,7 @@ async function consumeWatchStream(signal: AbortSignal) {
         if (!payload) continue
         try {
           const event = JSON.parse(payload) as { type: string; status?: WatchStatus; payload?: { info?: ImportInfo; measurement?: Measurement; selection?: Selection } }
-          if (event.type === 'status' && event.status) applyStatus(event.status)
-          else if (event.type === 'spectrum' && event.status && event.payload?.info && event.payload?.measurement && event.payload?.selection) {
-            applyStatus(event.status)
-            handleIncomingSpectrum({ info: event.payload.info, measurement: event.payload.measurement, selection: event.payload.selection })
-          }
+          handleWatchEvent(event)
         } catch {
           // 忽略无法解析的单帧
         }

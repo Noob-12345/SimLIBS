@@ -29,6 +29,7 @@ import { disposeEnergyStream } from './lib/experimentEnergy'
 import { disposeDisplacementStream } from './lib/experimentDisplacement'
 import { disposeSpecStream } from './lib/experimentSpectrometer'
 import { disposeCoordinatorStream } from './lib/experimentCoordinator'
+import { disposeExperimentEventBus } from './lib/experimentEventBus'
 import { onboarding, maybeStartOnboardingOnFirstLaunch } from './lib/onboarding'
 import OnboardingGuide from './components/OnboardingGuide.vue'
 import SimulationTabs from './components/SimulationTabs.vue'
@@ -56,6 +57,7 @@ onUnmounted(() => { disposeEnergyStream() })
 onUnmounted(() => { disposeDisplacementStream() })
 onUnmounted(() => { disposeSpecStream() })
 onUnmounted(() => { disposeCoordinatorStream() })
+onUnmounted(() => { disposeExperimentEventBus() })
 const SIM_MODES: Page[] = ['single', 'batch', 'scan', 'advanced']
 const isSimPage = (id: Page) => SIM_MODES.includes(id)
 const pageLabels: Record<Page, string> = {

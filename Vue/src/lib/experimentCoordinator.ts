@@ -1,5 +1,6 @@
 import { reactive } from 'vue'
 import { request, service } from './backend'
+import { isExperimentBusUnsupported, subscribeExperimentChannel } from './experimentEventBus'
 import { energyState, ensureEnergyConnected, refreshEnergyStatus, setOneClickEnergyActive } from './experimentEnergy'
 
 export type OneClickPhase = 'idle' | 'pre_roll' | 'waiting_spectrum' | 'running' | 'completed' | 'stopped' | 'error' | 'waiting_home'
@@ -142,7 +143,36 @@ let streamActive = false
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 let streamBackoff = 1000
 let coordinatorDisposed = false
+let coordinatorUnsubscribe: (() => void) | undefined
+
+function handleCoordinatorEvent(event: { type?: string; status?: OneClickStatus }) {
+  if (event.status) applyStatus(event.status)
+}
+
 function startCoordinatorStream() {
+  if (coordinatorUnsubscribe || streamActive || coordinatorDisposed) return
+  if (!service.connected || !service.endpoint) return
+  if (isExperimentBusUnsupported()) {
+    startCoordinatorFallbackStream()
+    return
+  }
+  coordinatorUnsubscribe = subscribeExperimentChannel('one-click', {
+    onEvent: (event) => {
+      handleCoordinatorEvent(event as { type?: string; status?: OneClickStatus })
+    },
+    onConnectedChange: (connected) => {
+      coordinatorState.streamConnected = connected
+    },
+    onUnsupported: () => {
+      const unsubscribe = coordinatorUnsubscribe
+      coordinatorUnsubscribe = undefined
+      unsubscribe?.()
+      startCoordinatorFallbackStream()
+    },
+  })
+}
+
+function startCoordinatorFallbackStream() {
   if (streamActive || coordinatorDisposed) return
   if (!service.connected || !service.endpoint) return
   streamActive = true
@@ -153,6 +183,8 @@ function startCoordinatorStream() {
 
 function stopCoordinatorStream() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = undefined }
+  coordinatorUnsubscribe?.()
+  coordinatorUnsubscribe = undefined
   streamController?.abort()
   streamController = undefined
   streamActive = false
@@ -167,7 +199,7 @@ function scheduleCoordinatorReconnect() {
   streamBackoff = Math.min(streamBackoff * 2, 15000)
   reconnectTimer = setTimeout(() => {
     reconnectTimer = undefined
-      if (!coordinatorDisposed && coordinatorState.active && service.connected) startCoordinatorStream()
+    if (!coordinatorDisposed && coordinatorState.active && service.connected) startCoordinatorStream()
   }, delay)
 }
 
@@ -200,7 +232,7 @@ async function consumeCoordinatorStream(signal: AbortSignal) {
         if (!payload) continue
         try {
           const event = JSON.parse(payload) as { type?: string; status?: OneClickStatus }
-          if (event.status) applyStatus(event.status)
+          handleCoordinatorEvent(event)
         } catch {
           // 忽略无法解析的单帧
         }

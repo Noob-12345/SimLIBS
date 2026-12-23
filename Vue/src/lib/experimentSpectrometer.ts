@@ -1,6 +1,7 @@
 import { reactive, ref, watch } from 'vue'
 import { request, service, connectBackend } from './backend'
 import { isTauri } from '@tauri-apps/api/core'
+import { isExperimentBusUnsupported, subscribeExperimentChannel } from './experimentEventBus'
 import { open } from '@tauri-apps/plugin-dialog'
 import { savedPreferences } from './preferences'
 import { ingestWatchedSpectrum, type ImportInfo, type Measurement, type Selection } from './spectrumBrowser'
@@ -671,8 +672,56 @@ let streamActive = false
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 let streamBackoff = 1000
 let specDisposed = false
+let specUnsubscribe: (() => void) | undefined
+
+function handleSpecEvent(event: { type?: string; status?: SpectrometerStatus }) {
+  if (!event.status) return
+  if (pendingStartTerminals && event.status.run_id != null && isTerminalStatus(event.status)) {
+    pendingStartTerminals.set(event.status.run_id, event.status)
+  }
+  // 启动竞速窗口内按 run_id 缓存最新快照（armed/applied 与终态都缓存），
+  // POST /measure 返回时合并，保证回执不因竞态漏显。
+  if (pendingStartStatuses && event.status.run_id != null) {
+    pendingStartStatuses.set(event.status.run_id, event.status)
+  }
+  const runBefore = activeDirectRun()
+  const sameRun = runBefore != null && (event.status.run_id ?? null) === (runBefore.runId ?? null)
+  // 只有在帧数增加或时间戳更新时才视为“有意义进展”，避免重复的零帧状态永久抑制看门狗
+  const progressed = sameRun && (
+    (event.status.frames_acquired != null && specState.framesAcquired != null && event.status.frames_acquired > specState.framesAcquired) ||
+    (event.status.last_acquired_at != null && specState.lastAcquiredAt != null && event.status.last_acquired_at > specState.lastAcquiredAt)
+  )
+  const trusted = applyStatusTrusted(event.status, specRun.value != null || coordinatorState.active)
+  if (trusted && sameRun) {
+    if (isTerminalStatus(event.status)) clearSpecReconcile()
+    else if (progressed) noteSpecActivity()
+  }
+}
 
 function startSpecStream() {
+  if (specUnsubscribe || streamActive || specDisposed) return
+  if (!service.connected || !service.endpoint) return
+  if (isExperimentBusUnsupported()) {
+    startSpecFallbackStream()
+    return
+  }
+  specUnsubscribe = subscribeExperimentChannel('spectrometer', {
+    onEvent: (event) => {
+      handleSpecEvent(event as { type?: string; status?: SpectrometerStatus })
+    },
+    onConnectedChange: (connected) => {
+      specState.streamConnected = connected
+    },
+    onUnsupported: () => {
+      const unsubscribe = specUnsubscribe
+      specUnsubscribe = undefined
+      unsubscribe?.()
+      startSpecFallbackStream()
+    },
+  })
+}
+
+function startSpecFallbackStream() {
   if (streamActive || specDisposed) return
   if (!service.connected || !service.endpoint) return
   streamActive = true
@@ -683,6 +732,8 @@ function startSpecStream() {
 
 function stopSpecStream() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = undefined }
+  specUnsubscribe?.()
+  specUnsubscribe = undefined
   streamController?.abort()
   streamController = undefined
   streamActive = false
@@ -730,28 +781,7 @@ async function consumeSpecStream(signal: AbortSignal) {
         if (!payload) continue
         try {
           const event = JSON.parse(payload) as { type?: string; status?: SpectrometerStatus }
-          if (event.status) {
-            if (pendingStartTerminals && event.status.run_id != null && isTerminalStatus(event.status)) {
-              pendingStartTerminals.set(event.status.run_id, event.status)
-            }
-            // 启动竞速窗口内按 run_id 缓存最新快照（armed/applied 与终态都缓存），
-            // POST /measure 返回时合并，保证回执不因竞态漏显。
-            if (pendingStartStatuses && event.status.run_id != null) {
-              pendingStartStatuses.set(event.status.run_id, event.status)
-            }
-            const runBefore = activeDirectRun()
-            const sameRun = runBefore != null && (event.status.run_id ?? null) === (runBefore.runId ?? null)
-            // 只有在帧数增加或时间戳更新时才视为“有意义进展”，避免重复的零帧状态永久抑制看门狗
-            const progressed = sameRun && (
-              (event.status.frames_acquired != null && specState.framesAcquired != null && event.status.frames_acquired > specState.framesAcquired) ||
-              (event.status.last_acquired_at != null && specState.lastAcquiredAt != null && event.status.last_acquired_at > specState.lastAcquiredAt)
-            )
-            const trusted = applyStatusTrusted(event.status, specRun.value != null || coordinatorState.active)
-            if (trusted && sameRun) {
-              if (isTerminalStatus(event.status)) clearSpecReconcile()
-              else if (progressed) noteSpecActivity()
-            }
-          }
+          handleSpecEvent(event)
         } catch {
           // 忽略无法解析的单帧
         }

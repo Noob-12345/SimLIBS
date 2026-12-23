@@ -1,6 +1,7 @@
 import { reactive, ref, watch } from 'vue'
 import { request, service } from './backend'
 import { ingestWatchedSpectrum } from './spectrumBrowser'
+import { isExperimentBusUnsupported, subscribeExperimentChannel } from './experimentEventBus'
 import { requestAutoRsd } from './spectrumRsd'
 import type { SpectrumExport } from './experimentSpectrometer'
 import { coordinatorState } from './experimentCoordinator'
@@ -621,8 +622,45 @@ let andorStreamActive = false
 let andorReconnectTimer: ReturnType<typeof setTimeout> | undefined
 let andorStreamBackoff = 1000
 let andorDisposed = false
+let andorUnsubscribe: (() => void) | undefined
+
+function handleAndorEvent(event: { type?: string; status?: AndorStatus }) {
+  if (!event.status) return
+  if (pendingStartTerminals && event.status.run_id != null && isTerminalStatus(event.status)) {
+    pendingStartTerminals.set(event.status.run_id, event.status)
+  }
+  applyStatusTrusted(event.status, andorRun.value != null || coordinatorState.active)
+}
 
 function startAndorStream() {
+  if (andorUnsubscribe || andorStreamActive || andorDisposed) return
+  if (!service.connected || !service.endpoint) return
+  if (isExperimentBusUnsupported()) {
+    startAndorFallbackStream()
+    return
+  }
+  andorUnsubscribe = subscribeExperimentChannel('andor', {
+    onEvent: (event) => {
+      handleAndorEvent(event as { type?: string; status?: AndorStatus })
+    },
+    onConnectedChange: (connected) => {
+      andorState.streamConnected = connected
+    },
+    onUnsupported: () => {
+      const unsubscribe = andorUnsubscribe
+      andorUnsubscribe = undefined
+      unsubscribe?.()
+      startAndorFallbackStream()
+    },
+  })
+}
+
+// 进入/重新进入 Andor 控制台时确保订阅流已启动；已连接但流缺失（例如全局流被处置后）也能补启。
+export function ensureAndorStream(): void {
+  if (andorState.connected && !andorUnsubscribe && !andorStreamActive && !andorDisposed) startAndorStream()
+}
+
+function startAndorFallbackStream() {
   if (andorStreamActive || andorDisposed) return
   if (!service.connected || !service.endpoint) return
   andorStreamActive = true
@@ -631,13 +669,10 @@ function startAndorStream() {
   void consumeAndorStream(andorStreamController.signal)
 }
 
-// 进入/重新进入 Andor 控制台时确保订阅流已启动；已连接但流缺失（例如全局流被处置后）也能补启。
-export function ensureAndorStream(): void {
-  if (andorState.connected && !andorStreamActive && !andorDisposed) startAndorStream()
-}
-
 function stopAndorStream() {
   if (andorReconnectTimer) { clearTimeout(andorReconnectTimer); andorReconnectTimer = undefined }
+  andorUnsubscribe?.()
+  andorUnsubscribe = undefined
   andorStreamController?.abort()
   andorStreamController = undefined
   andorStreamActive = false
@@ -646,13 +681,13 @@ function stopAndorStream() {
 
 function scheduleAndorReconnect() {
   if (andorDisposed || andorReconnectTimer) return
-  if (!andorState.connected && !coordinatorState.active) return
+  if (!andorState.connected && andorRun.value == null) return
   if (!service.connected) return
   const delay = andorStreamBackoff
   andorStreamBackoff = Math.min(andorStreamBackoff * 2, 15000)
   andorReconnectTimer = setTimeout(() => {
     andorReconnectTimer = undefined
-    if (!andorDisposed && (andorState.connected || coordinatorState.active) && service.connected) startAndorStream()
+    if (!andorDisposed && (andorState.connected || andorRun.value != null) && service.connected) startAndorStream()
   }, delay)
 }
 
@@ -684,12 +719,7 @@ async function consumeAndorStream(signal: AbortSignal) {
         if (!payload) continue
         try {
           const event = JSON.parse(payload) as { type?: string; status?: AndorStatus }
-          if (event.status) {
-            if (pendingStartTerminals && event.status.run_id != null && isTerminalStatus(event.status)) {
-              pendingStartTerminals.set(event.status.run_id, event.status)
-            }
-            applyStatusTrusted(event.status, andorRun.value != null || coordinatorState.active)
-          }
+          handleAndorEvent(event)
         } catch {
           // ignore unparseable single frames
         }
@@ -701,11 +731,11 @@ async function consumeAndorStream(signal: AbortSignal) {
   } finally {
     andorStreamActive = false
     andorState.streamConnected = false
-    if (!signal.aborted && !andorDisposed && (andorState.connected || coordinatorState.active)) scheduleAndorReconnect()
+    if (!signal.aborted && !andorDisposed && (andorState.connected || andorRun.value != null)) scheduleAndorReconnect()
   }
 }
 
-watch(() => andorState.connected || coordinatorState.active, (value) => {
+watch(() => andorState.connected || andorRun.value != null, (value) => {
   if (value) startAndorStream()
   else stopAndorStream()
 })

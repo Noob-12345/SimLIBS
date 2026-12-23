@@ -1,5 +1,6 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { request, service } from './backend'
+import { isExperimentBusUnsupported, subscribeExperimentChannel } from './experimentEventBus'
 
 // 后端 EnergyMeterManager.history.timestamp 是 ISO 8601 字符串；兼容模拟 epoch 秒/毫秒。
 export interface EnergyMeterHistoryPoint {
@@ -376,8 +377,38 @@ let streamSuspended = false
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 let streamBackoff = 1000
 let energyDisposed = false
+let energyUnsubscribe: (() => void) | undefined
+
+function handleEnergyEvent(event: { type?: string; status?: EnergyMeterStatus }) {
+  if (event.type === 'status' && event.status) applyStatus(event.status)
+  else if (event.status) applyStatus(event.status)
+}
 
 function startEnergyStream() {
+  if (streamActive || energyDisposed || streamSuspended) return
+  if (!service.connected || !service.endpoint) return
+  if (energyUnsubscribe) return
+  if (isExperimentBusUnsupported()) {
+    startEnergyFallbackStream()
+    return
+  }
+  energyUnsubscribe = subscribeExperimentChannel('energymeter', {
+    onEvent: (event) => {
+      handleEnergyEvent(event as { type?: string; status?: EnergyMeterStatus })
+    },
+    onConnectedChange: (connected) => {
+      energyState.streamConnected = connected
+    },
+    onUnsupported: () => {
+      const unsubscribe = energyUnsubscribe
+      energyUnsubscribe = undefined
+      unsubscribe?.()
+      startEnergyFallbackStream()
+    },
+  })
+}
+
+function startEnergyFallbackStream() {
   if (streamActive || energyDisposed || streamSuspended) return
   if (!service.connected || !service.endpoint) return
   streamActive = true
@@ -389,6 +420,8 @@ function startEnergyStream() {
 
 function stopEnergyStream() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = undefined }
+  energyUnsubscribe?.()
+  energyUnsubscribe = undefined
   streamController?.abort()
   streamController = undefined
   streamActive = false
@@ -438,8 +471,7 @@ async function consumeEnergyStream(signal: AbortSignal, generation: number) {
         if (!payload) continue
         try {
           const event = JSON.parse(payload) as { type?: string; status?: EnergyMeterStatus }
-          if (event.type === 'status' && event.status) applyStatus(event.status)
-          else if (event.status) applyStatus(event.status)
+          handleEnergyEvent(event)
         } catch {
           // 忽略无法解析的单帧
         }

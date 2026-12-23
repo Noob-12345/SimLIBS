@@ -2,6 +2,7 @@ import { reactive, watch } from 'vue'
 import { checkRuntime, request, runtime, service } from './backend'
 import { numeric } from './model'
 import { trailHistory, type TrailSource } from './stageTrailHistory'
+import { isExperimentBusUnsupported, subscribeExperimentChannel } from './experimentEventBus'
 
 export interface StageParams {
   x_speed: number
@@ -480,8 +481,35 @@ let streamBackoff = 1000
 let experimentDisposed = false
 // 流代际：旧流的 finally 不得在新区开始后误断新区轨迹（stale finalizer）。
 let streamGeneration = 0
+let stageUnsubscribe: (() => void) | undefined
+let stageStreamConnected = false
 
 function startExperimentStream() {
+  if (stageUnsubscribe || streamActive || experimentDisposed) return
+  if (!service.connected || !service.endpoint) return
+  if (isExperimentBusUnsupported()) {
+    startExperimentFallbackStream()
+    return
+  }
+  stageUnsubscribe = subscribeExperimentChannel('stage', {
+    onEvent: (event) => {
+      applyStatus(event as StageStatus)
+    },
+    onConnectedChange: (connected) => {
+      if (stageStreamConnected && !connected) trailHistory.breakTrail()
+      stageStreamConnected = connected
+      state.streamConnected = connected
+    },
+    onUnsupported: () => {
+      const unsubscribe = stageUnsubscribe
+      stageUnsubscribe = undefined
+      unsubscribe?.()
+      startExperimentFallbackStream()
+    },
+  })
+}
+
+function startExperimentFallbackStream() {
   if (streamActive || experimentDisposed) return
   if (!service.connected || !service.endpoint) return
   streamActive = true
@@ -504,9 +532,13 @@ function endStream(generation: number) {
 
 function stopExperimentStream() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = undefined }
+  stageUnsubscribe?.()
+  stageUnsubscribe = undefined
   streamController?.abort()
   streamController = undefined
   streamActive = false
+  stageStreamConnected = false
+  state.streamConnected = false
 }
 
 function scheduleReconnect() {
