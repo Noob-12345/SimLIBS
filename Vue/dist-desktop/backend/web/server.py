@@ -61,6 +61,9 @@ from simlibs_ui.experiment_andor import (
 from simlibs_ui.experiment_energymeter import (
     ENERGYMETER_CONFIG, ENERGYMETER_MANAGER, ENERGYMETER_CLOSE_SENTINEL, EnergyMeterError,
 )
+from simlibs_ui.experiment_displacement import (
+    DISPLACEMENT_CONFIG, DISPLACEMENT_MANAGER, DISPLACEMENT_CLOSE_SENTINEL, DisplacementError,
+)
 from simlibs_ui.experiment_device_configs import DEVICE_SETTINGS, scan_device_configs, read_device_config_file
 from simlibs_ui.experiment_coordinator import (
     COORDINATOR_CLOSE_SENTINEL, CoordinatorError, ExperimentCoordinator,
@@ -253,6 +256,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(ENERGYMETER_MANAGER.status())
             elif parts == ['api', 'experiment', 'energymeter', 'stream']:
                 self._energymeter_stream()
+            elif parts == ['api', 'experiment', 'displacement', 'status']:
+                self._json(DISPLACEMENT_MANAGER.status())
+            elif parts == ['api', 'experiment', 'displacement', 'ports']:
+                self._json(DISPLACEMENT_MANAGER.list_ports())
+            elif parts == ['api', 'experiment', 'displacement', 'config']:
+                self._json(DISPLACEMENT_CONFIG.get_config())
+            elif parts == ['api', 'experiment', 'displacement', 'stream']:
+                self._displacement_stream()
             elif parts == ['api', 'experiment', 'one-click', 'status']:
                 self._json(EXPERIMENT_COORDINATOR.status())
             elif parts == ['api', 'experiment', 'one-click', 'stream']:
@@ -369,6 +380,7 @@ class Handler(BaseHTTPRequestHandler):
                     EXPERIMENT_COORDINATOR.shutdown()
                     BACKEND.shutdown(); STAGE_MANAGER.shutdown(); HOT_FOLDER_WATCHER.shutdown()
                     ENERGYMETER_MANAGER.shutdown(); SPECTROMETER_MANAGER.shutdown()
+                    DISPLACEMENT_MANAGER.shutdown()
                     ANDOR_MANAGER.shutdown(); self.server.shutdown()
                 threading.Thread(target=stop, daemon=True).start()
             elif parts == ['api', 'simulate', 'advanced']:
@@ -676,6 +688,46 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(ENERGYMETER_MANAGER.status())
             except EnergyMeterError as exc:
                 raise ApiError(400, str(exc), 'energymeter_error')
+        elif parts == ['api', 'experiment', 'displacement', 'config']:
+            try:
+                self._json(DISPLACEMENT_MANAGER.update_config(body))
+            except DisplacementError as exc:
+                raise ApiError(400, str(exc), 'displacement_error')
+        elif parts == ['api', 'experiment', 'displacement', 'start']:
+            try:
+                DISPLACEMENT_MANAGER.start(
+                    port=body.get('port'),
+                    mock=body.get('mock'),
+                    mode=body.get('mode'),
+                    channel=body.get('channel'),
+                    rate=body.get('rate'),
+                    filter=body.get('filter'),
+                    smooth_window=body.get('smooth_window'),
+                )
+                self._json(DISPLACEMENT_MANAGER.status())
+            except DisplacementError as exc:
+                raise ApiError(400, str(exc), 'displacement_error')
+        elif parts == ['api', 'experiment', 'displacement', 'stop']:
+            try:
+                self._json(DISPLACEMENT_MANAGER.stop())
+            except DisplacementError as exc:
+                raise ApiError(400, str(exc), 'displacement_error')
+        elif parts == ['api', 'experiment', 'displacement', 'tare']:
+            try:
+                self._json(DISPLACEMENT_MANAGER.tare(body.get('channel')))
+            except DisplacementError as exc:
+                raise ApiError(400, str(exc), 'displacement_error')
+        elif parts == ['api', 'experiment', 'displacement', 'recording']:
+            action = body.get('action')
+            try:
+                if action == 'start':
+                    self._json(DISPLACEMENT_MANAGER.start_recording(body.get('output_dir')))
+                elif action == 'stop':
+                    self._json(DISPLACEMENT_MANAGER.stop_recording())
+                else:
+                    raise ApiError(400, 'action 必须为 start 或 stop', 'validation')
+            except DisplacementError as exc:
+                raise ApiError(400, str(exc), 'displacement_error')
         elif parts == ['api', 'experiment', 'one-click', 'start']:
             try:
                 EXPERIMENT_COORDINATOR.start(
@@ -954,6 +1006,31 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             EXPERIMENT_COORDINATOR.unsubscribe(q)
 
+    def _displacement_stream(self) -> None:
+        """GET /api/experiment/displacement/stream：SSE 位移传感器状态流。"""
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        q = DISPLACEMENT_MANAGER.subscribe()
+        try:
+            if not self._write_sse({'type': 'status', 'status': DISPLACEMENT_MANAGER.status()}):
+                return
+            while True:
+                item = q.get(timeout=12)
+                if item is None:
+                    if not self._write_sse(None):
+                        return
+                    continue
+                if item is DISPLACEMENT_CLOSE_SENTINEL:
+                    return
+                if not self._write_sse({'type': 'status', 'status': item}):
+                    return
+        finally:
+            DISPLACEMENT_MANAGER.unsubscribe(q)
+
     def _energymeter_stream(self) -> None:
         """GET /api/experiment/energymeter/stream：SSE 能量计状态流。
         连接即推 {'type':'status','status':...}，之后每条广播同格式，心跳 : ping\n\n，
@@ -1022,6 +1099,7 @@ def main() -> int:
         STAGE_MANAGER.shutdown()
         HOT_FOLDER_WATCHER.shutdown()
         ENERGYMETER_MANAGER.shutdown()
+        DISPLACEMENT_MANAGER.shutdown()
         SPECTROMETER_MANAGER.shutdown()
         ANDOR_MANAGER.shutdown()
         server.server_close()
