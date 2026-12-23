@@ -1,6 +1,6 @@
 import { reactive } from 'vue'
 import { request, service } from './backend'
-import { ensureEnergyConnected } from './experimentEnergy'
+import { energyState, ensureEnergyConnected, refreshEnergyStatus, setOneClickEnergyActive } from './experimentEnergy'
 
 export type OneClickPhase = 'idle' | 'pre_roll' | 'waiting_spectrum' | 'running' | 'completed' | 'stopped' | 'error' | 'waiting_home'
 
@@ -64,6 +64,8 @@ export const coordinatorState = reactive({
 })
 
 function applyStatus(status: OneClickStatus) {
+  const prevPhase = coordinatorState.phase
+  const prevActive = coordinatorState.active
   coordinatorState.phase = status.phase
   coordinatorState.active = status.active
   coordinatorState.message = status.message
@@ -76,6 +78,16 @@ function applyStatus(status: OneClickStatus) {
   coordinatorState.useSpectrometer = status.use_spectrometer
   coordinatorState.triggerSource = status.trigger_source
   coordinatorState.lastError = status.last_error
+
+  setOneClickEnergyActive(status.active && status.use_energymeter)
+  if (status.use_energymeter) {
+    if (status.active && (!prevActive || !energyState.streamConnected)) {
+      void ensureEnergyConnected(true)
+    }
+    if (status.phase !== prevPhase && (status.phase === 'waiting_home' || status.phase === 'completed' || status.phase === 'stopped' || status.phase === 'error')) {
+      void refreshEnergyStatus()
+    }
+  }
 }
 
 export async function refreshCoordinatorStatus() {
@@ -98,13 +110,14 @@ export async function startOneClickAcquisition(payload: OneClickStartPayload) {
   coordinatorState.error = ''
   coordinatorState.notice = ''
   try {
-    // 同时确保能量计与光谱仪面板的 SSE 流也实时刷新画面
-    void ensureEnergyConnected()
-    // 动态引入避免与 experimentSpectrometer 的静态循环依赖（其模块级 watch 需要 coordinatorState 已初始化）
-    void import('./experimentSpectrometer').then(({ ensureSpecConnected }) => { void ensureSpecConnected() }).catch(() => { /* 连接失败时静默降级 */ })
     const status = await request<OneClickStatus>('/experiment/one-click/start', payload)
     applyStatus(status)
     startCoordinatorStream()
+    if (payload.use_energymeter || status.use_energymeter) {
+      void ensureEnergyConnected(true)
+    }
+    // 动态引入避免与 experimentSpectrometer 的静态循环依赖（其模块级 watch 需要 coordinatorState 已初始化）
+    void import('./experimentSpectrometer').then(({ ensureSpecConnected }) => { void ensureSpecConnected() }).catch(() => { /* 连接失败时静默降级 */ })
   } catch (e) {
     coordinatorState.error = String(e instanceof Error ? e.message : e)
   } finally {
@@ -205,4 +218,5 @@ async function consumeCoordinatorStream(signal: AbortSignal) {
 export function disposeCoordinatorStream() {
   coordinatorDisposed = true
   stopCoordinatorStream()
+  setOneClickEnergyActive(false)
 }

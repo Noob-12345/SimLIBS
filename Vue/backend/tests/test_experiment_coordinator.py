@@ -200,6 +200,14 @@ class FakeEnergy:
         self.provider = provider
         self.averages_target = averages_target
 
+    def sync_sub_shots(self, shot_meta=None):
+        self.calls.append(('sync_sub_shots', shot_meta))
+        return False
+
+    def cancel_deferred_gate(self):
+        self.calls.append(('cancel_deferred_gate',))
+        return self.status()
+
     def stop(self):
         self.connected = False
 
@@ -761,6 +769,69 @@ class FirstFrameTests(unittest.TestCase):
         self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'stopped'))
         self.assertEqual(coord.status()['message'], '光谱仪已停止，未收到首帧光谱')
         coord.stop()
+
+
+class NaturalFinishSyncTests(unittest.TestCase):
+    """Stage script finishes naturally before requested_spec_frames: the coordinator
+    must sync sub-shots before pausing/cancelling the energy gate, and the
+    completed status must reflect the synced shot count."""
+
+    def test_natural_finish_syncs_sub_shots_before_pause(self):
+        class RecordingEnergy(FakeEnergy):
+            def __init__(self):
+                super().__init__()
+                self.call_order = []
+
+            def sync_sub_shots(self, shot_meta=None):
+                self.call_order.append('sync_sub_shots')
+                # 模拟撮合成功：把缓冲读数提升为已计数发数
+                self.shots += 1
+                self.history.append({'value': float(self.shots), 'one_click': True})
+                return True
+
+            def pause(self):
+                self.call_order.append('pause')
+                super().pause()
+
+            def cancel_deferred_gate(self):
+                self.call_order.append('cancel_deferred_gate')
+                super().cancel_deferred_gate()
+
+            def stop(self):
+                self.call_order.append('stop')
+                super().stop()
+
+        class FinishingStage(FakeStage):
+            def exec(self, lines):
+                super().exec(lines)
+                self._finished = True
+
+            def read_status(self):
+                st = super().read_status()
+                if getattr(self, '_finished', False):
+                    st['script_running'] = False
+                return st
+
+        stage = FinishingStage()
+        spec = FakeSpec()
+        energy = RecordingEnergy()
+        coord, _stage, _spec, _energy, _watch = make_coord(stage=stage, spec=spec, energy=energy)
+        coord.start('G,1,0,1', spec_params={'frame_count': 10})
+        spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
+        spec.emit_frame()  # 第二帧，仍低于目标 10 帧，走自然结束路径
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'completed'))
+        status = coord.status()
+        self.assertEqual(status['phase'], 'completed')
+        self.assertIn('sync_sub_shots', energy.call_order)
+        sync_idx = energy.call_order.index('sync_sub_shots')
+        pause_idx = energy.call_order.index('pause')
+        cancel_idx = energy.call_order.index('cancel_deferred_gate')
+        self.assertLess(sync_idx, pause_idx)
+        self.assertLess(sync_idx, cancel_idx)
+        self.assertEqual(status['energy_shots_delta'], energy.shots)
+        self.assertGreater(status['energy_shots_delta'], 0)
+        self.assertIn('一键联合采集完成', status['message'])
 
 
 class SlowStartupRaceTests(unittest.TestCase):

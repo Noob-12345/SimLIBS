@@ -1,4 +1,4 @@
-import { computed, reactive, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { request, service } from './backend'
 
 // 后端 EnergyMeterManager.history.timestamp 是 ISO 8601 字符串；兼容模拟 epoch 秒/毫秒。
@@ -397,13 +397,13 @@ function stopEnergyStream() {
 
 function scheduleEnergyReconnect() {
   if (energyDisposed || streamSuspended || reconnectTimer) return
-  if (!energyState.connected && !energyState.monitoring) return
+  if (!energyState.connected && !energyState.monitoring && !oneClickEnergyActive.value) return
   if (!service.connected) return
   const delay = streamBackoff
   streamBackoff = Math.min(streamBackoff * 2, 15000)
   reconnectTimer = setTimeout(() => {
     reconnectTimer = undefined
-    if (!energyDisposed && (energyState.connected || energyState.monitoring) && service.connected) startEnergyStream()
+    if (!energyDisposed && (energyState.connected || energyState.monitoring || oneClickEnergyActive.value) && service.connected) startEnergyStream()
   }, delay)
 }
 
@@ -456,15 +456,25 @@ async function consumeEnergyStream(signal: AbortSignal, generation: number) {
   }
 }
 
-// 当 connected 或 monitoring 为真时保持 SSE 流自动订阅；两者都变 false 时断开。
-watch(() => energyState.connected || energyState.monitoring, (value) => {
+// 一键联合采集期间即使能量计尚未 connected/monitoring 也保持 SSE 流订阅。
+const oneClickEnergyActive = ref(false)
+export function setOneClickEnergyActive(active: boolean) {
+  oneClickEnergyActive.value = active
+  if (active && !streamSuspended) startEnergyStream()
+}
+
+// 当 connected / monitoring / 一键采集激活为真时保持 SSE 流自动订阅；全部变 false 时断开。
+watch(() => energyState.connected || energyState.monitoring || oneClickEnergyActive.value, (value) => {
   if (value && !streamSuspended) startEnergyStream()
   else if (!value) stopEnergyStream()
 })
 
-export async function ensureEnergyConnected() {
-  try { await refreshEnergyStatus() } catch { /* 连接失败时由 service.error 展示 */ }
-  if (energyState.connected || energyState.monitoring) startEnergyStream()
+export async function ensureEnergyConnected(forceStream = false) {
+  try {
+    if (forceStream && !streamSuspended) startEnergyStream()
+    await refreshEnergyStatus()
+    if (forceStream || energyState.connected || energyState.monitoring || oneClickEnergyActive.value) startEnergyStream()
+  } catch { /* 连接失败时由 service.error 展示 */ }
 }
 
 // 组件卸载：只停当前订阅，不置 energyDisposed；页面级清理仍由 App.vue 的 disposeEnergyStream 负责。
@@ -476,7 +486,7 @@ export function suspendEnergyStream() {
 // 组件挂载：恢复订阅；已连接或仍在监控时立即续订，不重复开流。
 export function resumeEnergyStream() {
   streamSuspended = false
-  if (energyState.connected || energyState.monitoring) startEnergyStream()
+  if (energyState.connected || energyState.monitoring || oneClickEnergyActive.value) startEnergyStream()
 }
 
 export function disposeEnergyStream() {
