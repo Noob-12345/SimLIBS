@@ -470,7 +470,38 @@ function onClearSpectrum() {
   })
 }
 // ---- 真实实时光谱画布（SVG 矢量，回退热目录最新）----
-const MAX_POINTS = 1024
+const MAX_POINTS = 2048
+// 峰值保留下采样：超过 maxPoints 时按桶取每桶极值索引，
+// 保证窄 LIBS 发射峰与基线 trough 都不被切掉。
+function downsamplePeakPreserving(
+  xs: number[],
+  ys: number[],
+  maxPoints: number,
+): { xs: number[]; ys: number[] } {
+  if (xs.length <= maxPoints) return { xs: [...xs], ys: [...ys] }
+  const buckets = Math.max(1, Math.floor(maxPoints / 2))
+  const bucketSize = Math.max(1, Math.ceil(xs.length / buckets))
+  const dx: number[] = []
+  const dy: number[] = []
+  for (let start = 0; start < xs.length; start += bucketSize) {
+    const end = Math.min(xs.length, start + bucketSize)
+    let minIdx = start
+    let maxIdx = start
+    for (let i = start + 1; i < end; i++) {
+      if (ys[i]! < ys[minIdx]!) minIdx = i
+      if (ys[i]! > ys[maxIdx]!) maxIdx = i
+    }
+    const first = minIdx <= maxIdx ? minIdx : maxIdx
+    const second = minIdx <= maxIdx ? maxIdx : minIdx
+    dx.push(xs[first]!)
+    dy.push(ys[first]!)
+    if (second !== first) {
+      dx.push(xs[second]!)
+      dy.push(ys[second]!)
+    }
+  }
+  return { xs: dx, ys: dy }
+}
 const canvasWidth = ref(0)
 const canvasHeight = ref(0)
 // 刻度字体按 SVG 实际缩放比换算：viewBox 1000×380 被缩到 canvas 尺寸后，
@@ -491,14 +522,8 @@ const spectrumData = computed(() => {
     ys = watchState.latestSpectrum.intensities
   }
   if (!xs.length || xs.length !== ys.length) return null
-  const stride = Math.max(1, Math.ceil(xs.length / MAX_POINTS))
-  const dx: number[] = []
-  const dy: number[] = []
-  for (let i = 0; i < xs.length; i += stride) {
-    dx.push(xs[i])
-    dy.push(ys[i])
-  }
-  return { xs: dx, ys: dy, fullLength: xs.length }
+  const downsampled = downsamplePeakPreserving(xs, ys, MAX_POINTS)
+  return { xs: downsampled.xs, ys: downsampled.ys, fullLength: xs.length }
 })
 
 const plot = computed(() => {
@@ -545,14 +570,7 @@ const highlightData = computed(() => {
   const xs = shot.wavelengths
   const ys = shot.intensities
   if (!xs.length || xs.length !== ys.length) return null
-  const stride = Math.max(1, Math.ceil(xs.length / MAX_POINTS))
-  const dx: number[] = []
-  const dy: number[] = []
-  for (let i = 0; i < xs.length; i += stride) {
-    dx.push(xs[i])
-    dy.push(ys[i])
-  }
-  return { xs: dx, ys: dy }
+  return downsamplePeakPreserving(xs, ys, MAX_POINTS)
 })
 const highlightPlot = computed(() => {
   const data = highlightData.value
@@ -636,12 +654,19 @@ const libsOverlayPlot = computed(() => {
   const step = Math.max(1, Math.ceil(historical.length / LIBS_OVERLAY_MAX_LINES))
   for (let i = 0; i < historical.length; i += step) {
     const f = historical[i]!
-    const stride = Math.max(1, Math.ceil(f.intensities.length / LIBS_OVERLAY_MAX_POINTS))
-    const pts: string[] = []
-    for (let j = 0; j < f.intensities.length; j += stride) {
-      const xj = Math.min(j, xs.length - 1)
-      pts.push(sx(xs[xj]!).toFixed(1) + ',' + sy(f.intensities[j]!).toFixed(1))
-    }
+    const fullXs = activeState.value.wavelengths.length
+      ? activeState.value.wavelengths
+      : watchState.latestSpectrum?.wavelengths ?? []
+    const len = Math.min(fullXs.length, f.intensities.length)
+    if (len < 2) continue
+    const downsampled = downsamplePeakPreserving(
+      fullXs.slice(0, len),
+      f.intensities.slice(0, len),
+      LIBS_OVERLAY_MAX_POINTS,
+    )
+    const pts: string[] = downsampled.xs.map(
+      (x, j) => sx(x).toFixed(1) + ',' + sy(downsampled.ys[j]!).toFixed(1),
+    )
     overlayPolylines.push({ index: i, points: pts.join(' '), color: frameGroupColor(f.frame, isDark.value) })
   }
   let peakIdx = 0
