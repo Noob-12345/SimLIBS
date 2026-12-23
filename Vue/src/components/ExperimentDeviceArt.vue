@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
-const props = defineProps<{ kind: 'stage' | 'spectrometer' | 'energymeter' }>()
+const props = defineProps<{ kind: 'stage' | 'spectrometer' | 'energymeter' | 'displacement' }>()
 
 const meta = computed(() => {
   if (props.kind === 'stage') return { title: '二维位移平台草图', desc: 'DFJZH9030 正交 X/Y 双导轨滑台：步进电机、精密载物台与四向移动准星' }
   if (props.kind === 'spectrometer') return { title: '光谱仪草图', desc: 'Avantes AvaSpec 剖面：光纤探头经准直镜与衍射光栅分光，四色光束射向线阵 CCD' }
+  if (props.kind === 'displacement') return { title: '位移传感器草图', desc: '松下 HG-C1100 激光测距头向下射出红色测量光束，打在微动目标表面，反射光沿三角测距角回到接收透镜，信号线接入 USB DAQ-280G 双通道采集盒' }
   return { title: '能量计草图', desc: 'Thorlabs PM100USB 与 ES220C：激光脉冲射入热释电探头，信号线接入 USB 采集模块' }
 })
 </script>
@@ -131,6 +132,46 @@ const meta = computed(() => {
       </g>
     </g>
 
+    <!-- 位移传感器 -->
+    <g v-else-if="kind === 'displacement'" stroke-linecap="round" stroke-linejoin="round">
+      <!-- 上方 HG-C1100 激光头外壳与发射窗口 -->
+      <rect x="46" y="10" width="40" height="20" rx="4" fill="var(--panel)" stroke="var(--art-cyan)" stroke-width="1.6" />
+      <path d="M52 14h28M52 18h28M52 22h20" stroke="var(--border)" stroke-width="1" opacity=".8" />
+      <rect x="58" y="26" width="16" height="7" rx="2" fill="var(--panel)" stroke="var(--art-cyan)" stroke-width="1.5" />
+      <circle class="disp-emitter" cx="66" cy="29.5" r="2.2" fill="var(--art-coral)" />
+
+      <!-- 向下红色测量激光束打在目标微动表面 -->
+      <g class="disp-beam">
+        <path d="M66 33.5V50" stroke="var(--bad)" stroke-width="1.8" />
+        <path d="M63 33.5 63.5 50M69 33.5 68.5 50" stroke="var(--bad)" stroke-width="1" opacity=".7" />
+      </g>
+      <!-- 被测目标微动表面 -->
+      <g class="disp-target">
+        <rect x="52" y="50" width="28" height="6" rx="2" fill="var(--panel)" stroke="var(--accent-text)" stroke-width="1.5" />
+        <path d="M56 53h20" stroke="var(--art-blue)" stroke-width="1" opacity=".6" />
+      </g>
+
+      <!-- 反射光沿三角测距角回到接收透镜 -->
+      <g class="disp-return">
+        <path d="M72 53 88 40" stroke="var(--art-amber)" stroke-width="1.5" />
+        <path d="M76 51 90 42" stroke="var(--art-amber)" stroke-width="1" opacity=".7" />
+        <circle cx="88" cy="40" r="3.4" fill="var(--panel)" stroke="var(--art-amber)" stroke-width="1.4" />
+        <circle cx="88" cy="40" r="1.2" fill="var(--art-amber)" />
+      </g>
+
+      <!-- 右侧信号线连接 USB DAQ-280G 双通道采集盒 -->
+      <g class="disp-signal">
+        <path d="M91.4 41.4c6 1 9 3 10.6 5.4" stroke="var(--art-cyan)" stroke-width="1.5" />
+        <rect x="100" y="46" width="24" height="16" rx="3" fill="var(--panel)" stroke="var(--art-violet)" stroke-width="1.6" />
+        <path d="M104 50h6M104 54h10M104 58h7" stroke="var(--border)" stroke-width="1" opacity=".85" />
+        <circle class="disp-led" cx="120" cy="49" r="1.3" fill="var(--good)" />
+      </g>
+
+      <!-- 迷你实时距离曲线 -->
+      <rect x="102" y="64" width="20" height="14" rx="2" fill="var(--panel-soft)" stroke="var(--border)" stroke-width="1" />
+      <path class="disp-curve" d="M104 75l2.4-4 2.4 3 2.4-6 2.4 4 2.4-2 2.4 4" stroke="var(--art-cyan)" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+    </g>
+
     <!-- 能量计 -->
     <g v-else stroke-linecap="round" stroke-linejoin="round">
       <!-- 入射激光脉冲与星芒 -->
@@ -193,6 +234,7 @@ const meta = computed(() => {
 .device-art.kind-stage { --device-cycle: 6.6s }
 .device-art.kind-spectrometer { --device-cycle: 4.8s }
 .device-art.kind-energymeter { --device-cycle: 4.8s }
+.device-art.kind-displacement { --device-cycle: 5.2s }
 :global(:root[data-theme=dark]) .device-art {
   --art-blue: #7bbdf5;
   --art-cyan: #5fd4e8;
@@ -393,6 +435,70 @@ const meta = computed(() => {
 .meter-bar-3 { animation-delay: .16s }
 .meter-bar-4 { animation-delay: .24s }
 
+/* ===== 位移传感器因果动画（5.2s 周期） ===== */
+
+/* 激光发射窗口：8%~16% 亮起 */
+.disp-emitter { animation: disp-emitter var(--device-cycle) ease-in-out infinite; }
+@keyframes disp-emitter {
+  0%, 7%, 17%, 100% { filter: brightness(1); }
+  12% { filter: brightness(2.1); }
+}
+
+/* 向下测量激光束：10%~26% 射出打向目标 */
+.disp-beam { animation: disp-beam var(--device-cycle) ease-in-out infinite; }
+@keyframes disp-beam {
+  0%, 9%, 27%, 100% { opacity: 0; }
+  16% { opacity: 1; }
+  24% { opacity: 1; }
+  27% { opacity: 0; }
+}
+
+/* 被测目标微动表面：18%~34% 上下微移 */
+.disp-target { transform-box: fill-box; transform-origin: center; animation: disp-target var(--device-cycle) ease-in-out infinite; }
+@keyframes disp-target {
+  0%, 17%, 35%, 100% { transform: translateY(0); }
+  24% { transform: translateY(1.6px); }
+  30% { transform: translateY(-1.2px); }
+}
+
+/* 反射光：26%~42% 沿三角测距角返回 */
+.disp-return { animation: disp-return var(--device-cycle) ease-in-out infinite; }
+@keyframes disp-return {
+  0%, 25%, 43%, 100% { opacity: 0; }
+  34% { opacity: 1; }
+  42% { opacity: 1; }
+  43% { opacity: 0; }
+}
+
+/* 信号线：34%~50% 青色脉冲推进 */
+.disp-signal { animation: disp-signal var(--device-cycle) ease-in-out infinite; }
+@keyframes disp-signal {
+  0%, 33%, 51%, 100% { filter: brightness(1); }
+  42% { filter: brightness(1.8); }
+}
+
+/* 采集盒 LED：34%~50% 闪亮 */
+.disp-led { animation: disp-led var(--device-cycle) ease-in-out infinite; }
+@keyframes disp-led {
+  0%, 33%, 51%, 100% { opacity: 1; }
+  42% { opacity: .35; }
+}
+
+/* 迷你实时距离曲线：48%~76% 从左到右绘制，76%~92% 停留，92%~100% 淡出 */
+.disp-curve {
+  stroke-dasharray: 100 100;
+  stroke-dashoffset: 100;
+  opacity: 0;
+  animation: disp-curve var(--device-cycle) ease-in-out infinite;
+}
+@keyframes disp-curve {
+  0%, 47% { opacity: 0; stroke-dashoffset: 100; }
+  48% { opacity: 1; stroke-dashoffset: 100; }
+  76% { opacity: 1; stroke-dashoffset: 0; }
+  92% { opacity: 1; stroke-dashoffset: 0; }
+  100% { opacity: 0; stroke-dashoffset: 100; }
+}
+
 /* ===== 减少动态：静态展示完整清晰 ===== */
 @media (prefers-reduced-motion: reduce) {
   .stage-y-group, .stage-x-group, .stage-x-motor, .stage-y-motor,
@@ -406,5 +512,10 @@ const meta = computed(() => {
   .meter-signal { animation: none !important; filter: brightness(1.5); }
   .meter-led { animation: none !important; opacity: 1; }
   .meter-bar, .meter-bar-2, .meter-bar-3, .meter-bar-4 { animation: none !important; opacity: 1; transform: scaleY(1); }
+  .disp-beam, .disp-return, .disp-target, .disp-signal, .disp-curve, .disp-emitter, .disp-led { animation: none !important; }
+  .disp-beam { opacity: 1; }
+  .disp-return { opacity: 1; }
+  .disp-target { transform: none; }
+  .disp-curve { stroke-dashoffset: 0; opacity: 1; }
 }
 </style>

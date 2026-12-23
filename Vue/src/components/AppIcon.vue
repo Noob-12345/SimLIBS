@@ -9,6 +9,7 @@ const paths: Record<string, string> = {
   advanced: 'M12 3 3 8l9 5 9-5-9-5M3 12l9 5 9-5M3 16l9 5 9-5',
   links: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18',
   'external-link': 'M14 3h7v7M21 3 11 13M10 4H4v16h16v-6',
+  displacement: 'M12 3v18M12 3l-2.5 2.5M12 3l2.5 2.5M12 21l-2.5-2.5M12 21l2.5-2.5M6 8h12M6 12h12M6 16h12',
   'nist-spectrum': 'M3 5h18M3 19h18M12 5v10m-3-3 3 3 3-3M7 15v4M17 15v4',
   'spectrum-list': 'M4 4v16M4 7h16M4 12h16M4 17h16M9 5v4M15 10v4M12 15v4',
   'atom-portal': 'M14 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0M21 12a9 4 0 1 1-18 0 9 4 0 0 1 18 0M16.5 4.2a4 9 30 1 1-9 15.6 4 9 30 0 1 9-15.6',
