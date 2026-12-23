@@ -30,6 +30,7 @@ import EnergyTrendChart from './EnergyTrendChart.vue'
 import type { EnergyTrendPoint } from './EnergyTrendChart.vue'
 import { sanitizeDecimalInput, sanitizeIntegerInput, sanitizePercentOrDecimalInput } from '../lib/numericInput'
 import { inspectedShot, selectOneClickShot, clearInspectedShot } from '../lib/oneClickSelection'
+import { saveDemoFile } from '../lib/fileAccess'
 
 const props = defineProps<{ diagnostic: ExperimentDeviceDiagnostic | null; checking?: boolean; horizontal?: boolean; standalone?: boolean; compactWorkbench?: boolean }>()
 const emit = defineEmits<{ (e: 'repair'): void; (e: 'recheck'): void }>()
@@ -252,6 +253,10 @@ const canClear = computed(() => energyState.shotCount > 0 && !energyState.busy)
 const isPaused = computed(() => energyState.connected && energyState.paused && !energyState.monitoring)
 const startLabel = computed(() => isPaused.value ? '继续监控' : '开始监控')
 
+const savingCsv = ref(false)
+const exportablePoints = computed(() => energyState.history.filter(p => !p.no_pulse && Number.isFinite(p.value)))
+const canSaveCsv = computed(() => exportablePoints.value.length > 0 && !savingCsv.value)
+
 // ---- 参数下发：只发送刚确认编辑的字段，避免改阈值时重写波长/量程 ----
 function parseNumber(raw: string): number | null {
   const trimmed = raw.trim()
@@ -392,6 +397,54 @@ async function onPause() { await pauseEnergyMonitor() }
 async function onStop() { await stopEnergyMonitor() }
 async function onClear() { await clearEnergyStats() }
 
+function csvEscape(value: string): string {
+  return /[",\r\n]/.test(value) ? '"' + value.replace(/"/g, '""') + '"' : value
+}
+
+function formatCsvTimestamp(ts: number | string): string {
+  if (typeof ts === 'string') return ts.trim()
+  if (typeof ts === 'number' && Number.isFinite(ts)) {
+    const ms = ts < 1e12 ? ts * 1000 : ts
+    return new Date(ms).toISOString()
+  }
+  return ''
+}
+
+function buildEnergyCsv(): string {
+  const header = csvEscape('时间戳') + ',' + csvEscape(chartAxisLabel.value + ' (' + energyState.displayUnit + ')')
+  const rows = exportablePoints.value.map(p => {
+    const converted = toDisplayUnit(p.value)
+    const valueText = converted != null && Number.isFinite(converted) ? String(converted) : ''
+    return csvEscape(formatCsvTimestamp(p.timestamp)) + ',' + csvEscape(valueText)
+  })
+  return '\uFEFF' + [header, ...rows].join('\r\n')
+}
+
+async function onSaveCsv() {
+  if (!canSaveCsv.value) return
+  const now = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const stamp = '' + now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + '-' + pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds())
+  const filename = 'SimLIBS-energy-' + stamp + '.csv'
+  savingCsv.value = true
+  energyState.error = ''
+  energyState.notice = ''
+  try {
+    const res = await saveDemoFile(filename, buildEnergyCsv(), 'text/csv;charset=utf-8')
+    if (res.status === 'saved') {
+      energyState.notice = '已保存 ' + exportablePoints.value.length + ' 条能量数据至 ' + res.path
+    } else if (res.status === 'browser-download') {
+      energyState.notice = '已请求下载 ' + exportablePoints.value.length + ' 条能量数据 CSV'
+    } else if (res.status === 'failed') {
+      energyState.error = res.message
+    } else if (res.status === 'cancelled') {
+      energyState.notice = '已取消保存'
+    }
+  } finally {
+    savingCsv.value = false
+  }
+}
+
 // 挂载恢复订阅；卸载只挂起流，不永久处置，切页再进仍能续订且不重复开流。
 onMounted(() => { resumeEnergyStream(); void ensureEnergyConnected() })
 onBeforeUnmount(() => { suspendEnergyStream() })
@@ -411,6 +464,7 @@ onBeforeUnmount(() => { suspendEnergyStream() })
         <button v-if="!compactWorkbench" type="button" class="btn sm ghost" @click="emit('recheck')">重检</button>
         <template v-if="compactWorkbench">
           <button type="button" class="btn sm accent-soft" :disabled="!canStart" :title="!canStart ? (state === 'error' ? '设备连接异常' : state === 'warning' ? '设备被占用' : '请先检测设备') : ''" @click="onStart">{{ startLabel }}</button>
+          <button type="button" class="btn sm" :disabled="!canSaveCsv" :title="!canSaveCsv ? (savingCsv ? '正在保存 CSV' : '暂无可保存的能量数据') : '导出监测数据为 CSV（时间戳 + 能量）'" @click="onSaveCsv">{{ savingCsv ? '保存中…' : '保存 CSV' }}</button>
           <button type="button" class="btn sm" :disabled="!canPause" :title="!canPause ? (energyState.monitoring ? (energyState.paused ? '已暂停' : '监控中无法暂停') : '未开始监控') : ''" @click="onPause">暂停</button>
           <button type="button" class="btn sm danger-soft" :disabled="!canStop" :title="energyState.busy ? '正在处理能量计请求' : !canStop ? '能量计未连接' : ''" @click="onStop">停止</button>
           <button type="button" class="btn sm ghost" :disabled="!canClear" :title="!canClear ? (energyState.shotCount === 0 ? '暂无数据' : '统计中无法清零') : ''" @click="onClear">清零</button>
@@ -467,6 +521,7 @@ onBeforeUnmount(() => { suspendEnergyStream() })
         <p v-if="wavelengthError" class="energy-hint-line hint-error">{{ wavelengthError }}</p>
         <div class="energy-buttons">
           <button type="button" class="btn primary" :disabled="!canStart" :title="!canStart ? (state === 'error' ? '设备连接异常' : state === 'warning' ? '设备被占用' : '请先检测设备') : ''" @click="onStart">{{ startLabel }}</button>
+          <button type="button" class="btn" :disabled="!canSaveCsv" :title="!canSaveCsv ? (savingCsv ? '正在保存 CSV' : '暂无可保存的能量数据') : '导出监测数据为 CSV（时间戳 + 能量）'" @click="onSaveCsv">{{ savingCsv ? '保存中…' : '保存 CSV' }}</button>
           <button type="button" class="btn" :disabled="!canPause" :title="!canPause ? (energyState.monitoring ? (energyState.paused ? '已暂停' : '监控中无法暂停') : '未开始监控') : ''" @click="onPause">暂停监控</button>
           <button type="button" class="btn" :disabled="!canStop" :title="energyState.busy ? '正在处理能量计请求' : !canStop ? '能量计未连接' : ''" @click="onStop">停止释放</button>
           <button type="button" class="btn" :disabled="!canClear" :title="!canClear ? (energyState.shotCount === 0 ? '暂无数据' : '统计中无法清零') : ''" @click="onClear">清零统计</button>
