@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 for _path in (str(ROOT), str(ROOT / 'web')):
@@ -242,36 +243,79 @@ class ManagerTests(unittest.TestCase):
 
 class ProbeTests(unittest.TestCase):
 
+    def _fake_ports(self, entries, transport='win32'):
+        ports = [ed._classify_serial_port(d, desc, hw) for d, desc, hw in entries]
+        ports.sort(key=ed._port_sort_key)
+        rec = next((p['device'] for p in ports if p['is_ftdi']), None) or next((p['device'] for p in ports if p['is_daq280']), None)
+        for p in ports:
+            p['recommended'] = bool(rec and p['device'] == rec)
+        return {'transport': transport, 'ports': ports, 'recommended_port': rec, 'warning': None}
+
+    def test_bluetooth_only_ports_not_detected_as_daq280(self):
+        fake = self._fake_ports([
+            ('COM3', r'\Device\BthModem1', r'\Device\BthModem1'),
+            ('COM4', '蓝牙链接上的标准串行 (COM4)', r'BTHENUM\{00001101}'),
+        ])
+        self.assertIsNone(fake['recommended_port'])
+        with patch.object(ed, 'list_serial_ports', return_value=fake):
+            result = ed.probe_daq280_displacement(config={'port': '', 'mock': False})
+        self.assertEqual(result['state'], 'error')
+        self.assertFalse(result['ready'])
+        self.assertEqual(result['devices'], [])
+        self.assertTrue(any('已忽略' in line for line in result['evidence']))
+
+    def test_ftdi_vcp_port_detected_alongside_bluetooth(self):
+        fake = self._fake_ports([
+            ('COM3', r'\Device\BthModem1', r'\Device\BthModem1'),
+            ('COM5', r'\Device\VCP0', r'\Device\VCP0'),
+        ])
+        self.assertEqual(fake['recommended_port'], 'COM5')
+        with patch.object(ed, 'list_serial_ports', return_value=fake):
+            result = ed.probe_daq280_displacement(config={'port': '', 'mock': False})
+        self.assertEqual(result['state'], 'ok')
+        self.assertTrue(result['ready'])
+        self.assertEqual(len(result['devices']), 1)
+        self.assertEqual(result['devices'][0]['device'], 'COM5')
+
     def test_configured_port_exists(self):
-        result = ed.probe_daq280_displacement(config={'port': 'COM3', 'mock': False})
+        fake = self._fake_ports([('COM5', 'USB Serial Port (COM5)', r'FTDIBUS\VID_0403+PID_6001')])
+        with patch.object(ed, 'list_serial_ports', return_value=fake):
+            result = ed.probe_daq280_displacement(config={'port': 'COM5', 'mock': False})
         self.assertEqual(result['id'], 'displacement')
         self.assertEqual(result['state'], 'ok')
+        self.assertTrue(result['ready'])
 
-    def test_configured_port_missing(self):
-        result = ed.probe_daq280_displacement(config={'port': 'COM999', 'mock': False})
+    def test_configured_bluetooth_port_rejected(self):
+        fake = self._fake_ports([('COM3', r'\Device\BthModem1', r'\Device\BthModem1')])
+        with patch.object(ed, 'list_serial_ports', return_value=fake):
+            result = ed.probe_daq280_displacement(config={'port': 'COM3', 'mock': False})
         self.assertEqual(result['state'], 'error')
         self.assertFalse(result['ready'])
 
-    def test_mock_mode(self):
-        result = ed.probe_daq280_displacement(config={'port': '', 'mock': True})
-        self.assertEqual(result['state'], 'ok')
+    def test_configured_port_missing(self):
+        fake = self._fake_ports([])
+        with patch.object(ed, 'list_serial_ports', return_value=fake):
+            result = ed.probe_daq280_displacement(config={'port': 'COM999', 'mock': False})
+        self.assertEqual(result['state'], 'error')
+        self.assertFalse(result['ready'])
 
-    def test_detected_ports(self):
-        result = ed.probe_daq280_displacement(config={'port': '', 'mock': False})
-        # 本机若存在串口则 ok，否则 warning/error
-        self.assertIn(result['state'], ('ok', 'warning', 'error'))
+    def test_saved_mock_flag_does_not_fake_real_hardware(self):
+        fake = self._fake_ports([('COM3', r'\Device\BthModem1', r'\Device\BthModem1')])
+        with patch.object(ed, 'list_serial_ports', return_value=fake):
+            result = ed.probe_daq280_displacement(config={'port': '', 'mock': True})
+        self.assertEqual(result['state'], 'error')
+        self.assertFalse(result['ready'])
 
-    def test_manager_running(self):
+    def test_manager_running_mock_reports_warning(self):
         manager, _ = _make_manager()
         self.addCleanup(manager.stop)
         manager.start()
         _wait_for(manager, 'sample_count', 1)
         result = ed.probe_daq280_displacement(manager=manager)
-        self.assertEqual(result['state'], 'ok')
+        self.assertEqual(result['state'], 'warning')
         self.assertTrue(result['ready'])
 
     def test_probe_is_readonly(self):
-        # 探针不应打开串口：连续调用安全且返回字典
         for _ in range(3):
             result = ed.probe_daq280_displacement(config={'port': '', 'mock': False})
             self.assertIsInstance(result, dict)
@@ -309,6 +353,12 @@ class ServerRouteTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('displacement_route_server', os.path.join(web_dir, 'server.py'))
         cls.server = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.server)
+        # 隔离路由测试的配置与管理器到临时目录，绝不污染工作区 data/displacement_config.json
+        cls._tmp_dir = tempfile.TemporaryDirectory()
+        cls._isolated_config = ed.DisplacementConfig(data_dir=cls._tmp_dir.name)
+        cls._isolated_manager = ed.DisplacementManager(config=cls._isolated_config)
+        cls.server.DISPLACEMENT_CONFIG = cls._isolated_config
+        cls.server.DISPLACEMENT_MANAGER = cls._isolated_manager
         cls.handler = cls.server.Handler
         cls.httpd = ThreadingHTTPServer(('127.0.0.1', 0), cls.handler)
         cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
@@ -317,8 +367,10 @@ class ServerRouteTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        cls._isolated_manager.shutdown()
         cls.httpd.shutdown()
         cls.httpd.server_close()
+        cls._tmp_dir.cleanup()
         sys.modules.pop('backend_api', None)
         sys.modules.pop('real_backend', None)
 
@@ -339,7 +391,6 @@ class ServerRouteTests(unittest.TestCase):
         return {'code': resp.status}, resp.read(), {}
 
     def test_get_status_ports_config(self):
-        from simlibs_ui.experiment_displacement import DISPLACEMENT_MANAGER, DISPLACEMENT_CONFIG
         handler = self.handler
         status, _, hdrs = self._direct(handler, '/api/experiment/displacement/status')
         self.assertEqual(status['code'], 200)
@@ -347,7 +398,7 @@ class ServerRouteTests(unittest.TestCase):
         self.assertEqual(status['code'], 200)
         status, _, _ = self._direct(handler, '/api/experiment/displacement/config')
         self.assertEqual(status['code'], 200)
-        self.assertEqual(DISPLACEMENT_CONFIG.get_config()['mode'], 'single_cont')
+        self.assertEqual(self._isolated_config.get_config()['mode'], 'single_cont')
 
     def test_post_config_and_validation(self):
         handler = self.handler
