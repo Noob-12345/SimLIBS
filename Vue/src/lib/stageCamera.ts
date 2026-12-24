@@ -1,0 +1,213 @@
+import { reactive, shallowRef, watch } from 'vue'
+
+export type CameraRotation = 0 | 90 | 180 | 270
+
+export interface CameraDeviceInfo { deviceId: string; label: string }
+
+export interface StageCameraConfig {
+  deviceId: string
+  opacity: number       // 0.15..1.0，默认 0.65
+  rotation: CameraRotation // 0|90|180|270，默认 0
+  flipH: boolean        // 默认 false
+  flipV: boolean        // 默认 false
+  scale: number         // 0.4..3.0，默认 1.0
+  offsetX: number       // -100..100（百分比），默认 0
+  offsetY: number       // -100..100（百分比），默认 0
+}
+
+const STORAGE_KEY = 'simlibs.stageCamera.v1'
+
+const DEFAULT_CONFIG: StageCameraConfig = {
+  deviceId: '',
+  opacity: 0.65,
+  rotation: 0,
+  flipH: false,
+  flipV: false,
+  scale: 1,
+  offsetX: 0,
+  offsetY: 0,
+}
+
+const ROTATIONS: readonly CameraRotation[] = [0, 90, 180, 270]
+
+function clamp(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min
+  return Math.min(max, Math.max(min, value))
+}
+
+function loadConfig(): StageCameraConfig {
+  try {
+    const raw = typeof localStorage === 'undefined' ? '' : localStorage.getItem(STORAGE_KEY)
+    if (!raw) return { ...DEFAULT_CONFIG }
+    const parsed = JSON.parse(raw) as Partial<StageCameraConfig> | null
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG }
+    return {
+      deviceId: typeof parsed.deviceId === 'string' ? parsed.deviceId : '',
+      opacity: clamp(Number(parsed.opacity), 0.15, 1),
+      rotation: ROTATIONS.includes(parsed.rotation as CameraRotation) ? parsed.rotation as CameraRotation : 0,
+      flipH: Boolean(parsed.flipH),
+      flipV: Boolean(parsed.flipV),
+      scale: clamp(Number(parsed.scale), 0.4, 3),
+      offsetX: clamp(Number(parsed.offsetX), -100, 100),
+      offsetY: clamp(Number(parsed.offsetY), -100, 100),
+    }
+  } catch {
+    return { ...DEFAULT_CONFIG }
+  }
+}
+
+// 切勿深度代理 MediaStream：使用 shallowRef 保持流对象原样。
+export const stageCameraStream = shallowRef<MediaStream | null>(null)
+export const stageCameraConfig = reactive<StageCameraConfig>(loadConfig())
+export const stageCameraState = reactive({
+  supported: Boolean(typeof navigator !== 'undefined' && navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function'),
+  active: false,
+  busy: false,
+  devices: [] as CameraDeviceInfo[],
+  activeDeviceId: '',
+  activeLabel: '',
+  resolution: '',
+  error: '',
+})
+
+watch(stageCameraConfig, (value) => {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(value))
+  } catch { /* localStorage 不可用时静默忽略 */ }
+}, { deep: true })
+
+let startToken = 0
+
+export function pickPreferredDeviceId(devices: CameraDeviceInfo[], savedId: string): string {
+  if (savedId && devices.some(device => device.deviceId === savedId)) return savedId
+  const external = devices.find(device => !/xiaomi|integrated|built-in|internal|laptop|facetime/i.test(device.label))
+  if (external) return external.deviceId
+  return devices[0]?.deviceId ?? ''
+}
+
+async function stopTracksOnly(stream: MediaStream | null): Promise<void> {
+  if (!stream) return
+  for (const track of stream.getTracks()) {
+    try { track.stop() } catch { /* 释放失败时忽略 */ }
+  }
+}
+
+function friendlyCameraError(error: unknown): string {
+  const name = (error as { name?: string } | null)?.name ?? ''
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') return '未授予摄像头权限，请在弹窗或 Windows 隐私设置中允许访问'
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') return '未检测到可用摄像头，请确认 USB 摄像头已连接'
+  if (name === 'NotReadableError' || name === 'TrackStartError') return '摄像头正被其他程序占用，请先关闭占用软件后重试'
+  return error instanceof Error ? error.message : String(error)
+}
+
+export async function refreshStageCameras(): Promise<CameraDeviceInfo[]> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') {
+    stageCameraState.devices = []
+    return []
+  }
+  let devices: MediaDeviceInfo[] = []
+  try {
+    devices = await navigator.mediaDevices.enumerateDevices()
+  } catch {
+    devices = []
+  }
+  const inputs = devices.filter(device => device.kind === 'videoinput')
+  const list: CameraDeviceInfo[] = inputs.map((device, index) => ({
+    deviceId: device.deviceId,
+    label: device.label || '摄像头 ' + (index + 1),
+  }))
+  stageCameraState.devices = list
+  return list
+}
+
+export async function startStageCamera(deviceId?: string): Promise<boolean> {
+  if (!stageCameraState.supported) {
+    stageCameraState.error = '当前运行环境不支持摄像头访问'
+    return false
+  }
+  const token = ++startToken
+  stageCameraState.busy = true
+  stageCameraState.error = ''
+  try {
+    // Windows UVC 摄像头不可二次并发打开，先停旧流再开新流。
+    await stopTracksOnly(stageCameraStream.value)
+    if (stageCameraState.devices.length === 0) await refreshStageCameras()
+    const targetId = deviceId !== undefined ? deviceId : pickPreferredDeviceId(stageCameraState.devices, stageCameraConfig.deviceId)
+    const primary: MediaStreamConstraints = targetId
+      ? { video: { deviceId: { exact: targetId }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false }
+      : { video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false }
+    let stream: MediaStream | null = null
+    try {
+      stream = await navigator.mediaDevices.getUserMedia(primary)
+    } catch (error) {
+      if (targetId && error instanceof DOMException && (error.name === 'OverconstrainedError' || error.name === 'NotFoundError')) {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false })
+      } else {
+        throw error
+      }
+    }
+    if (token !== startToken) {
+      await stopTracksOnly(stream)
+      return false
+    }
+    stageCameraStream.value = stream
+    const track = stream.getVideoTracks()[0]
+    if (track) {
+      const settings = track.getSettings()
+      stageCameraState.activeDeviceId = typeof settings.deviceId === 'string' ? settings.deviceId : ''
+      stageCameraState.resolution = (settings.width ?? '?') + '×' + (settings.height ?? '?')
+      if (stageCameraState.activeDeviceId) stageCameraConfig.deviceId = stageCameraState.activeDeviceId
+      track.onended = () => {
+        if (stageCameraStream.value === stream) {
+          stageCameraStream.value = null
+          stageCameraState.active = false
+          stageCameraState.resolution = ''
+          stageCameraState.error = '摄像头连接已断开，请检查 USB 线缆后重试'
+        }
+      }
+    }
+    await refreshStageCameras()
+    stageCameraState.activeLabel = stageCameraState.devices.find(device => device.deviceId === stageCameraState.activeDeviceId)?.label ?? stageCameraState.activeLabel
+    stageCameraState.active = true
+    return true
+  } catch (error) {
+    stageCameraState.error = friendlyCameraError(error)
+    return false
+  } finally {
+    if (token === startToken) stageCameraState.busy = false
+  }
+}
+
+export function stopStageCamera(): void {
+  startToken++
+  void stopTracksOnly(stageCameraStream.value)
+  stageCameraStream.value = null
+  stageCameraState.active = false
+  stageCameraState.busy = false
+  stageCameraState.resolution = ''
+  stageCameraState.error = ''
+}
+
+export function resetStageCameraTransform(): void {
+  stageCameraConfig.opacity = 0.65
+  stageCameraConfig.rotation = 0
+  stageCameraConfig.flipH = false
+  stageCameraConfig.flipV = false
+  stageCameraConfig.scale = 1
+  stageCameraConfig.offsetX = 0
+  stageCameraConfig.offsetY = 0
+}
+
+let deviceChangeListener: ((event: Event) => void) | null = null
+deviceChangeListener = () => { void refreshStageCameras() }
+if (typeof navigator !== 'undefined' && navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
+  navigator.mediaDevices.addEventListener('devicechange', deviceChangeListener)
+}
+
+export function disposeStageCamera(): void {
+  stopStageCamera()
+  if (deviceChangeListener && typeof navigator !== 'undefined' && navigator.mediaDevices && typeof navigator.mediaDevices.removeEventListener === 'function') {
+    navigator.mediaDevices.removeEventListener('devicechange', deviceChangeListener)
+    deviceChangeListener = null
+  }
+}

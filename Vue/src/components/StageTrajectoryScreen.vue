@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { buildArrowPath, computeScreenGeometry, SCREEN_VIEW_BOX, SCREEN_VB_W, SCREEN_VB_H, type ScreenFrame, type TrailRenderSegment } from '../lib/stageTrajectory'
 import { TRAIL_LEGEND_MOCK } from '../lib/stageTrailText'
+import { stageCameraConfig, stageCameraState, stageCameraStream } from '../lib/stageCamera'
 
 const props = defineProps<{
   points: Array<[number, number]>
@@ -221,8 +222,65 @@ function onMouseDown(event: MouseEvent) {
 </script>
 
 
+// ---- 瀹炲儭鎽勫儚澶村疄鏅儗锛氫笌 SVG 杞ㄨ抗 1:1 鑱斿姩缂╂斁/骞崇Щ ----
+const stageBox = ref<HTMLElement | null>(null)
+const cameraVideo = ref<HTMLVideoElement | null>(null)
+const cameraBox = reactive({ w: 0, h: 0 })
+let cameraObserver: ResizeObserver | null = null
+const cameraActive = computed(() => stageCameraState.active)
+
+const cameraWorldStyle = computed(() => {
+  const fitted = Math.min(cameraBox.w / SCREEN_VB_W, cameraBox.h / SCREEN_VB_H)
+  const ox = (cameraBox.w - SCREEN_VB_W * fitted) / 2
+  const oy = (cameraBox.h - SCREEN_VB_H * fitted) / 2
+  return {
+    width: (SCREEN_VB_W * fitted).toFixed(2) + 'px',
+    height: (SCREEN_VB_H * fitted).toFixed(2) + 'px',
+    transformOrigin: '0 0',
+    transform: 'translate(' + (ox + panX.value * fitted).toFixed(2) + 'px, ' + (oy + panY.value * fitted).toFixed(2) + 'px) scale(' + zoom.value.toFixed(4) + ')',
+  }
+})
+
+const cameraVideoStyle = computed(() => {
+  const cfg = stageCameraConfig
+  return {
+    opacity: String(cfg.opacity),
+    transform: 'translate(' + cfg.offsetX + '%, ' + cfg.offsetY + '%) scale(' + (cfg.scale * (cfg.flipH ? -1 : 1)) + ', ' + (cfg.scale * (cfg.flipV ? -1 : 1)) + ') rotate(' + cfg.rotation + 'deg)',
+  }
+})
+
+watch([cameraVideo, stageCameraStream], ([el, stream]) => {
+  if (!el) return
+  el.srcObject = stream ?? null
+  if (stream) void el.play().catch(() => {})
+}, { flush: 'post', immediate: true })
+
+onMounted(() => {
+  if (typeof ResizeObserver === 'undefined' || !stageBox.value) return
+  cameraObserver = new ResizeObserver((entries) => {
+    const entry = entries[0]
+    if (!entry) return
+    cameraBox.w = entry.contentRect.width
+    cameraBox.h = entry.contentRect.height
+  })
+  cameraObserver.observe(stageBox.value)
+})
+
+onBeforeUnmount(() => {
+  cameraObserver?.disconnect()
+  cameraObserver = null
+  if (cameraVideo.value) cameraVideo.value.srcObject = null
+})
+
+
 <template>
-    <div class="console-screen stage-trajectory-screen" :class="{ 'is-moving': isMoving, 'is-compact': compact, 'is-panning': isPanning }">
+    <div class="console-screen stage-trajectory-screen" :class="{ 'is-moving': isMoving, 'is-compact': compact, 'is-panning': isPanning, 'has-camera': cameraActive }">
+    <div ref="stageBox" class="screen-stage-box">
+    <div v-if="cameraActive" class="camera-backdrop" aria-hidden="true">
+      <div class="camera-world" :style="cameraWorldStyle">
+        <video ref="cameraVideo" class="camera-video" autoplay playsinline muted :style="cameraVideoStyle" />
+      </div>
+    </div>
     <svg class="screen-art" :viewBox="SCREEN_VIEW_BOX" preserveAspectRatio="xMidYMid meet" aria-hidden="true"
       @wheel="onWheel" @dblclick="resetView" @pointerdown="startPan" @pointermove="onPointerMove"
       @pointerup="endPan" @pointercancel="endPan" @lostpointercapture="endPan" @mousedown="onMouseDown">
@@ -269,6 +327,7 @@ function onMouseDown(event: MouseEvent) {
       </g>
       </g>
     </svg>
+    </div>
     <div class="hud hud-tl" :title="instructionPreview">
       <b>{{ patternTitle }}</b>
       <span class="hud-code">{{ hudCode }}</span>
@@ -324,6 +383,19 @@ function onMouseDown(event: MouseEvent) {
   pointer-events: none;
 }
 .screen-art { position: relative; z-index: 1; display: block; width: 100%; height: 100%; cursor: grab; user-select: none }
+.screen-stage-box { position: relative; width: 100%; height: 100%; overflow: hidden }
+.camera-backdrop { position: absolute; inset: 0; z-index: 0; pointer-events: none; overflow: hidden }
+.camera-world { position: absolute; left: 0; top: 0 }
+.camera-video { width: 100%; height: 100%; object-fit: contain; display: block; transform-origin: center center }
+.stage-trajectory-screen.has-camera::before { opacity: .16 }
+.stage-trajectory-screen.has-camera .hud-tl,
+.stage-trajectory-screen.has-camera .hud-br,
+.stage-trajectory-screen.has-camera .trail-legend {
+  background: color-mix(in srgb, var(--panel) 78%, transparent);
+  padding: 1px 6px;
+  border-radius: 5px;
+  backdrop-filter: blur(4px);
+}
 .stage-trajectory-screen.is-panning .screen-art { cursor: grabbing }
 .trace {
   fill: none;

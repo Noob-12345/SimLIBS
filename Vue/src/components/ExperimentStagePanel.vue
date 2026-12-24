@@ -30,10 +30,39 @@ import StageTrajectoryScreen from './StageTrajectoryScreen.vue'
 import StageTrajectoryControls from './StageTrajectoryControls.vue'
 import AppIcon from './AppIcon.vue'
 import StageLimitCalibrationModal from './StageLimitCalibrationModal.vue'
+import { stageCameraConfig, stageCameraState, refreshStageCameras, startStageCamera, stopStageCamera, resetStageCameraTransform, type CameraRotation } from '../lib/stageCamera'
 
 // 嵌入到 ExperimentPage 详情视图时由页面统一展示错误与提示，避免双份文本。
 // compactWorkbench 用于联合实验工作台左列：隐藏联动扩展位并强制单列紧凑排布。
 defineProps<{ hideMessages?: boolean; compactWorkbench?: boolean }>()
+
+// 瀹炲儭鎽勫儚澶村疄鏅儗闈㈡澘
+const cameraBarOpen = ref(false)
+function onToggleCameraButton() {
+  if (!stageCameraState.active) {
+    cameraBarOpen.value = true
+    void startStageCamera()
+  } else {
+    cameraBarOpen.value = !cameraBarOpen.value
+  }
+}
+function onCameraDeviceChange(nextId: string) {
+  stageCameraConfig.deviceId = nextId
+  if (stageCameraState.active) void startStageCamera(nextId)
+}
+function onCameraToggle() {
+  if (stageCameraState.active) void stopStageCamera()
+  else void startStageCamera()
+}
+function onCameraClose() {
+  cameraBarOpen.value = false
+}
+function onCameraReset() {
+  resetStageCameraTransform()
+}
+function onCameraRotation(rotation: CameraRotation) {
+  stageCameraConfig.rotation = rotation
+}
 
 // 需要控制卡连接的操作在未初始化时禁用，避免误点报未初始化。
 const needsConnection = computed(() => !state.initialized)
@@ -107,6 +136,7 @@ onMounted(() => {
   // 位移平台独立页也实时收到位移传感器示数；未连接不会建立额外 SSE。
   resumeDisplacementStream()
   void ensureDisplacementConnected()
+  if (stageCameraState.supported && stageCameraState.devices.length === 0) void refreshStageCameras()
 })
 
 // Plan control changes (pattern/travel/cycles/line mode) release the home hold
@@ -820,6 +850,17 @@ function onLevelStage() {
         </span>
       </div>
       <div class="console-topbar-actions">
+        <button
+          type="button"
+          class="console-mini stage-camera-mini"
+          :class="{ 'is-active': stageCameraState.active, 'is-open': cameraBarOpen }"
+          :aria-pressed="stageCameraState.active"
+          :title="stageCameraState.active ? '展开或收起实景摄像头对齐设置' : '开启 USB 摄像头实时画面作为轨迹图背景'"
+          @click="onToggleCameraButton"
+        >
+          <AppIcon name="camera" :size="13" aria-hidden="true" />
+          <span>{{ stageCameraState.active ? '实景背景' : '摄像头' }}</span>
+        </button>
         <button type="button" class="console-mini" :disabled="needsConnection || state.busy || state.calibrating" :title="state.busy ? '正在执行其他操作' : '双轴同时回零到机械原点'" @click="onHomeBoth">双轴回零</button>
         <button
           type="button"
@@ -876,6 +917,56 @@ function onLevelStage() {
       :compact="compactWorkbench"
       :displacement-readout="stageDisplacementReadout"
     />
+    <div v-if="cameraBarOpen" class="stage-camera-bar" role="region" aria-label="轨迹图实景摄像头设置">
+      <div class="stage-camera-row">
+        <select class="stage-camera-select" :value="stageCameraConfig.deviceId" @change="onCameraDeviceChange(($event.target as HTMLSelectElement).value)">
+          <option v-if="stageCameraState.devices.length === 0" value="" disabled>未检测到摄像头</option>
+          <option v-for="device in stageCameraState.devices" :key="device.deviceId" :value="device.deviceId">{{ device.label }}</option>
+        </select>
+        <button type="button" class="console-mini stage-camera-refresh" title="刷新设备列表" aria-label="刷新设备列表" @click="void refreshStageCameras()"><AppIcon name="refresh" :size="12" aria-hidden="true" /></button>
+        <button type="button" class="console-mini" :class="{ 'is-active': stageCameraState.active }" @click="onCameraToggle">
+          {{ stageCameraState.active ? '关闭摄像头' : (stageCameraState.busy ? '连接中…' : '开启实景') }}
+        </button>
+        <span class="stage-camera-status">{{ stageCameraState.resolution || stageCameraState.activeLabel || '未开启' }}</span>
+        <button type="button" class="console-mini stage-camera-collapse" @click="onCameraClose">收起</button>
+      </div>
+      <p v-if="stageCameraState.error" class="stage-camera-error">{{ stageCameraState.error }}</p>
+      <div class="stage-camera-row stage-camera-tune">
+        <label class="stage-camera-field">
+          <span>透明度</span>
+          <input type="range" min="0.15" max="1" step="0.05" :value="stageCameraConfig.opacity" @input="stageCameraConfig.opacity = Number(($event.target as HTMLInputElement).value)" />
+          <b>{{ Math.round(stageCameraConfig.opacity * 100) + '%' }}</b>
+        </label>
+        <div class="stage-camera-field stage-camera-rotation">
+          <span>旋转</span>
+          <button v-for="rotation in [0, 90, 180, 270] as CameraRotation[]" :key="rotation" type="button" class="console-mini" :class="{ 'is-active': stageCameraConfig.rotation === rotation }" @click="onCameraRotation(rotation)">{{ rotation }}°</button>
+        </div>
+        <label class="stage-camera-field stage-camera-toggle">
+          <span>水平翻转</span>
+          <input type="checkbox" :checked="stageCameraConfig.flipH" @change="stageCameraConfig.flipH = ($event.target as HTMLInputElement).checked" />
+        </label>
+        <label class="stage-camera-field stage-camera-toggle">
+          <span>垂直翻转</span>
+          <input type="checkbox" :checked="stageCameraConfig.flipV" @change="stageCameraConfig.flipV = ($event.target as HTMLInputElement).checked" />
+        </label>
+        <label class="stage-camera-field">
+          <span>画面缩放</span>
+          <input type="range" min="0.4" max="3" step="0.02" :value="stageCameraConfig.scale" @input="stageCameraConfig.scale = Number(($event.target as HTMLInputElement).value)" />
+          <b>{{ Math.round(stageCameraConfig.scale * 100) + '%' }}</b>
+        </label>
+        <label class="stage-camera-field">
+          <span>X 偏移</span>
+          <input type="range" min="-100" max="100" step="1" :value="stageCameraConfig.offsetX" @input="stageCameraConfig.offsetX = Number(($event.target as HTMLInputElement).value)" />
+          <b>{{ (stageCameraConfig.offsetX > 0 ? '+' : '') + stageCameraConfig.offsetX + '%' }}</b>
+        </label>
+        <label class="stage-camera-field">
+          <span>Y 偏移</span>
+          <input type="range" min="-100" max="100" step="1" :value="stageCameraConfig.offsetY" @input="stageCameraConfig.offsetY = Number(($event.target as HTMLInputElement).value)" />
+          <b>{{ (stageCameraConfig.offsetY > 0 ? '+' : '') + stageCameraConfig.offsetY + '%' }}</b>
+        </label>
+        <button type="button" class="console-mini" @click="onCameraReset">复位对齐</button>
+      </div>
+    </div>
 
     <!-- 超限告警：稳定停留 5 秒（不随 100 ms SSE 秒清），位于轨迹示意图正下方 -->
     <div v-if="stageBoundsError" class="stage-bounds-alert" role="alert">
@@ -1105,6 +1196,29 @@ function onLevelStage() {
 .console-mini.stage-level-mini.is-level { border-color: color-mix(in srgb, var(--good) 55%, var(--border)); background: color-mix(in srgb, var(--good) 12%, var(--panel)); color: var(--text); font-weight: 600 }
 .console-mini.stage-level-mini.is-tilted { border-color: color-mix(in srgb, var(--runtime-warning) 60%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 12%, var(--panel)); color: var(--text); font-weight: 600 }
 .console-mini.stage-level-mini.is-error { border-color: color-mix(in srgb, var(--bad) 60%, var(--border)); background: color-mix(in srgb, var(--bad) 12%, var(--panel)); color: var(--bad); font-weight: 600 }
+
+/* 瀹炲儭鎽勫儚澶村疄鏅儗瀵归綈鏉?*/
+.stage-camera-bar { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 2px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft) }
+.stage-camera-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
+.stage-camera-select { height: 28px; max-width: 180px; padding: 0 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); font-family: var(--font-ui); font-size: var(--text-aux) }
+.stage-camera-refresh { min-height: 28px; padding: 2px 7px }
+.stage-camera-status { font-size: var(--text-meta); color: var(--muted); font-family: var(--font-ui); white-space: nowrap }
+.stage-camera-collapse { min-height: 28px; padding: 2px 8px }
+.stage-camera-error { margin: 0; padding: 4px 8px; border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--border)); border-radius: 6px; background: color-mix(in srgb, var(--bad) 12%, var(--panel)); color: var(--bad); font-size: var(--text-aux); line-height: 1.35; font-weight: 600; font-family: var(--font-ui) }
+.stage-camera-tune { row-gap: 6px }
+.stage-camera-field { display: inline-flex; align-items: center; gap: 5px; min-width: 0 }
+.stage-camera-field > span { font-size: var(--text-aux); color: var(--muted); font-family: var(--font-ui); white-space: nowrap }
+.stage-camera-field input[type='range'] { width: 92px; accent-color: var(--accent) }
+.stage-camera-field b { font-size: var(--text-meta); color: var(--text); font-family: var(--font-ui); font-variant-numeric: tabular-nums; min-width: 34px; text-align: right }
+.stage-camera-rotation { gap: 4px }
+.stage-camera-rotation .console-mini { min-height: 26px; padding: 1px 7px; font-size: var(--text-meta) }
+.stage-camera-rotation .console-mini.is-active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); color: var(--accent-text); font-weight: 600 }
+.stage-camera-toggle input { width: 16px; height: 16px; accent-color: var(--accent) }
+.stage-panel.is-compact-workbench .stage-camera-bar { margin: 6px 0 0 }
+@media (max-width: 359px) {
+  .stage-camera-tune { flex-direction: column; align-items: stretch }
+  .stage-camera-field { width: 100% }
+}
 
 /* 图下次要历史操作 */
 .console-trail-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
