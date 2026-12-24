@@ -233,11 +233,6 @@ class ExperimentCoordinator:
 
         if use_energymeter and self._energy is not None:
             try:
-                try:
-                    n_avg = int((spec_params or {}).get('averages')
-                                or (spec_params or {}).get('averages_target') or 1)
-                except Exception:
-                    n_avg = 1
                 if hasattr(self._energy, 'set_collection_phase'):
                     try:
                         self._energy.set_collection_phase('pre_roll')
@@ -250,30 +245,26 @@ class ExperimentCoordinator:
                         pass
                 live_params = dict(self._energy_params)
                 live_params.pop('duration_s', None)
-                if n_avg > 1 and hasattr(self._energy, 'start_deferred'):
-                    # 多次平均模式：光谱帧结构（每帧 N 个子发）尚未建立前继续静默门控，
-                    # 保证 9+1 逐发配对语义（该模式下 pre_roll 脉冲无法按帧归属）。
-                    self._energy.start_deferred(**live_params, clear_history=True)
-                else:
+                # 一键采集：无论 averages 多少，能量计一律立即进入实时可见监控（defer_display=False）
+                started_live = False
+                try:
+                    self._energy.start(**live_params, defer_display=False, clear_history=True)
+                    started_live = True
+                except TypeError:
+                    # 测试桩等旧签名不接受 defer_display/clear_history：回退到 pause+clear+start
                     started_live = False
-                    try:
-                        self._energy.start(**live_params, defer_display=False, clear_history=True)
-                        started_live = True
-                    except TypeError:
-                        # 测试桩等旧签名不接受 defer_display/clear_history：回退到 pause+clear+start
-                        started_live = False
-                    if not started_live:
-                        if hasattr(self._energy, 'pause'):
-                            try:
-                                self._energy.pause()
-                            except Exception:
-                                pass
-                        if hasattr(self._energy, 'clear'):
-                            try:
-                                self._energy.clear()
-                            except Exception:
-                                pass
-                        self._energy.start(**live_params)
+                if not started_live:
+                    if hasattr(self._energy, 'pause'):
+                        try:
+                            self._energy.pause()
+                        except Exception:
+                            pass
+                    if hasattr(self._energy, 'clear'):
+                        try:
+                            self._energy.clear()
+                        except Exception:
+                            pass
+                    self._energy.start(**live_params)
                 self._energy_prepared = True
             except Exception as exc:
                 self._fail(exc, 'energy meter prep failed')

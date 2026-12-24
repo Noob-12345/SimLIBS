@@ -1656,9 +1656,6 @@ class EnergyMeterManager:
 
     def sync_sub_shots(self, shot_meta=None):
         """主动撮合：锁内抓 stop_event/provider，回调返回后锁内再查 identity 和非停止才接纳。"""
-        # 非静默顺序关联：补标 waiting_spectrum 期间遗留的未归属 pre_roll 真实脉冲
-        if self._per_shot_matching and not self._deferred_display:
-            self._backfill_pre_roll_sequential(time.monotonic(), shot_meta, 0.5)
         with self._lock:
             stop_event = self._stop_event
             provider = self._sub_shot_provider
@@ -1766,6 +1763,9 @@ class EnergyMeterManager:
             # 仅在光谱仪子发提供者已注册时启用逐发匹配，
             # 否则保持原有静默缓冲提升语义。
             self._per_shot_matching = self._sub_shot_provider is not None
+            # 非静默启动（defer_display=False）：一律启用顺序关联
+            if not was_deferred:
+                self._per_shot_matching = True
             self._collection_phase = phase
             if shot_meta_provider is not None:
                 self._shot_meta_provider = shot_meta_provider
@@ -1792,8 +1792,7 @@ class EnergyMeterManager:
                 # 静默门控：先提升静默缓冲中属于首帧的脉冲，再同步子发标签
                 self._promote_buffered_first_frame(trigger_mono, shot_meta, sync_window_s)
             else:
-                # 非静默启动：启用顺序关联并原地补标 waiting_spectrum 期间已写入的真实脉冲
-                self._per_shot_matching = True
+                # 非静默启动：原地补标 waiting_spectrum 期间已写入的真实脉冲
                 self._backfill_pre_roll_sequential(trigger_mono, shot_meta, sync_window_s)
             self.sync_sub_shots(shot_meta)
         else:

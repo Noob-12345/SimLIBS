@@ -2310,6 +2310,40 @@ class NonSilentReleaseTests(unittest.TestCase):
         self.assertEqual(real[0]['match_basis'], 'sequence')
         energy.stop()
 
+    def test_release_tags_only_last_pre_roll_and_later_syncs_do_not_steal(self):
+        # 3 条 pre_roll 脉冲在首帧前到达（averages=1）：release 只给最近 1 条打 Frame 1，
+        # 更早 2 条保留未打标；后续 sync_sub_shots 不得把它们偷走打成 Frame 2/3。
+        client = em.MockEnergyMeterClient(pulses=[1.0, 2.0, 3.0])
+        energy = em.EnergyMeterManager(client_factory=lambda dll, arch: client, interval=0.02)
+        energy.set_collection_phase('pre_roll')
+        energy.set_sub_shot_provider(lambda: [], averages_target=1)
+        energy.start(clear_history=True)
+        deadline = time.time() + 3
+        while time.time() < deadline and energy.status()['shot_count'] < 3:
+            time.sleep(0.02)
+        self.assertEqual(len(energy.status()['history']), 3)
+        energy.release_deferred_gate(trigger_mono=time.monotonic(),
+                                    shot_meta={'spec_run_id': 'run-3'})
+        history = energy.status()['history']
+        tagged = [p for p in history if p.get('match_basis') == 'sequence']
+        self.assertEqual(len(tagged), 1)
+        self.assertEqual(tagged[0]['value'], 3.0)
+        self.assertEqual(tagged[0]['spec_frame_index'], 1)
+        untagged = [p for p in history if p.get('value') in (1.0, 2.0)]
+        self.assertEqual(len(untagged), 2)
+        self.assertIsNone(untagged[0].get('match_basis'))
+        energy.sync_sub_shots({'spec_run_id': 'run-3'})
+        energy.sync_sub_shots({'spec_run_id': 'run-3'})
+        history = energy.status()['history']
+        tagged = [p for p in history
+                  if p.get('match_basis') == 'sequence' and not p.get('no_pulse')]
+        self.assertEqual(len(tagged), 1)
+        self.assertEqual(tagged[0]['value'], 3.0)
+        export_history = energy.get_export_history()
+        real = [p for p in export_history if not p.get('no_pulse')]
+        self.assertEqual([p['value'] for p in real], [1.0, 2.0, 3.0])
+        energy.stop()
+
 class SequentialLatencyTests(unittest.TestCase):
     """10 Hz 激光不同能量计延迟偏移都应零丢弃、按顺序关联。"""
 

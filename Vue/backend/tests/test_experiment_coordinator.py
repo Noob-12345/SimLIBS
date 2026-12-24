@@ -463,6 +463,17 @@ class FirstFrameTests(unittest.TestCase):
         self.assertTrue(self.energy.monitoring)
         self.coord.stop()
 
+    def test_one_click_with_averages_starts_live_monitoring(self):
+        # averages=5 同样必须实时可见启动（defer_display=False），绝不静默 start_deferred
+        self.coord.start('G,1,0,1', spec_params={'averages': 5})
+        start_calls = [c for c in self.energy.calls if c[0] == 'start']
+        self.assertTrue(start_calls)
+        self.assertFalse(start_calls[0][1].get('defer_display'))
+        self.assertFalse(any(c[0] == 'start_deferred' for c in self.energy.calls))
+        self.assertEqual(self.energy.collection_phase, 'pre_roll')
+        self.assertTrue(self.energy.monitoring)
+        self.coord.stop()
+
     def test_two_round_clears_previous_spectrum_and_energy(self):
         """两轮采集：第二轮 start_measure 清上轮光谱显示数据，
         start_deferred(clear_history=True) 清能量统计。"""
@@ -1190,17 +1201,22 @@ class OneClickLiveMonitoringTests(unittest.TestCase):
         history = energy.status()['history']
         self.assertGreaterEqual(len(history), 2)
         sequenced = [p for p in history if p.get('match_basis') == 'sequence']
-        self.assertGreaterEqual(len(sequenced), 2)
-        self.assertEqual(sequenced[0]['value'], 1.0)
-        self.assertEqual(sequenced[1]['value'], 2.0)
+        # release 只给最近 1 条 pre_roll 脉冲打 Frame 1，更早的 pre_roll 保留未打标
+        self.assertGreaterEqual(len(sequenced), 1)
+        self.assertEqual(sequenced[0]['value'], 2.0)
+        untagged = [p for p in history if p.get('value') == 1.0]
+        self.assertEqual(len(untagged), 1)
+        self.assertIsNone(untagged[0].get('match_basis'))
         client.pulses.append(3.0)
         self.assertTrue(_wait_for(lambda: energy.status()['shot_count'] >= 3, timeout=3))
         history = energy.status()['history']
         sequenced = [p for p in history if p.get('match_basis') == 'sequence']
-        self.assertEqual(len(sequenced), 3)
-        self.assertEqual(sequenced[2]['value'], 3.0)
+        self.assertEqual(len(sequenced), 2)
+        self.assertEqual(sequenced[1]['value'], 3.0)
+        self.assertEqual(sequenced[1]['spec_frame_index'], 2)
         export_history = energy.get_export_history()
-        self.assertGreaterEqual(len(export_history), 3)
+        real = [p for p in export_history if not p.get('no_pulse')]
+        self.assertEqual([p['value'] for p in real], [1.0, 2.0, 3.0])
         coord.stop()
         t.join(timeout=3)
 
