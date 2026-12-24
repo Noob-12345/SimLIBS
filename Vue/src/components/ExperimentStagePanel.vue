@@ -30,7 +30,7 @@ import StageTrajectoryScreen from './StageTrajectoryScreen.vue'
 import StageTrajectoryControls from './StageTrajectoryControls.vue'
 import AppIcon from './AppIcon.vue'
 import StageLimitCalibrationModal from './StageLimitCalibrationModal.vue'
-import { stageCameraConfig, stageCameraState, refreshStageCameras, startStageCamera, stopStageCamera, resetStageCameraTransform, type CameraRotation } from '../lib/stageCamera'
+import { stageCameraConfig, stageCameraState, refreshStageCameras, startStageCamera, stopStageCamera, resetStageCameraTransform, ensureStageCameraAutoStarted, type CameraRotation } from '../lib/stageCamera'
 
 // 嵌入到 ExperimentPage 详情视图时由页面统一展示错误与提示，避免双份文本。
 // compactWorkbench 用于联合实验工作台左列：隐藏联动扩展位并强制单列紧凑排布。
@@ -39,6 +39,10 @@ defineProps<{ hideMessages?: boolean; compactWorkbench?: boolean }>()
 // 实景摄像头背景控制
 const cameraBarOpen = ref(false)
 function onToggleCameraButton() {
+  if (stageCameraState.busy) {
+    cameraBarOpen.value = !cameraBarOpen.value
+    return
+  }
   if (!stageCameraState.active) {
     cameraBarOpen.value = true
     void startStageCamera()
@@ -52,7 +56,7 @@ function onCameraDeviceChange(nextId: string) {
   if (stageCameraState.active) void startStageCamera(nextId)
 }
 function onCameraToggle() {
-  if (stageCameraState.active) void stopStageCamera()
+  if (stageCameraState.active) stopStageCamera(true)
   else void startStageCamera()
 }
 function onCameraClose() {
@@ -137,7 +141,7 @@ onMounted(() => {
   // 位移平台独立页也实时收到位移传感器示数；未连接不会建立额外 SSE。
   resumeDisplacementStream()
   void ensureDisplacementConnected()
-  if (stageCameraState.supported && stageCameraState.devices.length === 0) void refreshStageCameras()
+  void ensureStageCameraAutoStarted()
 })
 
 // Plan control changes (pattern/travel/cycles/line mode) release the home hold
@@ -860,7 +864,7 @@ function onLevelStage() {
           @click="onToggleCameraButton"
         >
           <AppIcon name="camera" :size="13" aria-hidden="true" />
-          <span>{{ stageCameraState.active ? '实景背景' : '摄像头' }}</span>
+          <span>{{ stageCameraState.active ? '实景背景' : (stageCameraState.busy ? '连接摄像头…' : '摄像头') }}</span>
         </button>
         <button type="button" class="console-mini" :disabled="needsConnection || state.busy || state.calibrating" :title="state.busy ? '正在执行其他操作' : '双轴同时回零到机械原点'" @click="onHomeBoth">双轴回零</button>
         <button

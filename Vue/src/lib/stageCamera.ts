@@ -13,6 +13,7 @@ export interface StageCameraConfig {
   scale: number         // 0.4..3.0，默认 1.0
   offsetX: number       // -100..100（百分比），默认 0
   offsetY: number       // -100..100（百分比），默认 0
+  enabled: boolean      // 默认自动开启；仅当用户主动关闭后记住 false
 }
 
 const STORAGE_KEY = 'simlibs.stageCamera.v1'
@@ -26,6 +27,7 @@ const DEFAULT_CONFIG: StageCameraConfig = {
   scale: 1,
   offsetX: 0,
   offsetY: 0,
+  enabled: true,
 }
 
 const ROTATIONS: readonly CameraRotation[] = [0, 90, 180, 270]
@@ -50,6 +52,7 @@ function loadConfig(): StageCameraConfig {
       scale: clamp(Number(parsed.scale), 0.4, 3),
       offsetX: clamp(Number(parsed.offsetX), -100, 100),
       offsetY: clamp(Number(parsed.offsetY), -100, 100),
+      enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
     }
   } catch {
     return { ...DEFAULT_CONFIG }
@@ -77,6 +80,7 @@ watch(stageCameraConfig, (value) => {
 }, { deep: true })
 
 let startToken = 0
+let autoStartAttempted = false
 
 export function pickPreferredDeviceId(devices: CameraDeviceInfo[], savedId: string): string {
   if (savedId && devices.some(device => device.deviceId === savedId)) return savedId
@@ -125,6 +129,9 @@ export async function startStageCamera(deviceId?: string): Promise<boolean> {
     stageCameraState.error = '当前运行环境不支持摄像头访问'
     return false
   }
+  // 手动开启或切换设备时恢复默认开启偏好。
+  stageCameraConfig.enabled = true
+  autoStartAttempted = true
   const token = ++startToken
   stageCameraState.busy = true
   stageCameraState.error = ''
@@ -181,7 +188,16 @@ export async function startStageCamera(deviceId?: string): Promise<boolean> {
   }
 }
 
-export function stopStageCamera(): void {
+export async function ensureStageCameraAutoStarted(): Promise<void> {
+  if (!stageCameraState.supported) return
+  if (stageCameraState.devices.length === 0) await refreshStageCameras()
+  if (!stageCameraConfig.enabled || stageCameraState.active || stageCameraState.busy || autoStartAttempted) return
+  autoStartAttempted = true
+  await startStageCamera()
+}
+
+export function stopStageCamera(userClosed = false): void {
+  if (userClosed) stageCameraConfig.enabled = false
   startToken++
   void stopTracksOnly(stageCameraStream.value)
   stageCameraStream.value = null
@@ -202,7 +218,14 @@ export function resetStageCameraTransform(): void {
 }
 
 let deviceChangeListener: ((event: Event) => void) | null = null
-deviceChangeListener = () => { void refreshStageCameras() }
+deviceChangeListener = async () => {
+  await refreshStageCameras()
+  // 先开软件后插 USB 摄像头：设备就绪且用户未关闭时自动点亮实景背景。
+  if (stageCameraConfig.enabled && !stageCameraState.active && !stageCameraState.busy && stageCameraState.devices.length > 0) {
+    autoStartAttempted = false
+    void ensureStageCameraAutoStarted()
+  }
+}
 if (typeof navigator !== 'undefined' && navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
   navigator.mediaDevices.addEventListener('devicechange', deviceChangeListener)
 }
