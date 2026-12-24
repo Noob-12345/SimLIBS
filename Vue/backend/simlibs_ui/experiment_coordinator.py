@@ -233,22 +233,48 @@ class ExperimentCoordinator:
 
         if use_energymeter and self._energy is not None:
             try:
-                if hasattr(self._energy, 'start_deferred'):
-                    self._energy.start_deferred(**self._energy_params, clear_history=True)
-                    self._energy_prepared = True
-                elif hasattr(self._energy, 'start'):
-                    if hasattr(self._energy, 'pause'):
-                        try:
-                            self._energy.pause()
-                        except Exception:
-                            pass
-                    if hasattr(self._energy, 'clear'):
-                        try:
-                            self._energy.clear()
-                        except Exception:
-                            pass
-                    self._energy.start(**self._energy_params)
-                    self._energy_prepared = False
+                try:
+                    n_avg = int((spec_params or {}).get('averages')
+                                or (spec_params or {}).get('averages_target') or 1)
+                except Exception:
+                    n_avg = 1
+                if hasattr(self._energy, 'set_collection_phase'):
+                    try:
+                        self._energy.set_collection_phase('pre_roll')
+                    except Exception:
+                        pass
+                if hasattr(self._energy, 'set_shot_meta_provider'):
+                    try:
+                        self._energy.set_shot_meta_provider(self._shot_meta)
+                    except Exception:
+                        pass
+                live_params = dict(self._energy_params)
+                live_params.pop('duration_s', None)
+                if n_avg > 1 and hasattr(self._energy, 'start_deferred'):
+                    # 多次平均模式：光谱帧结构（每帧 N 个子发）尚未建立前继续静默门控，
+                    # 保证 9+1 逐发配对语义（该模式下 pre_roll 脉冲无法按帧归属）。
+                    self._energy.start_deferred(**live_params, clear_history=True)
+                else:
+                    started_live = False
+                    try:
+                        self._energy.start(**live_params, defer_display=False, clear_history=True)
+                        started_live = True
+                    except TypeError:
+                        # 测试桩等旧签名不接受 defer_display/clear_history：回退到 pause+clear+start
+                        started_live = False
+                    if not started_live:
+                        if hasattr(self._energy, 'pause'):
+                            try:
+                                self._energy.pause()
+                            except Exception:
+                                pass
+                        if hasattr(self._energy, 'clear'):
+                            try:
+                                self._energy.clear()
+                            except Exception:
+                                pass
+                        self._energy.start(**live_params)
+                self._energy_prepared = True
             except Exception as exc:
                 self._fail(exc, 'energy meter prep failed')
                 raise CoordinatorError('能量计预备失败：%s' % exc) from exc
@@ -322,7 +348,7 @@ class ExperimentCoordinator:
             self._active = True
             self._trigger_source = 'spectrometer'
             if self._use_energy:
-                self._message = '光谱仪已切换为 LIBS 模式，能量计静默待命，等待首帧光谱触发同步显示与位移…'
+                self._message = '光谱仪已就绪，能量计实时监控中，等待激光触发首帧光谱…'
             else:
                 self._message = '光谱仪已切换为 LIBS 模式，等待首帧光谱触发位移平台…'
             self._mono_start = time.monotonic()

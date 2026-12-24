@@ -2218,7 +2218,7 @@ class SequentialAssociationTests(unittest.TestCase):
 
 
 class SequentialEdgeCaseTests(unittest.TestCase):
-    def test_per_shot_timeout_skips_zero(self):
+    def test_per_shot_timeout_records_no_pulse_without_polluting_stats(self):
         client = em.MockEnergyMeterClient(pulses=[])
         orig_request = client.request
         def timeout_request(cmd, args=None, timeout=None):
@@ -2232,10 +2232,17 @@ class SequentialEdgeCaseTests(unittest.TestCase):
         energy.start_deferred(clear_history=True)
         energy.release_deferred_gate()
         deadline = time.time() + 2
-        while time.time() < deadline and len(energy.history) == 0:
+        while time.time() < deadline and not any(
+                p.get('no_pulse') for p in energy.get_export_history()):
             time.sleep(0.02)
+        export_history = energy.get_export_history()
+        self.assertTrue(any(p.get('no_pulse') for p in export_history))
+        self.assertTrue(all(p.get('value') == 0.0 for p in export_history if p.get('no_pulse')))
         self.assertEqual(len(energy.history), 0)
-        self.assertIsNone(energy._last_no_pulse_time)
+        self.assertEqual(energy.shot_count, 0)
+        self.assertIsNone(energy.mean)
+        self.assertIsNone(energy.rsd_percent)
+        self.assertIsNotNone(energy._last_no_pulse_time)
 
     def test_sync_sub_shots_rejects_stale_stop_event(self):
         import threading
@@ -2249,6 +2256,59 @@ class SequentialEdgeCaseTests(unittest.TestCase):
         self.assertEqual(len(n._pending_sub_shots), 0)
         self.assertEqual(len(n._seq_labels), 0)
 
+
+class NonSilentReleaseTests(unittest.TestCase):
+    # 非静默启动（defer_display=False）后 release_deferred_gate：保留前段全部脉冲并正确顺序关联。
+
+    def test_non_silent_start_release_preserves_all_pulses_and_sequences(self):
+        client = em.MockEnergyMeterClient(pulses=[1.0, 2.0, 3.0])
+        energy = em.EnergyMeterManager(client_factory=lambda dll, arch: client, interval=0.02)
+        energy.set_collection_phase('pre_roll')
+        energy.set_sub_shot_provider(lambda: [], averages_target=3)
+        status = energy.start(clear_history=True)  # 非静默：defer_display=False
+        self.assertFalse(energy._deferred_display)
+        self.assertTrue(status['monitoring'])
+        deadline = time.time() + 3
+        while time.time() < deadline and energy.status()['shot_count'] < 3:
+            time.sleep(0.02)
+        history = energy.status()['history']
+        self.assertEqual(len(history), 3)
+        self.assertEqual([p['value'] for p in history], [1.0, 2.0, 3.0])
+        # 首帧到达：原地补标顺序关联，绝不清空任何前段数据
+        energy.release_deferred_gate(trigger_mono=time.monotonic(),
+                                     shot_meta={'spec_run_id': 'run-1'})
+        history = energy.status()['history']
+        self.assertEqual(len(history), 3)
+        for i, p in enumerate(history):
+            self.assertEqual(p['match_basis'], 'sequence')
+            self.assertTrue(p['one_click'])
+            self.assertEqual(p['spec_frame_index'], 1)
+            self.assertEqual(p['spec_sub_shot_index'], i + 1)
+            self.assertEqual(p['seq_index'], i)
+            self.assertEqual(p['spec_run_id'], 'run-1')
+        self.assertEqual(energy._seq_idx, 3)
+        energy.stop()
+
+    def test_release_keeps_no_pulse_points_and_pre_roll_pulses(self):
+        client = em.MockEnergyMeterClient(pulses=[2.0])
+        energy = em.EnergyMeterManager(client_factory=lambda dll, arch: client, interval=0.02)
+        energy.set_collection_phase('pre_roll')
+        energy.set_sub_shot_provider(lambda: [], averages_target=1)
+        energy.start(clear_history=True)
+        deadline = time.time() + 2
+        while time.time() < deadline and not any(
+                p.get('no_pulse') for p in energy.get_export_history()):
+            time.sleep(0.02)
+        self.assertTrue(any(p.get('no_pulse') for p in energy.status()['trend_history']))
+        energy.release_deferred_gate(trigger_mono=time.monotonic(),
+                                    shot_meta={'spec_run_id': 'run-2'})
+        export_history = energy.get_export_history()
+        self.assertTrue(any(p.get('no_pulse') for p in export_history))
+        real = [p for p in export_history if not p.get('no_pulse')]
+        self.assertEqual(len(real), 1)
+        self.assertEqual(real[0]['value'], 2.0)
+        self.assertEqual(real[0]['match_basis'], 'sequence')
+        energy.stop()
 
 class SequentialLatencyTests(unittest.TestCase):
     """10 Hz 激光不同能量计延迟偏移都应零丢弃、按顺序关联。"""

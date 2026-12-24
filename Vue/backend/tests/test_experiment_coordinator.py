@@ -186,6 +186,10 @@ class FakeEnergy:
         self.connected = True
         self.monitoring = True
 
+    def release_deferred_gate(self, **kwargs):
+        self.calls.append(('release_deferred_gate', kwargs))
+        return self.status()
+
     def pause(self):
         self.paused = True
         self.monitoring = False
@@ -450,7 +454,13 @@ class FirstFrameTests(unittest.TestCase):
 
     def test_start_clears_energy_history_and_pushes_params(self):
         self.coord.start('G,1,0,1', energy_params={'wavelength_nm': 1064})
-        self.assertIn(('start_deferred', {'wavelength_nm': 1064, 'clear_history': True}), self.energy.calls)
+        start_calls = [c for c in self.energy.calls if c[0] == 'start']
+        self.assertTrue(start_calls)
+        self.assertEqual(start_calls[0][1].get('wavelength_nm'), 1064)
+        self.assertFalse(start_calls[0][1].get('defer_display'))
+        self.assertTrue(start_calls[0][1].get('clear_history'))
+        self.assertEqual(self.energy.collection_phase, 'pre_roll')
+        self.assertTrue(self.energy.monitoring)
         self.coord.stop()
 
     def test_two_round_clears_previous_spectrum_and_energy(self):
@@ -469,7 +479,8 @@ class FirstFrameTests(unittest.TestCase):
         self.coord.start('G,1,0,1')
         self.assertEqual(self.coord.status()['phase'], 'waiting_spectrum')
         self.assertGreater(len(self.energy.calls), energy_calls_before)
-        self.assertIn(('start_deferred', {'clear_history': True}), self.energy.calls)
+        start_calls = [c for c in self.energy.calls if c[0] == 'start' and c[1].get('clear_history')]
+        self.assertTrue(start_calls)
         self.coord.stop()
 
     def test_rejected_start_does_not_clear_old_data(self):
@@ -755,8 +766,12 @@ class FirstFrameTests(unittest.TestCase):
         self.coord.start('G,1,0,1', energy_params={'duration_s': 5.0, 'wavelength_nm': 1064})
         self.spec.emit_frame()
         self.assertTrue(_wait_for(lambda: self.coord.status()['phase'] == 'running'))
-        self.assertEqual(self.energy.calls[0][0], 'start_deferred')
-        self.assertEqual(self.energy.calls[0][1].get('duration_s'), 5.0)
+        start_calls = [c for c in self.energy.calls if c[0] == 'start']
+        self.assertTrue(start_calls)
+        self.assertNotIn('duration_s', start_calls[0][1])
+        release_calls = [c for c in self.energy.calls if c[0] == 'release_deferred_gate']
+        self.assertTrue(release_calls)
+        self.assertEqual(release_calls[0][1].get('duration_s'), 5.0)
         self.coord.stop()
     def test_real_acquiring_false_stops_without_first_frame(self):
         class AcquiringSpec(FakeSpec):
@@ -1119,6 +1134,77 @@ class GatedPulseClient(RecordingClient):
 
 
 
+class OneClickLiveMonitoringTests(unittest.TestCase):
+    # 一键采集非静默实时监控：等待首帧期间 no_pulse 点与真实脉冲均实时显示并保留。
+
+    def _run(self, spec, energy, spec_params=None):
+        stage = FakeStage()
+        watch = FakeWatch()
+        coord = ExperimentCoordinator(
+            stage_manager=stage, spectrometer_manager=spec,
+            energymeter_manager=energy, watch_manager=watch)
+        t = threading.Thread(
+            target=lambda: coord.start('G,1,0,1', spec_params=spec_params), daemon=True)
+        t.start()
+        _wait_for(lambda: energy.status()['connected'])
+        _wait_for(lambda: spec.measuring)
+        return coord, stage, t
+
+    def test_waiting_for_first_frame_records_no_pulse_points(self):
+        client = GatedClient(pulses=[1.0])
+        energy = em.EnergyMeterManager(client_factory=lambda dll, arch: client, interval=0.02)
+        spec = FakeSpec(defer_armed=True)
+        coord, stage, t = self._run(spec, energy)
+        deadline = time.time() + 2
+        while time.time() < deadline and not any(
+                p.get('no_pulse') for p in energy.get_export_history()):
+            time.sleep(0.02)
+        export_history = energy.get_export_history()
+        self.assertTrue(any(p.get('no_pulse') for p in export_history))
+        self.assertTrue(any(p.get('no_pulse') for p in energy.status()['trend_history']))
+        self.assertEqual(energy.status()['shot_count'], 0)
+        spec.release_armed()
+        spec.emit_frame()
+        client.release_pulses = True
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
+        self.assertTrue(_wait_for(lambda: energy.status()['shot_count'] >= 1))
+        coord.stop()
+        t.join(timeout=3)
+
+    def test_pulse_during_waiting_is_kept_and_sequenced_after_first_frame(self):
+        client = GatedClient(pulses=[1.0, 2.0])
+        energy = em.EnergyMeterManager(client_factory=lambda dll, arch: client, interval=0.02)
+        spec = FakeSpec(defer_armed=True)
+        coord, stage, t = self._run(spec, energy, spec_params={'frame_count': 5})
+        client.release_pulses = True
+        deadline = time.time() + 2
+        while time.time() < deadline and energy.status()['shot_count'] < 2:
+            time.sleep(0.02)
+        self.assertGreaterEqual(energy.status()['shot_count'], 2)
+        pre_roll_shots = [p for p in energy.status()['history'] if p.get('phase') == 'pre_roll']
+        self.assertGreaterEqual(len(pre_roll_shots), 2)
+        spec.release_armed()
+        spec.emit_frame()
+        self.assertTrue(_wait_for(lambda: coord.status()['phase'] == 'running'))
+        time.sleep(0.2)  # 等首帧 release/backfill 完成后再追加下一发，避免竞态
+        history = energy.status()['history']
+        self.assertGreaterEqual(len(history), 2)
+        sequenced = [p for p in history if p.get('match_basis') == 'sequence']
+        self.assertGreaterEqual(len(sequenced), 2)
+        self.assertEqual(sequenced[0]['value'], 1.0)
+        self.assertEqual(sequenced[1]['value'], 2.0)
+        client.pulses.append(3.0)
+        self.assertTrue(_wait_for(lambda: energy.status()['shot_count'] >= 3, timeout=3))
+        history = energy.status()['history']
+        sequenced = [p for p in history if p.get('match_basis') == 'sequence']
+        self.assertEqual(len(sequenced), 3)
+        self.assertEqual(sequenced[2]['value'], 3.0)
+        export_history = energy.get_export_history()
+        self.assertGreaterEqual(len(export_history), 3)
+        coord.stop()
+        t.join(timeout=3)
+
+
 class DeferredGateRaceTests(unittest.TestCase):
     """Deferred gate race: energy before/after first frame, shot 1 aligned with frame 1."""
     def test_base_energy_reset_when_energy_has_history(self):
@@ -1133,6 +1219,9 @@ class DeferredGateRaceTests(unittest.TestCase):
             def start_deferred(self, **kwargs):
                 self.real_shots = 0  # clear_history 后清零
                 return super().start_deferred(**kwargs)
+            def start(self, **kwargs):
+                self.real_shots = 0  # clear_history=True 后清零
+                return super().start(**kwargs)
             def emit_shot(self):
                 self.real_shots += 1
         energy = HistoryEnergy()
@@ -1183,7 +1272,8 @@ class DeferredGateRaceTests(unittest.TestCase):
         self.assertEqual(history[0]['value'], 1.0)
         self.assertTrue(history[0]['one_click'])
         self.assertEqual(history[0]['spec_frame_index'], 1)
-        self.assertEqual(history[0]['stage_x'], 0.0)  # read lands before motion starts
+        # 非静默实时：能量读值落在 running 阶段，位移坐标已采样（数值取决于实时时序）
+        self.assertIsNotNone(history[0]['stage_x'])
         coord.stop()
         t.join(timeout=3)
 
@@ -1205,7 +1295,7 @@ class DeferredGateRaceTests(unittest.TestCase):
         coord.stop()
         t.join(timeout=3)
 
-    def test_waiting_stop_discards_buffer(self):
+    def test_waiting_stop_preserves_realtime_shots(self):
         client = GatedClient(pulses=[1.0, 2.0])
         energy = em.EnergyMeterManager(client_factory=lambda dll, arch: client)
         spec = FakeSpec(defer_armed=True)
@@ -1215,9 +1305,11 @@ class DeferredGateRaceTests(unittest.TestCase):
         coord.stop()
         t.join(timeout=3)
         status = energy.status()
-        self.assertEqual(status['shot_count'], 0)
-        self.assertEqual(status['history'], [])
-        self.assertEqual(status['trend_history'], [])
+        # 非静默启动：等待首帧期间的真实脉冲已实时记录并保留
+        self.assertGreaterEqual(status['shot_count'], 1)
+        self.assertGreaterEqual(len(status['history']), 1)
+        export_history = energy.get_export_history()
+        self.assertGreaterEqual(len(export_history), status['shot_count'])
 
     def test_final_pulse_after_last_frame_captured_during_drain(self):
         # 最后一帧后 50–150 ms 才到达的真实脉冲，必须在能量计暂停前被排空捕获
