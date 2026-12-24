@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-24T06:35:35.394Z",
+  "collectedAt": "2026-12-24T10:29:34.220Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -12,14 +12,14 @@
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
       "bytes": 5371392,
-      "sha256": "50a38844358fc8b2eb2d6b9c6dae7b5569a94a32b3e0898e4d87613c27c53b4c"
+      "sha256": "0bb7710cd968c90a09fa9d17e7becb991fe9c249356b56dccaf6240774162ee5"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6341954,
-      "sha256": "4d385bae31b4072d713b8f7e65aaadf5c8f58d3854e7442d40b53b579101446c"
+      "bytes": 6343761,
+      "sha256": "1e1983e9127130e09682348f16c5c62a3153d292dae21bc1429cab89ce758a88"
     },
     {
       "kind": "python-backend-resource",
@@ -126,8 +126,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_stage.py",
-      "bytes": 68416,
-      "sha256": "6a309f19d2439b140668a8cc3ef7ef14ca07d3af3e3fbb868ca1d955a5b27700"
+      "bytes": 69019,
+      "sha256": "67b6950ccad553a0eb208ee49688b7105c829a32102a393e951ef5e6229cc86f"
     },
     {
       "kind": "python-backend-resource",
@@ -816,8 +816,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/stage_bridge/SimLIBS.StageBridge9030.exe",
-      "bytes": 38912,
-      "sha256": "49328b49206b521338f3e96eb5be110a12a45d3fb9f492fdf8aa6693402871e2"
+      "bytes": 40960,
+      "sha256": "24097713962ca185e469145064fad4f0055510d4a9f62c5c64540941ca2cca0b"
     },
     {
       "kind": "python-backend-resource",
