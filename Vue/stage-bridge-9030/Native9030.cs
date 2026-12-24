@@ -79,6 +79,9 @@ namespace SimLIBS.StageBridge
         /// <returns></returns>
         [DllImport("dfjzh9030dll.dll")]
         public static extern short ReadIOBit_9030(ushort Board_NO, short index);
+        // 读取控制卡最近一次错误号与功能号（GetErrorNo_9030，签名与 dfjzh9030dll.h 完全一致）
+        [DllImport("dfjzh9030dll.dll")]
+        public static extern short GetErrorNo_9030(ushort Board_NO, short CleanFlag, out uint ErrorNo, out uint FuncNo);
         // ---- DLL 搜索目录 ----
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool SetDllDirectory(string lpPathName);

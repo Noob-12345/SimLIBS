@@ -104,6 +104,10 @@ namespace SimLIBS.StageBridge
         private volatile bool _homing = false;
         /// <summary>回零诊断记录：动作前后原始轴状态/IO/位置/耗时/启动相关驱动返回值，供现场诊断。</summary>
         private volatile string _homeDiag = null;
+        /// <summary>最近一次 AbortAxis/AbortBoth 的时间戳（Stopwatch ticks），用于等待停止收敛。</summary>
+        private long _lastAbortTick = 0;
+        /// <summary>回零嵌套深度（脚本内 HOMEX/HOMEY 也算回零），供软限位看门狗豁免。</summary>
+        private int _homingDepth = 0;
         // ---- 软限位看门狗上次位置（float?，用于漂移判定的基线） ----
         private float? _guardPrevX;
         private float? _guardPrevY;
@@ -338,7 +342,7 @@ namespace SimLIBS.StageBridge
             {
                 RequireInitialized();
                 ct.ThrowIfCancellationRequested();
-                if (_softLimitsEnabled && !_calibrating && !(_homing || (_homeThread != null && _homeThread.IsAlive)))
+                if (_softLimitsEnabled && !_calibrating && !IsHomingActive())
                 {
                     if (axis == 0) _targetX = position;
                     else _targetY = position;
@@ -360,9 +364,63 @@ namespace SimLIBS.StageBridge
             }
         }
 
+        /// <summary>
+        /// 回零专用的下发封装：先下发，失败时读卡错误号；若卡仍在停止/运动过渡态
+        /// （Error 20/4），等待收敛后最多重试一次。命令已被卡接受（setPos=0 且 start=0）
+        /// 时绝不重发，保证严格单发不变量。
+        /// </summary>
+        private void MoveAxisForHome(ushort axis, float position, CancellationToken ct)
+        {
+            short posRet = 0, startRunRet = 0;
+            lock (_lock)
+            {
+                RequireInitialized();
+                ct.ThrowIfCancellationRequested();
+                lock (_dllLock)
+                {
+                    Native9030.SetAxisMotorOnOff_9030(_board_NO, axis, 0);
+                    posRet = Native9030.SetAxisPos_9030(_board_NO, axis, ToPulses(position));
+                    startRunRet = Native9030.StartAxis_9030(_board_NO, axis);
+                }
+                if (_homing)
+                {
+                    NoteDiag("回零下发 " + AxisName(axis) + " -> " + position.ToString("0.###") +
+                        "mm setPos=" + posRet + " start=" + startRunRet);
+                }
+            }
+            if (posRet == 0 && startRunRet == 0) return;   // 命令已被卡接受，绝不重发
+            uint errNo = 0, funcNo = 0;
+            TryReadCardError(1, out errNo, out funcNo);
+            NoteDiag("回零下发被拒 setPos=" + posRet + " start=" + startRunRet +
+                " errNo=" + errNo + " funcNo=" + funcNo);
+            if (errNo == 20 || errNo == 4)
+            {
+                // 卡仍在停止/运动过渡态：等待收敛后重试一次
+                WaitAbortSettle(axis, ct);
+                SleepWithCancel(ct, 50);
+                lock (_lock)
+                {
+                    RequireInitialized();
+                    ct.ThrowIfCancellationRequested();
+                    short rPos = 0, rStart = 0;
+                    lock (_dllLock)
+                    {
+                        Native9030.SetAxisMotorOnOff_9030(_board_NO, axis, 0);
+                        rPos = Native9030.SetAxisPos_9030(_board_NO, axis, ToPulses(position));
+                        rStart = Native9030.StartAxis_9030(_board_NO, axis);
+                    }
+                    NoteDiag("回零重试下发 setPos=" + rPos + " start=" + rStart);
+                }
+            }
+        }
+
         private void AbortAxis(ushort axis)
         {
-            lock (_dllLock) Native9030.AbortAxis_9030(_board_NO, axis);
+            lock (_dllLock)
+            {
+                Native9030.AbortAxis_9030(_board_NO, axis);
+                _lastAbortTick = Stopwatch.GetTimestamp();
+            }
         }
 
         private void AbortBoth()
@@ -371,6 +429,54 @@ namespace SimLIBS.StageBridge
             {
                 Native9030.AbortAxis_9030(_board_NO, 0);
                 Native9030.AbortAxis_9030(_board_NO, 1);
+                _lastAbortTick = Stopwatch.GetTimestamp();
+            }
+        }
+
+        /// <summary>回零是否进行中（含脚本内 HOMEX/HOMEY 的嵌套回零）。</summary>
+        private bool IsHomingActive()
+        {
+            return _homing || Thread.VolatileRead(ref _homingDepth) > 0
+                || (_homeThread != null && _homeThread.IsAlive);
+        }
+
+        /// <summary>
+        /// 等待 AbortAxis 的减速停止收敛：先等轴状态脱离「运动中」，再补足 50ms
+        /// （远超 9030 文档中 AbortAxis_9030 的 10ms 减速窗，彻底避开 Error 20「轴在停止过程」）。
+        /// </summary>
+        private void WaitAbortSettle(ushort axis, CancellationToken ct)
+        {
+            var sw = Stopwatch.StartNew();
+            while (ReadAxisState(axis) == 1)
+            {
+                if (sw.ElapsedMilliseconds >= 500) break;   // 上限 500ms
+                ct.ThrowIfCancellationRequested();
+                SleepWithCancel(ct, 10);
+            }
+            if (_lastAbortTick != 0)
+            {
+                long elapsedMs = (long)(Stopwatch.GetTimestamp() - _lastAbortTick) * 1000 / Stopwatch.Frequency;
+                long remaining = 50 - elapsedMs;
+                if (remaining > 0) SleepWithCancel(ct, (int)remaining);
+            }
+        }
+
+        /// <summary>读取控制卡最近一次错误号/功能号；旧版 DLL 无此导出时安全兜底。</summary>
+        private bool TryReadCardError(short cleanFlag, out uint errNo, out uint funcNo)
+        {
+            errNo = 0;
+            funcNo = 0;
+            lock (_dllLock)
+            {
+                try
+                {
+                    short ret = Native9030.GetErrorNo_9030(_board_NO, cleanFlag, out errNo, out funcNo);
+                    return ret == 1;
+                }
+                catch
+                {
+                    return false;   // 旧版 DLL 无此导出，避免崩溃
+                }
             }
         }
 
@@ -416,16 +522,27 @@ namespace SimLIBS.StageBridge
             RequireInitialized();
             lock (_lock)
             {
-                if (_homeThread != null && _homeThread.IsAlive)
+                if (_homing || (_homeThread != null && _homeThread.IsAlive))
                 {
                     return "回零正在执行，请稍候再试";
                 }
+                bool needAbort = (_scriptThread != null && _scriptThread.IsAlive)
+                    || (_calThread != null && _calThread.IsAlive)
+                    || ReadAxisState(0) == 1 || ReadAxisState(1) == 1;
                 if (_scriptCts != null) _scriptCts.Cancel();
                 if (_calCts != null) _calCts.Cancel();
-                AbortBoth();
+                if (needAbort) AbortBoth();
+                // 回零开始时清空看门狗位置基线，防止回零前后坐标跨零点导致误判漂移
+                _guardPrevX = null;
+                _guardPrevY = null;
+                // 提前置位 _homing，消除 JoinWorkers 期间 StartSoftLimitGuard 抢入的锁间隙
+                _homing = true;
             }
             if (!JoinWorkers(_scriptThread, _calThread))
+            {
+                lock (_lock) { _homing = false; }
                 return "旧任务尚未停止，请稍后重试回零";
+            }
             lock (_lock)
             {
                 _homeCts = new CancellationTokenSource();
@@ -471,6 +588,9 @@ namespace SimLIBS.StageBridge
                     finally
                     {
                         _homing = false;
+                        // 回零结束后清空看门狗位置基线，防止回零前后坐标跨零点导致误判漂移
+                        _guardPrevX = null;
+                        _guardPrevY = null;
                     }
                 });
                 _homeThread.IsBackground = true;
@@ -491,10 +611,10 @@ namespace SimLIBS.StageBridge
                 {
                     try { Thread.Sleep(20); } catch { break; }
                     if (!_initialized || !_softLimitsEnabled || _calibrating) continue;
-                    if (_homing || (_homeThread != null && _homeThread.IsAlive)) continue;
+                    if (IsHomingActive()) continue;
                     lock (_lock)
                     {
-                        if (_initialized && !_calibrating && !(_homing || (_homeThread != null && _homeThread.IsAlive)))
+                        if (_initialized && !_calibrating && !IsHomingActive())
                             CheckSoftLimits();
                     }
                 }
@@ -517,7 +637,7 @@ namespace SimLIBS.StageBridge
         /// <summary>20ms 看门狗：运动中实时位置到达/超过软限位立刻急停。</summary>
         private void CheckSoftLimits()
         {
-            if (_homing || (_homeThread != null && _homeThread.IsAlive)) return;
+            if (IsHomingActive()) return;
             try
             {
                 // X 轴
@@ -618,6 +738,7 @@ namespace SimLIBS.StageBridge
         /// </summary>
         private void HomeAxis(ushort axis, CancellationToken ct)
         {
+            Interlocked.Increment(ref _homingDepth);
             float userSpeed = axis == 0 ? _lastXSpeed : _lastYSpeed;
             float userAcc = axis == 0 ? _lastXAcc : _lastYAcc;
             short ioIndex = axis == 0 ? (short)1 : (short)4;
@@ -627,6 +748,8 @@ namespace SimLIBS.StageBridge
                 " state=" + ReadAxisState(axis) + " io=" + ReadIOBit(ioIndex));
             try
             {
+                // 等待可能存在的 AbortAxis 减速停止收敛后再下发，避免撞上 Error 20「轴在停止过程」
+                WaitAbortSettle(axis, ct);
                 SetAxisAcc(axis, 10);
                 SetAxisDec(axis, 10);
                 SetAxisVel(axis, 5);
@@ -651,7 +774,7 @@ namespace SimLIBS.StageBridge
                 {
                     float escStart = ReadAxisPos(axis);
                     float escTarget = escStart + 1f;
-                    MoveAxis(axis, escTarget, ct);
+                    MoveAxisForHome(axis, escTarget, ct);
                     WaitAxisStop(axis, escStart, escTarget, ct);
                     escapes++;
                     escIo = ReadIOBit(ioIndex);   // 退让后只读一次
@@ -692,6 +815,10 @@ namespace SimLIBS.StageBridge
             }
             finally
             {
+                Interlocked.Decrement(ref _homingDepth);
+                // 回零结束后清空看门狗位置基线，防止回零前后坐标跨零点导致误判漂移
+                _guardPrevX = null;
+                _guardPrevY = null;
                 // 无论成功、失败还是取消，都恢复限位保护，避免失败留下限位关闭
                 try { setAxisLim(axis); } catch { /* 停机阶段忽略硬件异常 */ }
                 if (userAcc > 0)
@@ -724,7 +851,7 @@ namespace SimLIBS.StageBridge
                 ct.ThrowIfCancellationRequested();
                 short state = ReadAxisState(axis);
                 if (state == 1) { started = true; break; }
-                if (Math.Abs(ReadAxisPos(axis) - startPos) >= 0.01f) { started = true; break; }   // 位置已变化视为已启动
+                if (state == 0 && Math.Abs(ReadAxisPos(axis) - startPos) >= 0.01f) { started = true; break; }   // 仅 state==0 且位置已变化才视为已启动
                 SleepWithCancel(ct, 20);
             }
             if (!started)
@@ -746,6 +873,8 @@ namespace SimLIBS.StageBridge
                 float pos = ReadAxisPos(axis);
                 if (state != 1)
                 {
+                    // Stop() 刚取消 ct 并 AbortBoth 后 state 落回 -4：先判取消，避免误报异常停止
+                    ct.ThrowIfCancellationRequested();
                     if (state == 0)
                     {
                         break;   // 正常停稳（state==0）
@@ -825,7 +954,7 @@ namespace SimLIBS.StageBridge
                 float step = Math.Min(20f, remaining);
                 float startPos = ReadAxisPos(axis);
                 float target = startPos - step;
-                MoveAxis(axis, target, ct);
+                MoveAxisForHome(axis, target, ct);
 
                 // 有界启动观察：同一指令最多观察 STARTUP_WINDOW_MS，期间绝不重复下发。
                 // state==1 或位置开始变化才算启动；命中限位立即返回；
@@ -849,7 +978,7 @@ namespace SimLIBS.StageBridge
                         NoteDiag("命中负限位 pos=" + hitPos.ToString("0.###") + " io=" + io + " state=" + state);
                         return true;
                     }
-                    if (state == 1 || Math.Abs(pos - startPos) >= 0.01f)
+                    if (state == 1 || (state == 0 && Math.Abs(pos - startPos) >= 0.01f))
                     {
                         started = true;
                         NoteDiag("启动确认 用时 " + startup.ElapsedMilliseconds + "ms state=" + state +
@@ -890,6 +1019,8 @@ namespace SimLIBS.StageBridge
                     }
                     if (state != 1)
                     {
+                        // Stop() 刚取消 ct 并 AbortBoth 后 state 落回 -4：先判取消，避免误报异常停止
+                        ct.ThrowIfCancellationRequested();
                         if (state == 0)
                         {
                             // 正常停稳：校验是否到达本段目标
@@ -906,13 +1037,24 @@ namespace SimLIBS.StageBridge
                             }
                             break;   // 本段正常完成
                         }
-                        // 异常状态（如 -4/-7）：非正常停止
-                        NoteDiag("本段异常停止 state=" + state + " pos=" + pos.ToString("0.###"));
+                        // 异常状态（如 -4/-7）：非正常停止。先复读一次 IO，微动开关边缘刚稳定闭合按命中处理
+                        short recheckIo = ReadIOBit(ioIndex);
+                        if (recheckIo == 1)
+                        {
+                            AbortAxis(axis);
+                            hitPos = ReadAxisPos(axis);
+                            NoteDiag("命中负限位 pos=" + hitPos.ToString("0.###") + " io=" + recheckIo + " state=" + state);
+                            return true;
+                        }
+                        uint errNo = 0, funcNo = 0;
+                        TryReadCardError(0, out errNo, out funcNo);
+                        NoteDiag("本段异常停止 state=" + state + " pos=" + pos.ToString("0.###") + " io=" + io + " errNo=" + errNo + " funcNo=" + funcNo);
                         hitPos = pos;
                         AbortAxis(axis);
                         throw new InvalidOperationException(
                             AxisName(axis) + " 轴回零探测本段异常停止（state=" + state +
-                            ", pos=" + pos.ToString("0.###") + "），已安全停机");
+                            ", pos=" + pos.ToString("0.###") + (io != 0 ? ", io=" + io : "") +
+                            (errNo != 0 ? ", errNo=" + errNo : "") + "），已安全停机");
                     }
                     if (Math.Abs(pos - lastPos) >= 0.005f)
                     {
@@ -1478,7 +1620,7 @@ namespace SimLIBS.StageBridge
             int scriptStep, scriptTotal;
             bool calibrating;
             // 回零进行中标志（后台线程存活）：Python 侧据此判断双轴回零是否真正完成
-            bool homing = _homing || (_homeThread != null && _homeThread.IsAlive);
+            bool homing = IsHomingActive();
             string homeError;
             bool homeCompleted;
             string calibrationStage, calibrationError;

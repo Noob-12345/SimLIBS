@@ -39,6 +39,18 @@ namespace SimLIBS.StageBridge
         public static bool FreezeAfterNegHit = false;  // 负限位命中后位置冻结
         public static bool BlockStartAfterNegHit = false; // 负限位命中后 StartAxis 不再启动
         public static int StartAxisCallCount = 0;       // StartAxis 调用计数（验证不重复下发）
+        // ---- 回零竞态/诊断仿真开关（默认全关，不影响原有场景）----
+        // AbortSettleMs>0：AbortAxis_9030 将轴置入该时长的停止过渡期并锁存 state=-4；
+        // 过渡期内 SetAxisPos_9030 / StartAxis_9030 返回 -1 且 GetErrorNo_9030 报 ErrorNo=20。
+        public static int AbortSettleMs = 0;
+        // AbortAxis_9030 调用次数（验证静止空闲回零不无端触发 AbortAxis）。
+        public static int AbortAxisCallCount = 0;
+        // 命中负限位后前 N 次 ReadIOBit 返回 0，模拟微动开关边缘抖动。
+        public static int LimitBounceZeroReads = 0;
+        // ---- 内部停止过渡期状态 ----
+        private static bool[] _aborting = { false, false };
+        private static long[] _abortSince = { 0, 0 };
+        private static int[] _negBounceRemaining = { 0, 0 };
         public static bool AbnormalIoAfterNegHit = false; // 负限位命中后 IO 返回异常值（如 -1）
         public static short AbnormalStopState = 0;       // 0=禁用；非0时移动达到阈值后置为此状态
         public static double AbnormalStopAfterMm = 0;    // 0=禁用；本次移动达到此位移后触发异常停止
@@ -59,6 +71,12 @@ namespace SimLIBS.StageBridge
                 FreezeAfterNegHit = false;
                 BlockStartAfterNegHit = false;
                 StartAxisCallCount = 0;
+                AbortSettleMs = 0;
+                AbortAxisCallCount = 0;
+                LimitBounceZeroReads = 0;
+                _aborting[0] = false; _aborting[1] = false;
+                _abortSince[0] = 0; _abortSince[1] = 0;
+                _negBounceRemaining[0] = 0; _negBounceRemaining[1] = 0;
                 AbnormalIoAfterNegHit = false;
                 AbnormalStopState = 0;
                 AbnormalStopAfterMm = 0;
@@ -91,6 +109,11 @@ namespace SimLIBS.StageBridge
         private static void Tick(int axis)
         {
             long now = NowMs();
+            if (_aborting[axis])
+            {
+                if (now - _abortSince[axis] >= AbortSettleMs) { _aborting[axis] = false; _state[axis] = 0; }
+                return;   // 停止过渡期内不推进运动
+            }
             if (_pending[axis] && now - _pendingSince[axis] >= StartupDelayMs)
             {
                 _pending[axis] = false;
@@ -119,6 +142,7 @@ namespace SimLIBS.StageBridge
                 _pos[axis] = dir < 0 ? NegLimitPulses : PosLimitPulses;
                 _state[axis] = dir < 0 ? (short)(-8) : (short)(-7);
                 _negTriggered[axis] = true;
+                _negBounceRemaining[axis] = LimitBounceZeroReads;
                 return;
             }
             if ((dir < 0 && next <= _target[axis]) || (dir > 0 && next >= _target[axis]))
@@ -189,7 +213,11 @@ namespace SimLIBS.StageBridge
 
         public static short SetAxisPos_9030(ushort Board_NO, ushort Axis_No, Int32 position)
         {
-            lock (Sync) { _target[Axis_No] = position; }
+            lock (Sync)
+            {
+                if (InAbortSettle(Axis_No)) return -1;   // 停止过渡期内拒绝下发
+                _target[Axis_No] = position;
+            }
             return 0;
         }
 
@@ -198,6 +226,7 @@ namespace SimLIBS.StageBridge
             lock (Sync)
             {
                 StartAxisCallCount++;
+                if (InAbortSettle(Axis_No)) return -1;   // 停止过渡期内拒绝启动并置 ErrorNo=20
                 if (BlockStartAfterNegHit && _negTriggered[Axis_No])
                 {
                     return 0;   // 负限位命中后的指令不再启动（模拟退让无响应）
@@ -218,7 +247,21 @@ namespace SimLIBS.StageBridge
 
         public static short AbortAxis_9030(ushort Board_NO, ushort Axis_No)
         {
-            lock (Sync) { _state[Axis_No] = 0; _pending[Axis_No] = false; }
+            lock (Sync)
+            {
+                AbortAxisCallCount++;
+                _pending[Axis_No] = false;
+                if (AbortSettleMs > 0)
+                {
+                    _aborting[Axis_No] = true;
+                    _abortSince[Axis_No] = NowMs();
+                    _state[Axis_No] = -4;
+                }
+                else
+                {
+                    _state[Axis_No] = 0;
+                }
+            }
             return 0;
         }
 
@@ -246,10 +289,32 @@ namespace SimLIBS.StageBridge
                     int axis = index == 1 ? 0 : 1;
                     if (_negTriggered[axis] && StickyNeg) return 1;
                     if (_negTriggered[axis] && AbnormalIoAfterNegHit) return -1;
+                    if (_negTriggered[axis] && _negBounceRemaining[axis] > 0)
+                    {
+                        _negBounceRemaining[axis]--;
+                        return 0;   // 微动开关边缘抖动：前 N 次读为 0
+                    }
                     return _pos[axis] <= NegLimitPulses ? (short)1 : (short)0;
                 }
                 return _io[index];
             }
+        }
+
+        public static short GetErrorNo_9030(ushort Board_NO, short CleanFlag, out uint ErrorNo, out uint FuncNo)
+        {
+            ErrorNo = 0;
+            FuncNo = 0;
+            lock (Sync)
+            {
+                Tick(0); Tick(1);
+                if (InAbortSettle(0) || InAbortSettle(1)) ErrorNo = 20;   // 轴在停止过程
+            }
+            return 1;
+        }
+
+        private static bool InAbortSettle(int axis)
+        {
+            return _aborting[axis] && NowMs() - _abortSince[axis] < AbortSettleMs;
         }
 
         public static short GoHome_9030(ushort Board_NO, ushort Axis_No, Int32 goHomeVel, Int32 LeaveHomeVel, Int32 LeaveHomePos, Int32 LookZIndexVel, Int32 PulseNum, short Z_IndexFlag)

@@ -36,6 +36,7 @@ export interface StageStatus {
   homing?: boolean
   home_completed?: boolean
   home_error?: string | null
+  home_diag?: string | null
   /** 程序停止后需先双轴回零才能再次执行（后端门禁） */
   require_home?: boolean
   limits_enabled: boolean
@@ -88,6 +89,7 @@ export const state = reactive({
     homing: false,
   homeCompleted: false,
   homeError: null as string | null,
+  homeDiag: null as string | null,
   planCleared: false,
 })
 
@@ -305,11 +307,19 @@ function applyStatus(status: StageStatus) {
     state.runOrigin = { x: status.x_pos, y: status.y_pos }
   }
   state.homeCompleted = Boolean(status.home_completed)
-  state.homeError = typeof status.home_error === 'string' ? status.home_error : null
-  // 后端回零失败必须显式透传，避免回零错误被静默吞掉。
-  if (typeof status.home_error === 'string' && status.home_error.length > 0) {
-    state.error = String(status.home_error)
+  const prevHomeError = state.homeError
+  state.homeError = typeof status.home_error === 'string' && status.home_error.length > 0
+    ? status.home_error
+    : null
+  // 仅在 home_error 变化时写入一次，避免旧 home_error 每 100ms 反复覆盖后续错误/清错状态
+  if (state.homeError && state.homeError !== prevHomeError) {
+    state.error = String(state.homeError)
+  } else if (wasHoming && !status.homing && !state.homeError && state.error === prevHomeError) {
+    state.error = ''
   }
+  state.homeDiag = typeof status.home_diag === 'string' && status.home_diag.length > 0
+    ? status.home_diag
+    : null
   state.requireHome = status.require_home === true
   state.limitsEnabled = status.limits_enabled
   state.travelLimits = status.travel_limits ?? state.travelLimits

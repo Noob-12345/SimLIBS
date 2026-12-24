@@ -869,7 +869,13 @@ function onLevelStage() {
           <AppIcon name="camera" :size="13" aria-hidden="true" />
           <span>{{ stageCameraState.active ? '实景背景' : (stageCameraState.busy ? '连接摄像头…' : '摄像头') }}</span>
         </button>
-        <button type="button" class="console-mini" :disabled="needsConnection || state.busy || state.calibrating" :title="state.busy ? '正在执行其他操作' : '双轴同时回零到机械原点'" @click="onHomeBoth">双轴回零</button>
+        <button
+          type="button"
+          class="console-mini"
+          :disabled="needsConnection || state.busy || state.calibrating || homingBusy"
+          :title="homingBusy ? '回零进行中，请稍候' : '双轴同时回零到机械原点'"
+          @click="onHomeBoth"
+        >{{ homingBusy ? '回零中…' : '双轴回零' }}</button>
         <button
           type="button"
           class="console-mini stage-level-mini"

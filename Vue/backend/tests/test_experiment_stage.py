@@ -980,6 +980,21 @@ class StageManagerMockTests(unittest.TestCase):
         self.assertFalse(mgr._client.read_status()['homing'])
         self.assertFalse(mgr.read_status()['require_home'])
 
+    def test_home_diag_passthrough_and_empty(self):
+        """read_status 透传 home_diag；未初始化空态返回 ''。"""
+        mgr = self._mock_mgr()
+        # 未初始化：home_diag 为空字符串
+        self.assertEqual(mgr.read_status()['home_diag'], '')
+        mgr.init()
+        # 注入非空 home_diag，验证透传
+        original = mgr._client.read_status
+        mgr._client.read_status = lambda: {'home_diag': '命中负限位 pos=-0.981 io=1', 'homing': False}
+        try:
+            status = mgr.read_status()
+            self.assertEqual(status['home_diag'], '命中负限位 pos=-0.981 io=1')
+        finally:
+            mgr._client.read_status = original
+
 
 
 

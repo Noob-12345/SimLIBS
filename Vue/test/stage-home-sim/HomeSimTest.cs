@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using System.Diagnostics;
 
 namespace SimLIBS.StageBridge
 {
@@ -241,6 +242,99 @@ namespace SimLIBS.StageBridge
             c.Exit();
         }
 
+        // 场景9：运动中触发双轴回零，真实 9030 的 AbortSettleMs=20（state=-4 / Error 20）。
+        private static void ScenarioHomeDuringMotion()
+        {
+            Console.WriteLine("== 场景9 运动中触发双轴回零 + AbortSettleMs=20 (state=-4 / Error 20) ==");
+            Native9030.ResetScenario();
+            Native9030.AbortSettleMs = 20;
+            Native9030.SetAxisPosMm(0, 30);
+            Native9030.SetAxisPosMm(1, 30);
+            var c = new TurntableController();
+            c.Init();
+            c.MoveAxis(0, 10);          // 让 X 轴运动中
+            Thread.Sleep(60);           // 确保 X state=1
+            Check(Native9030.ReadAxisState_9030(0, 0) == 1, "X 轴运动中 state=1", "state=" + Native9030.ReadAxisState_9030(0, 0));
+            string homeErr = c.Home("both");
+            var s = WaitHome(c, 60000);
+            string err = s["home_error"] as string;
+            Check(homeErr == null, "运动中回零入口不返回错误", "home=" + homeErr);
+            Check(string.IsNullOrEmpty(err), "运动中回零不误报 state=-4", "home_error=" + err);
+            Check(err == null || !err.Contains("异常停止"), "不误报异常停止", "err=" + err);
+            Check((bool)s["home_completed"], "双轴回零成功", "home_completed=false");
+            double x = Convert.ToDouble(s["x_pos"]);
+            double y = Convert.ToDouble(s["y_pos"]);
+            Check(Math.Abs(x) < 0.5 && Math.Abs(y) < 0.5, "双轴位置归零", "x=" + x + " y=" + y);
+            c.Exit();
+        }
+
+        // 场景10：静止空闲态双轴回零，入口不得无端调用 AbortAxis。
+        private static void ScenarioIdleHomeNoAbort()
+        {
+            Console.WriteLine("== 场景10 静止空闲态双轴回零不无端调用 AbortAxis ==");
+            Native9030.ResetScenario();
+            Native9030.SetAxisPosMm(0, 30);
+            Native9030.SetAxisPosMm(1, 30);
+            var c = new TurntableController();
+            c.Init();
+            Check(Native9030.ReadAxisState_9030(0, 0) == 0 && Native9030.ReadAxisState_9030(0, 1) == 0, "静止空闲 state=0", "state!=0");
+            c.Home("both");
+            Check(Native9030.AbortAxisCallCount == 0, "静止空闲回零入口未调用 AbortAxis", "count=" + Native9030.AbortAxisCallCount);
+            var s = WaitHome(c, 60000);
+            Check((bool)s["home_completed"], "静止空闲双轴回零成功", "home_completed=false");
+            double x = Convert.ToDouble(s["x_pos"]);
+            double y = Convert.ToDouble(s["y_pos"]);
+            Check(Math.Abs(x) < 0.5 && Math.Abs(y) < 0.5, "静止空闲双轴位置归零", "x=" + x + " y=" + y);
+            c.Exit();
+        }
+
+        // 场景11：脚本 HOMEX 在软限位 [0,40] 下不被软限位看门狗误急停。
+        private static void ScenarioScriptHomeExemptSoftLimit()
+        {
+            Console.WriteLine("== 场景11 脚本 HOMEX 在软限位下不被软限位看门狗误急停 ==");
+            Native9030.ResetScenario();
+            Native9030.SetAxisPosMm(0, 0.5);
+            Native9030.SetAxisPosMm(1, 30);
+            var c = new TurntableController();
+            c.Init();
+            c.SetSoftLimits(true, 0, 40, 0, 40);
+            string err = c.ExecScript(new[] { "HOMEX" });
+            Check(err == null, "脚本启动无错误", "err=" + err);
+            var sw = Stopwatch.StartNew();
+            while (c.ReadStatus()["script_running"] as bool? != false && sw.ElapsedMilliseconds < 60000) Thread.Sleep(50);
+            var s = c.ReadStatus();
+            string scriptErr = s["script_error"] as string;
+            Check(string.IsNullOrEmpty(scriptErr), "script_error 为空", "script_error=" + scriptErr);
+            Check(!(bool)s["soft_limit_tripped"], "软限位未误触发", "tripped=true");
+            double x = Convert.ToDouble(s["x_pos"]);
+            Check(Math.Abs(x) < 0.5, "X 归零", "x=" + x);
+            c.Exit();
+        }
+
+        // 场景12：回零途中 Stop() + AbortSettleMs=15（state=-4），不误报异常停止。
+        private static void ScenarioStopDuringHomeAbortSettle()
+        {
+            Console.WriteLine("== 场景12 回零途中 Stop() + AbortSettleMs=15 (state=-4) ==");
+            Native9030.ResetScenario();
+            Native9030.AbortSettleMs = 15;
+            Native9030.SetAxisPosMm(0, 30);
+            Native9030.SetAxisPosMm(1, 30);
+            var c = new TurntableController();
+            c.Init();
+            c.Home("both");
+            Thread.Sleep(300);   // 让回零进入探测段
+            try { c.Stop(); }
+            catch (Exception ex) { Check(false, "Stop 安全返回", ex.Message); c.Exit(); return; }
+            var s = WaitHome(c, 10000);
+            string err = s["home_error"] as string;
+            Check(string.IsNullOrEmpty(err), "回零途中停止不误报异常停止", "home_error=" + err);
+            Check(err == null || !err.Contains("异常停止"), "不误报异常停止", "err=" + err);
+            Check(err == null || !err.Contains("state=-4"), "不误报 state=-4", "err=" + err);
+            Check(!(bool)s["home_completed"], "停止后回零未完成", "home_completed=true");
+            Check(Native9030.LimitConfigEnabled(0) && Native9030.LimitConfigEnabled(1), "停止后限位恢复", "限位未恢复");
+            c.Exit();
+        }
+
         private static int Main()
         {
             Run("场景1 启动稍迟", ScenarioSlowStart);
@@ -254,6 +348,10 @@ namespace SimLIBS.StageBridge
             Run("场景3 正常命中", ScenarioNormalHit);
             Run("场景4 开关粘滞", ScenarioStickyLimit);
             Run("场景5 运动中取消", ScenarioCancel);
+            Run("场景9 运动中触发双轴回零 + AbortSettleMs=20", ScenarioHomeDuringMotion);
+            Run("场景10 静止空闲回零不无端 AbortAxis", ScenarioIdleHomeNoAbort);
+            Run("场景11 脚本 HOMEX 不被软限位误急停", ScenarioScriptHomeExemptSoftLimit);
+            Run("场景12 回零途中 Stop + AbortSettleMs=15", ScenarioStopDuringHomeAbortSettle);
             Console.WriteLine("RESULT pass=" + _passed + " fail=" + _failed);
             return _failed == 0 ? 0 : 1;
         }

@@ -18,6 +18,7 @@ from __future__ import annotations
 from functools import wraps
 
 import json
+import logging
 import math
 import os
 import queue
@@ -903,6 +904,8 @@ class StageManager:
         self._params = dict(DEFAULT_STAGE_PARAMS)
         self._lock = threading.RLock()
         self._subscribers = []
+        # 最近一次已记录到日志的 home_error，避免每 100ms 重复打日志
+        self._last_logged_home_error = ''
         self._poll_thread = None
         self._poll_stop = threading.Event()
         self._poll_interval = poll_interval
@@ -1508,6 +1511,13 @@ class StageManager:
                     self._last_error = str(exc)
                 data = {}
                 last_error = str(exc)
+        home_error = data.get('home_error') or ''
+        home_diag = data.get('home_diag') or ''
+        if home_error and home_error != self._last_logged_home_error:
+            logging.getLogger(__name__).warning('home_error=%s home_diag=%s', home_error, home_diag)
+            self._last_logged_home_error = home_error
+        elif not home_error:
+            self._last_logged_home_error = ''
         return {
             'initialized': initialized,
             'driver': driver,
@@ -1527,7 +1537,8 @@ class StageManager:
             'script_total': data.get('script_total', 0),
             'homing': bool(data.get('homing', False)),
             'home_completed': bool(data.get('home_completed', False)),
-            'home_error': data.get('home_error') or '',
+            'home_error': home_error,
+            'home_diag': home_diag,
             'require_home': False,
             'limits_enabled': data.get('limits_enabled', True),
             'params': params,
@@ -1566,6 +1577,7 @@ class StageManager:
             'homing': False,
             'home_completed': False,
             'home_error': '',
+            'home_diag': '',
             'require_home': False,
             'limits_enabled': True,
             'params': params,
