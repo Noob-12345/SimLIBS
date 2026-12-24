@@ -309,7 +309,7 @@ namespace SimLIBS.StageBridge
                 Tick(0); Tick(1);
                 if (InAbortSettle(0) || InAbortSettle(1)) ErrorNo = 20;   // 轴在停止过程
             }
-            return 1;
+            return (short)(ErrorNo != 0 ? 1 : 0);   // 0=无错误，1=有错误（与 dfjzh9030dll.h 一致）
         }
 
         private static bool InAbortSettle(int axis)

@@ -382,7 +382,7 @@ namespace SimLIBS.StageBridge
                     posRet = Native9030.SetAxisPos_9030(_board_NO, axis, ToPulses(position));
                     startRunRet = Native9030.StartAxis_9030(_board_NO, axis);
                 }
-                if (_homing)
+                if (IsHomingActive())
                 {
                     NoteDiag("回零下发 " + AxisName(axis) + " -> " + position.ToString("0.###") +
                         "mm setPos=" + posRet + " start=" + startRunRet);
@@ -419,7 +419,7 @@ namespace SimLIBS.StageBridge
             lock (_dllLock)
             {
                 Native9030.AbortAxis_9030(_board_NO, axis);
-                _lastAbortTick = Stopwatch.GetTimestamp();
+                Interlocked.Exchange(ref _lastAbortTick, Stopwatch.GetTimestamp());
             }
         }
 
@@ -429,7 +429,7 @@ namespace SimLIBS.StageBridge
             {
                 Native9030.AbortAxis_9030(_board_NO, 0);
                 Native9030.AbortAxis_9030(_board_NO, 1);
-                _lastAbortTick = Stopwatch.GetTimestamp();
+                Interlocked.Exchange(ref _lastAbortTick, Stopwatch.GetTimestamp());
             }
         }
 
@@ -453,9 +453,11 @@ namespace SimLIBS.StageBridge
                 ct.ThrowIfCancellationRequested();
                 SleepWithCancel(ct, 10);
             }
-            if (_lastAbortTick != 0)
+            long lastAbort = Interlocked.Read(ref _lastAbortTick);
+            if (lastAbort != 0)
             {
-                long elapsedMs = (long)(Stopwatch.GetTimestamp() - _lastAbortTick) * 1000 / Stopwatch.Frequency;
+                long elapsedMs = (long)(Stopwatch.GetTimestamp() - lastAbort) * 1000 / Stopwatch.Frequency;
+                if (elapsedMs < 0) elapsedMs = 0;   // 时间戳回绕保护
                 long remaining = 50 - elapsedMs;
                 if (remaining > 0) SleepWithCancel(ct, (int)remaining);
             }
@@ -588,9 +590,12 @@ namespace SimLIBS.StageBridge
                     finally
                     {
                         _homing = false;
-                        // 回零结束后清空看门狗位置基线，防止回零前后坐标跨零点导致误判漂移
-                        _guardPrevX = null;
-                        _guardPrevY = null;
+                        // 回零结束后清空看门狗位置基线，防止回零前后坐标跨零点导致误判漂移（加锁与 CheckSoftLimits 一致）
+                        lock (_lock)
+                        {
+                            _guardPrevX = null;
+                            _guardPrevY = null;
+                        }
                     }
                 });
                 _homeThread.IsBackground = true;
@@ -816,9 +821,12 @@ namespace SimLIBS.StageBridge
             finally
             {
                 Interlocked.Decrement(ref _homingDepth);
-                // 回零结束后清空看门狗位置基线，防止回零前后坐标跨零点导致误判漂移
-                _guardPrevX = null;
-                _guardPrevY = null;
+                // 回零结束后清空看门狗位置基线，防止回零前后坐标跨零点导致误判漂移（加锁与 CheckSoftLimits 一致）
+                lock (_lock)
+                {
+                    _guardPrevX = null;
+                    _guardPrevY = null;
+                }
                 // 无论成功、失败还是取消，都恢复限位保护，避免失败留下限位关闭
                 try { setAxisLim(axis); } catch { /* 停机阶段忽略硬件异常 */ }
                 if (userAcc > 0)
