@@ -344,9 +344,97 @@ export function analyzeRsd(curves: RsdCurve[], options?: RsdOptions): RsdOutcome
 let pendingAutoKeys: string[] | null = null
 export function requestAutoRsd(docKeys: string[]): void {
   pendingAutoKeys = docKeys
+  for (const fn of Array.from(autoRsdListeners)) {
+    try { fn() } catch { /* ignore */ }
+  }
 }
 export function consumeAutoRsd(): string[] | null {
   const keys = pendingAutoKeys
   pendingAutoKeys = null
   return keys
+}
+
+// 自动分析订阅：requestAutoRsd 更新批次后通知所有订阅者（纯 JS，无 DOM/事件依赖）。
+const autoRsdListeners = new Set<() => void>()
+export function subscribeAutoRsd(listener: () => void): () => void {
+  autoRsdListeners.add(listener)
+  return () => { autoRsdListeners.delete(listener) }
+}
+
+export interface DisplacementBucket {
+  count: number
+  std_mm: number | null
+  mean_mm: number | null
+  min_mm: number | null
+  max_mm: number | null
+}
+export interface DisplacementStats {
+  overall: DisplacementBucket
+  x: DisplacementBucket
+  y: DisplacementBucket
+  spec_run_id?: string
+}
+export interface CombinedDisplacementStats extends DisplacementStats {
+  runCount: number
+}
+
+// Chan 并行方差精确合并：count 为 N、std_mm 为 ddof=1 样本标准差、mean_mm 为均值，
+// 合并结果与后端 ddof=1 样本标准差完全一致（无舍入误差）。
+function mergeBuckets(buckets: readonly DisplacementBucket[]): DisplacementBucket {
+  const valid = buckets.filter((b) => b.count > 0 && b.mean_mm != null && Number.isFinite(b.mean_mm))
+  if (valid.length === 0) return { count: 0, std_mm: null, mean_mm: null, min_mm: null, max_mm: null }
+  if (valid.length === 1) return { ...valid[0]! }
+  let total = 0
+  let mean = 0
+  let min_mm: number | null = null
+  let max_mm: number | null = null
+  for (const b of valid) {
+    const n = b.count
+    const m = b.mean_mm!
+    total += n
+    mean += n * m
+    const lo = b.min_mm != null && Number.isFinite(b.min_mm) ? b.min_mm : m
+    const hi = b.max_mm != null && Number.isFinite(b.max_mm) ? b.max_mm : m
+    if (min_mm == null || lo < min_mm) min_mm = lo
+    if (max_mm == null || hi > max_mm) max_mm = hi
+  }
+  mean /= total
+  let m2 = 0
+  for (const b of valid) {
+    const n = b.count
+    const m = b.mean_mm!
+    const ss = (n >= 2 && b.std_mm != null && Number.isFinite(b.std_mm)) ? (n - 1) * b.std_mm * b.std_mm : 0
+    m2 += ss + n * (m - mean) ** 2
+  }
+  const std_mm = total >= 2 ? Math.sqrt(Math.max(0, m2) / (total - 1)) : null
+  return { count: total, std_mm, mean_mm: mean, min_mm, max_mm }
+}
+
+export function combineDisplacementStats(statsList: ReadonlyArray<DisplacementStats | null | undefined>): CombinedDisplacementStats | null {
+  const byRun = new Map<string, DisplacementStats>()
+  const byRef = new Set<DisplacementStats>()
+  const unique: DisplacementStats[] = []
+  for (const s of statsList) {
+    if (!s || !s.overall || !s.x || !s.y) continue
+    if (typeof s.spec_run_id === 'string' && s.spec_run_id.length > 0) {
+      if (byRun.has(s.spec_run_id)) continue
+      byRun.set(s.spec_run_id, s)
+      unique.push(s)
+    } else if (!byRef.has(s)) {
+      byRef.add(s)
+      unique.push(s)
+    }
+  }
+  if (unique.length === 0) return null
+  if (unique.length === 1) {
+    const s = unique[0]!
+    return { overall: { ...s.overall }, x: { ...s.x }, y: { ...s.y }, spec_run_id: s.spec_run_id, runCount: 1 }
+  }
+  return {
+    overall: mergeBuckets(unique.map((s) => s.overall)),
+    x: mergeBuckets(unique.map((s) => s.x)),
+    y: mergeBuckets(unique.map((s) => s.y)),
+    spec_run_id: unique[0]!.spec_run_id,
+    runCount: unique.length,
+  }
 }

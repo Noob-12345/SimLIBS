@@ -9,7 +9,7 @@ const out = ts.transpileModule(source, {
 }).outputText
 const moduleObj = { exports: {} }
 new Function('exports', 'require', out)(moduleObj.exports, undefined)
-const { analyzeRsd, requestAutoRsd, consumeAutoRsd } = moduleObj.exports
+const { analyzeRsd, combineDisplacementStats, requestAutoRsd, consumeAutoRsd, subscribeAutoRsd } = moduleObj.exports
 
 function curve(docKey, xs, ys, label) {
   return { docKey, curveId: docKey + '-c1', label: label ?? docKey, xs, ys }
@@ -266,6 +266,90 @@ check('9 自动分析请求一次性消费', () => {
   requestAutoRsd([])
   assert.deepEqual(consumeAutoRsd(), [])
   assert.equal(consumeAutoRsd(), null)
+})
+
+function bucket(count, std, mean, min, max) {
+  return { count, std_mm: std, mean_mm: mean, min_mm: min, max_mm: max }
+}
+function statsOf(runId, values) {
+  const n = values.length
+  const mean = values.reduce((a, b) => a + b, 0) / n
+  const variance = n >= 2 ? values.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1) : 0
+  return {
+    spec_run_id: runId,
+    overall: bucket(n, Math.sqrt(variance), mean, Math.min(...values), Math.max(...values)),
+    x: bucket(n, Math.sqrt(variance), mean, Math.min(...values), Math.max(...values)),
+    y: bucket(n, Math.sqrt(variance), mean, Math.min(...values), Math.max(...values)),
+  }
+}
+function sampleStd(values) {
+  const n = values.length
+  const mean = values.reduce((a, b) => a + b, 0) / n
+  return Math.sqrt(values.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1))
+}
+
+// 10. combineDisplacementStats 单轮原样透传、同 run_id 分片去重
+check('10a 单轮原样透传', () => {
+  const s = statsOf('run-1', [1, 2, 3, 4])
+  const r = combineDisplacementStats([s])
+  assert.ok(r)
+  assert.equal(r.runCount, 1)
+  assert.equal(r.spec_run_id, 'run-1')
+  approx(r.overall.std_mm, sampleStd([1, 2, 3, 4]), 1e-9)
+  approx(r.overall.mean_mm, 2.5, 1e-9)
+  assert.equal(r.overall.count, 4)
+})
+check('10b 同 spec_run_id 多分片去重不重复计入', () => {
+  const a = statsOf('run-1', [1, 2, 3, 4])
+  const b = statsOf('run-1', [5, 6, 7, 8])
+  const r = combineDisplacementStats([a, null, undefined, b])
+  assert.ok(r)
+  assert.equal(r.runCount, 1)
+  approx(r.overall.std_mm, sampleStd([1, 2, 3, 4]), 1e-9)
+})
+check('10c 多轮精确并行方差合并与原始数组 ddof=1 一致', () => {
+  const runValues = [
+    [10, 12, 11, 13, 12],
+    [20, 22, 21, 23, 24],
+    [30, 33, 31, 34, 32],
+  ]
+  const runs = runValues.map((values, i) => statsOf('run-' + (i + 1), values))
+  const r = combineDisplacementStats(runs)
+  assert.ok(r)
+  assert.equal(r.runCount, 3)
+  const all = [].concat(...runValues)
+  approx(r.overall.std_mm, sampleStd(all), 1e-6)
+  approx(r.overall.mean_mm, all.reduce((a, b) => a + b, 0) / all.length, 1e-6)
+  approx(r.overall.min_mm, Math.min(...all), 1e-9)
+  approx(r.overall.max_mm, Math.max(...all), 1e-9)
+  assert.equal(r.overall.count, all.length)
+})
+check('10d 部分轴为空桶处理', () => {
+  const a = statsOf('run-1', [1, 2, 3])
+  const b = statsOf('run-2', [4, 5, 6])
+  b.x = { count: 0, std_mm: null, mean_mm: null, min_mm: null, max_mm: null }
+  const r = combineDisplacementStats([a, b])
+  assert.ok(r)
+  assert.equal(r.x.count, 3)
+  approx(r.x.std_mm, sampleStd([1, 2, 3]), 1e-9)
+  assert.equal(r.y.count, 6)
+})
+check('10e 空数组返回 null', () => {
+  assert.equal(combineDisplacementStats([]), null)
+  assert.equal(combineDisplacementStats([null, undefined]), null)
+})
+
+// 11. subscribeAutoRsd 触发通知与取消订阅
+check('11a requestAutoRsd 触发订阅并可取消', () => {
+  let calls = 0
+  const off = subscribeAutoRsd(() => { calls++ })
+  requestAutoRsd(['x'])
+  assert.equal(calls, 1)
+  assert.deepEqual(consumeAutoRsd(), ['x'])
+  off()
+  requestAutoRsd(['y'])
+  assert.equal(calls, 1)
+  assert.deepEqual(consumeAutoRsd(), ['y'])
 })
 
 console.log('spectrum-rsd 验收：PASS ' + passed + ' / FAIL ' + failed)

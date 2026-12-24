@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, useId, wat
 import AppIcon from './AppIcon.vue'
 import { cancelViewAnimation, computeCurvesIntensityRange, docColor, frameGroupColor, frameIndexFromCurveLabel, interpolated, lower, paddedIntensityRange, processingTargetKey, referenceGroupColor, resolveAllUnitCurves, selectPeakForAnalysis, spectrumBrowser, toggleDocCurve, toggleDocumentVisible, toggleReferenceSpecies, type IntensityRange, type LoadedDocument, type ReferenceGroup, type ReferencePosition, type SplitMode } from '../lib/spectrumBrowser'
 import { localPeakIndices, selectHoverNode } from '../lib/spectrumInteraction'
-import { analyzeRsd, consumeAutoRsd, type RsdCurve, type RsdOutcome } from '../lib/spectrumRsd'
+import { analyzeRsd, combineDisplacementStats, consumeAutoRsd, subscribeAutoRsd, type CombinedDisplacementStats, type DisplacementStats, type RsdCurve, type RsdOutcome } from '../lib/spectrumRsd'
 const props=defineProps<{docs:LoadedDocument[];references:ReferenceGroup[];loadedReferences:ReferenceGroup[];pane?:'primary'|'secondary';splitMode?:SplitMode;syncAxis?:boolean;paneVisibleKeys?:string[]|null;paneHiddenCurves?:Record<string,string[]>|null;rsd?:boolean;fromWorkbench?:boolean;sharedGlobalY?:IntensityRange|null;sharedAdaptiveY?:IntensityRange|null}>()
 const emit=defineEmits<{split:[mode:SplitMode];toggleSync:[];swapPanes:[];closeSplit:[];togglePaneDoc:[key:string];togglePaneCurve:[key:string,curveId:string];adaptSharedY:[];clearSharedY:[]}>()
 const splitMode=computed(()=>props.splitMode??spectrumBrowser.splitMode)
@@ -11,15 +11,13 @@ const syncAxis=computed(()=>props.syncAxis??spectrumBrowser.splitSyncAxis)
 const paneDocs=computed(()=>props.docs.filter(d=>isDocVisible(d)))
 function isDocVisible(doc:LoadedDocument){return props.paneVisibleKeys?props.paneVisibleKeys.includes(doc.key):doc.visible}
 function getHiddenCurves(doc:LoadedDocument){return props.paneHiddenCurves?props.paneHiddenCurves[doc.key]??[]:doc.hiddenCurves}
-type DisplacementBucket={count:number;std_mm:number|null;mean_mm:number|null;min_mm:number|null;max_mm:number|null}
-type DisplacementStats={overall:DisplacementBucket;x:DisplacementBucket;y:DisplacementBucket;spec_run_id?:string}
 function readDisplacementStats(doc:LoadedDocument):DisplacementStats|null{
   const raw=(doc.info?.metadata?.displacement_stats) as DisplacementStats|undefined
   return raw&&raw.overall&&raw.x&&raw.y?raw:null
 }
-const displacementStats=computed<DisplacementStats|null>(()=>{
-  for(const doc of props.docs){const s=readDisplacementStats(doc);if(s)return s}
-  return null
+const displacementStats=computed<CombinedDisplacementStats|null>(()=>{
+  if(!rsdEnabled.value)return null
+  return combineDisplacementStats(rsdTargetDocs.value.map(readDisplacementStats))
 })
 const dispHover=ref(false)
 function fmtDisp(v:number|null){return v==null?'—':v.toFixed(3)}
@@ -36,6 +34,8 @@ const canvas=ref<HTMLCanvasElement>(),overview=ref<HTMLCanvasElement>(),host=ref
 const hover=ref<{docKey:string;index:number;curveId:string;snapped:boolean}|null>(null)
 // RSD 稳定性分析：自动（送入浏览后同峰才开启）与手动（按钮切换，分析当前可见全部测量曲线）。
 const rsdEnabled=ref(false),rsdMode=ref<'auto'|'manual'|null>(null),autoRsdKeys=ref<string[]|null>(null)
+let autoRsdVisSig='',autoRsdDocSet=''
+let unsubAutoRsd:(()=>void)|undefined
 const rsdHover=ref(false),rsdPoint=ref({left:12,top:12})
 const hoveredPeak=shallowRef<{docKey:string;baseCurveId:string;index:number}|null>(null)
 const drag=ref<{kind:'zoom'|'pan'|'overview';x:number;now:number;initial:[number,number];pointerId:number;startClientX:number;startClientY:number}|null>(null)
@@ -94,16 +94,32 @@ const drawnCurves=computed<DrawnCurve[]>(()=>drawnDocs.value.flatMap(doc=>{
   })
   return out
 }))
-// RSD 只统计当前面板实际显示的同轴同单位测量曲线：排除隐藏曲线、参考谱线、拟合背景。
+// 可见测量曲线：保留原始曲线与原地替换的扣背景/效率校正/漂移校正曲线，仅排除背景曲线。
+const allVisibleMeasureCurves=computed(()=>drawnCurves.value.filter(c=>!c.isBackground&&!c.id.startsWith('bg:')&&!c.id.endsWith(':background')))
 // 自动模式只取本批送入文档与当前显示曲线的交集；手动模式取全部可见测量曲线。
-const rsdCurves=computed<RsdCurve[]>(()=>{
-const source=drawnCurves.value.filter((c):boolean=>!c.isBackground&&!c.id.startsWith('derived:')&&!c.id.startsWith('bg:')&&!c.id.startsWith('drift:')).map(c=>({docKey:c.doc.key,curveId:c.id,label:c.label,xs:c.xs,ys:c.ys}))
+const rsdSourceDrawn=computed(()=>{
   if(rsdMode.value==='auto'){
     const keys=autoRsdKeys.value
     if(!keys||!keys.length)return []
-    return source.filter((c):boolean=>keys.includes(c.docKey))
+    return allVisibleMeasureCurves.value.filter(c=>keys.includes(c.doc.key))
   }
-  return source
+  return allVisibleMeasureCurves.value
+})
+const rsdCurves=computed<RsdCurve[]>(()=>rsdSourceDrawn.value.map(c=>({docKey:c.doc.key,curveId:c.id,label:c.label,xs:c.xs,ys:c.ys})))
+const rsdTargetDocs=computed<LoadedDocument[]>(()=>{
+  if(!rsdEnabled.value)return []
+  const seen=new Set<string>();const out:LoadedDocument[]=[]
+  for(const c of rsdSourceDrawn.value){if(!seen.has(c.doc.key)){seen.add(c.doc.key);out.push(c.doc)}}
+  return out
+})
+const autoRsdDiffersFromVisible=computed<boolean>(()=>{
+  if(rsdMode.value!=='auto')return false
+  const keys=autoRsdKeys.value
+  if(!keys||!keys.length)return true
+  const vis=new Set(allVisibleMeasureCurves.value.map(c=>c.doc.key))
+  if(vis.size!==keys.length)return true
+  for(const k of vis)if(!keys.includes(k))return true
+  return false
 })
 type RsdBar={peakX:number;min:number;max:number;count:number;rsdPercent:number;mean:number;windowHalfWidth:number;maxShift:number;saturatedCount:number;inViewport:boolean}
 type RsdState={bar:RsdBar|null;reason:string}
@@ -201,7 +217,7 @@ function hitLine(event:PointerEvent){
   const width=Math.min(360,innerWidth-24),height=Math.min(330,innerHeight-24)
   linePoint.value={left:Math.max(12,Math.min(innerWidth-width-12,event.clientX+18)),top:Math.max(12,Math.min(innerHeight-height-12,event.clientY+14))}
 }
-function leave(event:PointerEvent){clearHighlight();rsdHover.value=false;hoveredPeak.value=null;if(tooltip.value?.contains(event.relatedTarget as Node)){keepLine();return}leaveLine();hover.value=null;schedule()}
+function leave(event:PointerEvent){clearHighlight();rsdHover.value=false;dispHover.value=false;hoveredPeak.value=null;if(tooltip.value?.contains(event.relatedTarget as Node)){keepLine();return}leaveLine();hover.value=null;schedule()}
 function onRsdFocus(){if(!rsdEnabled.value||!rsdBar.value)return;rsdHover.value=true;const el=canvas.value!,box=el.getBoundingClientRect();positionRsdTip(box.left+box.width/2,box.top+20)}
 function showRsdTip(event:PointerEvent){
   const bar=rsdBar.value;if(!bar)return
@@ -408,36 +424,51 @@ function closeSplit(){emit('closeSplit')}function toggleVisible(id:string){if(pr
 // effective unit changes or the document set (key/sha256) is added/removed —
 // hiding files or curves (in the primary pane or a split pane) never resets it.
 const docSet=computed(()=>props.docs.map(d=>`${d.key}:${d.spectrum.sha256}`).join(';'))
-watch(()=>[effectiveUnit.value,docSet.value],()=>{adaptiveIntensity.value=null;hover.value=null;hoveredPeak.value=null;clearLine();schedule()})
-watch(()=>[props.docs.map(d=>`${d.key}|${d.visible}|${d.hiddenCurves.join(',')}|${d.spectrum.sha256}`).join(';'),props.paneVisibleKeys?.join(';')??'',Object.entries(props.paneHiddenCurves??{}).map(([k,v])=>k+':'+v.join(',')).join(';')].join('|'),()=>{hover.value=null;hoveredPeak.value=null;clearLine();rsdHover.value=false;schedule()})
+watch(()=>[effectiveUnit.value,docSet.value],()=>{adaptiveIntensity.value=null;hover.value=null;hoveredPeak.value=null;clearLine();if(rsdMode.value==='auto'&&docSet.value!==autoRsdDocSet){rsdMode.value='manual';autoRsdKeys.value=null}schedule()})
+const visSig=computed(()=>[props.docs.map(d=>d.key+'|'+d.visible+'|'+d.hiddenCurves.join(',')+'|'+d.spectrum.sha256).join(';'),props.paneVisibleKeys?props.paneVisibleKeys.join(';'):'',Object.entries(props.paneHiddenCurves??{}).map(([k,v])=>k+':'+v.join(',')).join(';')].join('|'))
+watch(visSig,()=>{hover.value=null;hoveredPeak.value=null;clearLine();rsdHover.value=false;dispHover.value=false;if(rsdMode.value==='auto'&&visSig.value!==autoRsdVisSig){rsdMode.value='manual';autoRsdKeys.value=null}schedule()})
 // Shared Y-axis props arrive from the page; redraw both canvases as soon as
 // either the shared global or adaptive range changes.
 watch(()=>[props.sharedGlobalY,props.sharedAdaptiveY],()=>schedule())
 watch(()=>[props.references,view.value,spectrumBrowser.processingResult,spectrumBrowser.processingView,Object.entries(spectrumBrowser.processingResults).map(([k,v])=>k+':'+(v?.source?.sha256??'')+':'+(spectrumBrowser.processingViews[k]??'')).join(';')],()=>{hover.value=null;hoveredPeak.value=null;clearLine();schedule()},{deep:false})
 watch(()=>[primaryUnit.value,...props.docs.map(doc=>doc.spectrum)],()=>{hover.value=null;clearLine();rsdHover.value=false;schedule()})
 function toggleRsd(){
-  if(rsdEnabled.value){rsdEnabled.value=false;rsdMode.value=null;rsdHover.value=false;schedule();return}
-  rsdEnabled.value=true;rsdMode.value='manual';rsdHover.value=false;schedule()
+  if(!rsdEnabled.value){rsdEnabled.value=true;rsdMode.value='manual';autoRsdKeys.value=null;rsdHover.value=false;dispHover.value=false;schedule();return}
+  if(rsdMode.value==='auto'&&autoRsdDiffersFromVisible.value){rsdMode.value='manual';autoRsdKeys.value=null;rsdHover.value=false;dispHover.value=false;schedule();return}
+  rsdEnabled.value=false;rsdMode.value=null;autoRsdKeys.value=null;rsdHover.value=false;dispHover.value=false;schedule()
+}
+function onSwitchRsdToVisible(){if(rsdMode.value==='auto'&&autoRsdDiffersFromVisible.value){rsdMode.value='manual';autoRsdKeys.value=null;rsdHover.value=false;dispHover.value=false;schedule()}}
+// 进入浏览时消费自动分析请求；订阅 requestAutoRsd 以便图表保持挂载时后续批次也能更新。
+function applyPendingAutoRsd(){
+  if(!props.rsd||props.pane==='secondary')return
+  const keys=consumeAutoRsd()
+  if(!keys||!keys.length)return
+  autoRsdKeys.value=keys
+  const initialDrawn=allVisibleMeasureCurves.value.filter(c=>keys.includes(c.doc.key))
+  const initialCurves=initialDrawn.map(c=>({docKey:c.doc.key,curveId:c.id,label:c.label,xs:c.xs,ys:c.ys}))
+  const outcome=analyzeRsd(initialCurves,{range:isViewportZoomed.value?range.value:null,isViewportZoomed:isViewportZoomed.value})
+  const seen=new Set<string>();const initialDocs:LoadedDocument[]=[]
+  for(const c of initialDrawn){if(!seen.has(c.doc.key)){seen.add(c.doc.key);initialDocs.push(c.doc)}}
+  const initialDisp=combineDisplacementStats(initialDocs.map(readDisplacementStats))
+  if((initialCurves.length>=2&&outcome.ok)||initialDisp!==null){
+    rsdMode.value='auto';rsdEnabled.value=true
+    autoRsdVisSig=visSig.value;autoRsdDocSet=docSet.value
+    rsdHover.value=false;dispHover.value=false
+    schedule()
+  }
 }
 // 进入浏览时消费一次自动分析请求；仅在同峰可判时自动开启显示。
 onMounted(()=>{
-  if(props.rsd&&props.pane!=='secondary'){
-    const keys=consumeAutoRsd()
-    if(keys&&keys.length){
-      autoRsdKeys.value=keys
-      const initial=drawnCurves.value.filter(c=>!c.isBackground&&!c.id.startsWith('derived:')&&!c.id.startsWith('bg:')&&!c.id.startsWith('drift:')&&keys.includes(c.doc.key)).map(c=>({docKey:c.doc.key,curveId:c.id,label:c.label,xs:c.xs,ys:c.ys}))
-      const outcome=analyzeRsd(initial,{range:isViewportZoomed.value?range.value:null,isViewportZoomed:isViewportZoomed.value})
-      if(initial.length>=2&&outcome.ok){rsdMode.value='auto';rsdEnabled.value=true}
-    }
-  }
+  applyPendingAutoRsd()
+  unsubAutoRsd=subscribeAutoRsd(()=>applyPendingAutoRsd())
   observer=new ResizeObserver(resizePlot);observer.observe(host.value!);theme=new MutationObserver(()=>{clearLine();schedule()});theme.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme','style']});window.addEventListener('scroll',scrollLine,true);window.addEventListener('resize',clearLine);schedule()
 })
 watch(()=>[spectrumBrowser.selectedPeak?.docKey,spectrumBrowser.selectedPeak?.curve,spectrumBrowser.selectedPeak?.index],()=>{hover.value=null;hoveredPeak.value=null;clearLine();schedule()})
-onUnmounted(()=>{observer?.disconnect();theme?.disconnect();window.removeEventListener('scroll',scrollLine,true);window.removeEventListener('resize',clearLine);clearTimeout(lineTimer);cancelAnimationFrame(frame)})
+onUnmounted(()=>{unsubAutoRsd?.();observer?.disconnect();theme?.disconnect();window.removeEventListener('scroll',scrollLine,true);window.removeEventListener('resize',clearLine);clearTimeout(lineTimer);cancelAnimationFrame(frame)})
 </script>
 <template>
   <section ref="host" class="panel measured-chart" :class="{'split-down':splitMode==='down','split-side':splitMode==='left'||splitMode==='right'}" aria-label="测量光谱图">
-    <div class="panel-heading"><div v-if="pane==='secondary'" class="split-pane-badge"><b>对比屏</b></div><div v-if="pane!=='secondary'" class="split-controls" aria-label="分屏操作"><button type="button" class="icon-btn split-btn" :class="{active:splitMode==='down'}" :aria-label="splitMode==='down'?'退出向下分屏':'向下分屏'" :title="splitMode==='down'?'退出向下分屏':'向下分屏'" @click="setSplit('down')"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5h10M8 2v11M3 11h10" /></svg></button><button type="button" class="icon-btn split-btn" :class="{active:splitMode==='left'}" :aria-label="splitMode==='left'?'退出向左分屏':'向左分屏'" :title="splitMode==='left'?'退出向左分屏':'向左分屏'" @click="setSplit('left')"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11 3v10M5 8h6M5 8l3-3M5 8l3 3" /></svg></button><button type="button" class="icon-btn split-btn" :class="{active:splitMode==='right'}" :aria-label="splitMode==='right'?'退出向右分屏':'向右分屏'" :title="splitMode==='right'?'退出向右分屏':'向右分屏'" @click="setSplit('right')"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3v10M11 8H5M11 8l-3-3M11 8l-3 3" /></svg></button><span v-if="splitMode!=='none'" class="split-mode-actions"><button type="button" class="icon-btn split-btn" :class="{active:syncAxis}" :aria-pressed="syncAxis" :title="syncAxis?'取消联动两屏波长轴':'联动两屏波长轴'" @click="toggleSync"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 5h8M4 11h8M6 3l-2 2 2 2M10 13l2-2-2-2" /></svg></button><button type="button" class="icon-btn split-btn" title="交换两屏光谱" aria-label="交换两屏光谱" @click="swapPanes"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6h7l-2-2M10 6l-2 2M13 10H6l2 2M6 10l2-2" /></svg></button><button type="button" class="icon-btn split-btn" title="退出分屏" aria-label="退出分屏回到单屏" @click="closeSplit"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg></button></span></div><div class="chart-actions" aria-label="光谱范围操作"><button v-if="rsd" type="button" class="icon-btn rsd-btn" :class="{active:rsdEnabled}" :aria-pressed="rsdEnabled" aria-label="切换 RSD 稳定性分析" :title="rsdEnabled?'关闭 RSD 稳定性分析':'开启 RSD 稳定性分析（同峰曲线相对标准偏差）'" @click="toggleRsd"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13h10M5 13V8M8 13V4M11 13v-5" /></svg><span>RSD</span></button><span v-if="rsdEnabled&&rsdReason" class="rsd-reason" :title="rsdReason">{{ rsdReason }}</span><span v-if="rsdEnabled&&rsdBar" class="rsd-summary" :class="{ 'has-warn': rsdBar.saturatedCount>0 }" tabindex="0" @pointerenter="showRsdSummaryTip" @pointerleave="rsdHover=false" @focus="showRsdSummaryTip" @blur="rsdHover=false">RSD {{ rsdBar.rsdPercent.toFixed(2) }}%<span v-if="rsdBar.inViewport" class="rsd-summary-tag">视口</span><span v-if="rsdBar.saturatedCount>0" class="rsd-summary-warn">含 {{ rsdBar.saturatedCount }} 帧饱和</span></span><span v-if="rsd&&fromWorkbench&&displacementStats" class="disp-stats-summary" tabindex="0" @pointerenter="showDispSummaryTip" @pointerleave="dispHover=false" @focus="showDispSummaryTip" @blur="dispHover=false" title="位移传感器标准差">位移 σ 总体 {{ fmtDisp(displacementStats.overall.std_mm) }} · X {{ fmtDisp(displacementStats.x.std_mm) }} · Y {{ fmtDisp(displacementStats.y.std_mm) }} mm</span><button type="button" class="icon-btn chart-reset" aria-label="恢复完整波长范围并重置强度范围" title="恢复全波长与全局强度范围（Home）" @click="reset"><AppIcon name="reset" /></button><button type="button" class="icon-btn" aria-label="仅恢复全局强度范围并保持横向选区" title="恢复全局强度（保持当前横向选区）" @click="showGlobalIntensity"><AppIcon name="cross-arrows" /></button><button type="button" class="icon-btn" aria-label="按当前选区自适应强度并锁定纵轴" title="自适应当前选区强度并锁定纵轴" @click="adaptIntensity"><AppIcon name="vertical-arrows" /></button><button v-if="pane==='secondary'" type="button" class="icon-btn split-close" aria-label="关闭分屏" title="关闭分屏" @click="closeSplit"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg></button></div></div>
+    <div class="panel-heading"><div v-if="pane==='secondary'" class="split-pane-badge"><b>对比屏</b></div><div v-if="pane!=='secondary'" class="split-controls" aria-label="分屏操作"><button type="button" class="icon-btn split-btn" :class="{active:splitMode==='down'}" :aria-label="splitMode==='down'?'退出向下分屏':'向下分屏'" :title="splitMode==='down'?'退出向下分屏':'向下分屏'" @click="setSplit('down')"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5h10M8 2v11M3 11h10" /></svg></button><button type="button" class="icon-btn split-btn" :class="{active:splitMode==='left'}" :aria-label="splitMode==='left'?'退出向左分屏':'向左分屏'" :title="splitMode==='left'?'退出向左分屏':'向左分屏'" @click="setSplit('left')"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11 3v10M5 8h6M5 8l3-3M5 8l3 3" /></svg></button><button type="button" class="icon-btn split-btn" :class="{active:splitMode==='right'}" :aria-label="splitMode==='right'?'退出向右分屏':'向右分屏'" :title="splitMode==='right'?'退出向右分屏':'向右分屏'" @click="setSplit('right')"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3v10M11 8H5M11 8l-3-3M11 8l-3 3" /></svg></button><span v-if="splitMode!=='none'" class="split-mode-actions"><button type="button" class="icon-btn split-btn" :class="{active:syncAxis}" :aria-pressed="syncAxis" :title="syncAxis?'取消联动两屏波长轴':'联动两屏波长轴'" @click="toggleSync"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 5h8M4 11h8M6 3l-2 2 2 2M10 13l2-2-2-2" /></svg></button><button type="button" class="icon-btn split-btn" title="交换两屏光谱" aria-label="交换两屏光谱" @click="swapPanes"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6h7l-2-2M10 6l-2 2M13 10H6l2 2M6 10l2-2" /></svg></button><button type="button" class="icon-btn split-btn" title="退出分屏" aria-label="退出分屏回到单屏" @click="closeSplit"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg></button></span></div><div class="chart-actions" aria-label="光谱范围操作"><button v-if="rsd" type="button" class="icon-btn rsd-btn" :class="{active:rsdEnabled}" :aria-pressed="rsdEnabled" aria-label="切换 RSD 稳定性分析" :title="!rsdEnabled?'开启 RSD 与位移传感器 σ 稳定性分析（按当前可见测量曲线计算）':(rsdMode==='auto'&&autoRsdDiffersFromVisible?'当前统计最新送入批次；点击按当前全部可见曲线重新计算 RSD 与位移 σ':'关闭 RSD 与位移传感器 σ 稳定性分析')" @click="toggleRsd"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13h10M5 13V8M8 13V4M11 13v-5" /></svg><span>RSD</span></button><span v-if="rsdEnabled&&rsdReason" class="rsd-reason" :title="rsdReason">{{ rsdReason }}</span><span v-if="rsdEnabled&&rsdBar" class="rsd-summary" :class="{ 'has-warn': rsdBar.saturatedCount>0 }" tabindex="0" @click="onSwitchRsdToVisible" @pointerenter="showRsdSummaryTip" @pointerleave="rsdHover=false" @focus="showRsdSummaryTip" @blur="rsdHover=false">RSD {{ rsdBar.rsdPercent.toFixed(2) }}%<span v-if="rsdBar.inViewport" class="rsd-summary-tag">视口</span><span v-if="rsdBar.saturatedCount>0" class="rsd-summary-warn">含 {{ rsdBar.saturatedCount }} 帧饱和</span></span><span v-if="rsd&&rsdEnabled&&displacementStats" class="disp-stats-summary" tabindex="0" @click="onSwitchRsdToVisible" @pointerenter="showDispSummaryTip" @pointerleave="dispHover=false" @focus="showDispSummaryTip" @blur="dispHover=false" :title='displacementStats.runCount>1?"位移传感器标准差（合并 "+displacementStats.runCount+" 轮采集）":"位移传感器标准差"'>位移 σ 总体 {{ fmtDisp(displacementStats.overall.std_mm) }} · X {{ fmtDisp(displacementStats.x.std_mm) }} · Y {{ fmtDisp(displacementStats.y.std_mm) }} mm<span v-if="displacementStats.runCount>1" class="rsd-summary-tag">{{ displacementStats.runCount }} 轮</span></span><button type="button" class="icon-btn chart-reset" aria-label="恢复完整波长范围并重置强度范围" title="恢复全波长与全局强度范围（Home）" @click="reset"><AppIcon name="reset" /></button><button type="button" class="icon-btn" aria-label="仅恢复全局强度范围并保持横向选区" title="恢复全局强度（保持当前横向选区）" @click="showGlobalIntensity"><AppIcon name="cross-arrows" /></button><button type="button" class="icon-btn" aria-label="按当前选区自适应强度并锁定纵轴" title="自适应当前选区强度并锁定纵轴" @click="adaptIntensity"><AppIcon name="vertical-arrows" /></button><button v-if="pane==='secondary'" type="button" class="icon-btn split-close" aria-label="关闭分屏" title="关闭分屏" @click="closeSplit"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg></button></div></div>
     <p v-if="mixedDocs.length" class="hint">单位不一致的文件（{{ mixedDocs.map(d=>d.name+' · '+d.spectrum.unit).join('；') }}）不参与叠加；隐藏主单位文件后按剩余文件单位显示。</p>
     <div class="chart-legend-area" aria-label="文件与曲线图例"><div class="measured-legend" aria-label="文件与曲线显示">
       <template v-for="group in legendGroups" :key="group.doc.key">
@@ -457,7 +488,7 @@ onUnmounted(()=>{observer?.disconnect();theme?.disconnect();window.removeEventLi
     <canvas ref="overview" class="measured-overview" role="img" aria-label="测量全局概览与选区" title="全局强度概览；拖动联动主图横向选区" @pointerdown="down($event,true)" @pointermove="move($event,true)" @pointerup="up($event,true)" @pointercancel="drag=null" />
     <div v-if="primaryUnit==='nm'&&overviewSegments.length" class="overview-bands" aria-label="概览波长分区"><div class="overview-band-track"><span v-for="band in overviewSegments" :key="band.name" class="overview-band-segment" role="img" tabindex="0" :style="{left:band.left+'%',width:band.width+'%','--band-color':band.color}" :title="bandTitle(band)" :aria-label="bandTitle(band)" :aria-describedby="activeBand===band?bandTooltipId:undefined" @mouseenter="showBand(band,$event)" @mouseleave="clearBand" @focus="showBand(band,$event)" @blur="clearBand" @keydown.esc="clearBand" /></div></div>
     <Teleport to="body"><Transition name="overview-band-tip"><div v-if="activeBand" :id="bandTooltipId" ref="bandTooltip" class="overview-band-tooltip" role="tooltip" :style="{left:bandPoint.left+'px',top:bandPoint.top+'px'}"><i :style="{backgroundColor:activeBand.color}" aria-hidden="true" />{{ bandTitle(activeBand) }}</div></Transition></Teleport>
-    <Teleport to="body"><section v-if="rsdHover&&rsdBar" ref="rsdTooltip" class="rsd-tooltip" role="tooltip" :style="{left:rsdPoint.left+'px',top:rsdPoint.top+'px'}"><b>RSD 稳定性分析 <span class="rsd-scope">{{ rsdBar.inViewport ? '当前视口最强峰' : '全谱公共最强峰' }}</span></b><dl><dt>RSD</dt><dd>{{ rsdBar.rsdPercent.toFixed(2) }}%</dd><dt>曲线数</dt><dd>{{ rsdBar.count }} 条</dd><dt>主峰位置</dt><dd>{{ fmt(rsdBar.peakX) }} {{ primaryUnit ?? '' }}</dd><dt>峰位微漂</dt><dd>±{{ fmt(rsdBar.maxShift) }} {{ primaryUnit ?? '' }}（窗口 ±{{ fmt(rsdBar.windowHalfWidth) }}）</dd><dt>强度范围</dt><dd>{{ fmt(rsdBar.min) }} – {{ fmt(rsdBar.max) }}</dd><dt>峰均值</dt><dd>{{ fmt(rsdBar.mean) }}</dd></dl><div v-if="rsdBar.saturatedCount>0" class="rsd-sat-warn"><b>饱和告警</b>：含 {{ rsdBar.saturatedCount }} / {{ rsdBar.count }} 条饱和平顶帧，峰高可能被探测器截断，RSD 仅供参考。</div><small>自动锁定当前可见区间／全谱最强公共峰，在自适应微漂窗口内取原始峰高计算样本 RSD；框选放大某条谱线可查看该峰 RSD。</small></section><section v-if="dispHover&&displacementStats" class="disp-tooltip" role="tooltip" :style="{left:rsdPoint.left+'px',top:rsdPoint.top+'px'}"><b>位移传感器标准差</b><dl><dt>总体标准差</dt><dd>{{ fmtDisp(displacementStats.overall.std_mm) }} mm（{{ displacementStats.overall.count }} 样本 · 均值 {{ fmtDisp(displacementStats.overall.mean_mm) }} · {{ fmtDisp(displacementStats.overall.min_mm) }}–{{ fmtDisp(displacementStats.overall.max_mm) }}）</dd><dt>X 轴标准差</dt><dd>{{ fmtDisp(displacementStats.x.std_mm) }} mm（{{ displacementStats.x.count }} 样本 · 均值 {{ fmtDisp(displacementStats.x.mean_mm) }} · {{ fmtDisp(displacementStats.x.min_mm) }}–{{ fmtDisp(displacementStats.x.max_mm) }}）</dd><dt>Y 轴标准差</dt><dd>{{ fmtDisp(displacementStats.y.std_mm) }} mm（{{ displacementStats.y.count }} 样本 · 均值 {{ fmtDisp(displacementStats.y.mean_mm) }} · {{ fmtDisp(displacementStats.y.min_mm) }}–{{ fmtDisp(displacementStats.y.max_mm) }}）</dd></dl><small>一键联合采集全程位移读数样本标准差（ddof=1）；X/Y 仅统计单轴运动区间。</small></section></Teleport><p v-if="primaryUnit==='pixel'" class="hint">pixel 轴 · nm参考已禁用</p>
+    <Teleport to="body"><section v-if="rsdHover&&rsdBar" ref="rsdTooltip" class="rsd-tooltip" role="tooltip" :style="{left:rsdPoint.left+'px',top:rsdPoint.top+'px'}"><b>RSD 稳定性分析 <span class="rsd-scope">{{ rsdBar.inViewport ? '当前视口最强峰' : '全谱公共最强峰' }}</span></b><dl><dt>RSD</dt><dd>{{ rsdBar.rsdPercent.toFixed(2) }}%</dd><dt>曲线数</dt><dd>{{ rsdBar.count }} 条</dd><dt>主峰位置</dt><dd>{{ fmt(rsdBar.peakX) }} {{ primaryUnit ?? '' }}</dd><dt>峰位微漂</dt><dd>±{{ fmt(rsdBar.maxShift) }} {{ primaryUnit ?? '' }}（窗口 ±{{ fmt(rsdBar.windowHalfWidth) }}）</dd><dt>强度范围</dt><dd>{{ fmt(rsdBar.min) }} – {{ fmt(rsdBar.max) }}</dd><dt>峰均值</dt><dd>{{ fmt(rsdBar.mean) }}</dd></dl><div v-if="rsdBar.saturatedCount>0" class="rsd-sat-warn"><b>饱和告警</b>：含 {{ rsdBar.saturatedCount }} / {{ rsdBar.count }} 条饱和平顶帧，峰高可能被探测器截断，RSD 仅供参考。</div><small>自动锁定当前可见区间／全谱最强公共峰，在自适应微漂窗口内取原始峰高计算样本 RSD；框选放大某条谱线可查看该峰 RSD。</small></section><section v-if="dispHover&&displacementStats" class="disp-tooltip" role="tooltip" :style="{left:rsdPoint.left+'px',top:rsdPoint.top+'px'}"><b>位移传感器标准差<span v-if="displacementStats.runCount>1" class="rsd-scope">合并 {{ displacementStats.runCount }} 轮采集</span></b><dl><dt>总体标准差</dt><dd>{{ fmtDisp(displacementStats.overall.std_mm) }} mm（{{ displacementStats.overall.count }} 样本 · 均值 {{ fmtDisp(displacementStats.overall.mean_mm) }} · {{ fmtDisp(displacementStats.overall.min_mm) }}–{{ fmtDisp(displacementStats.overall.max_mm) }}）</dd><dt>X 轴标准差</dt><dd>{{ fmtDisp(displacementStats.x.std_mm) }} mm（{{ displacementStats.x.count }} 样本 · 均值 {{ fmtDisp(displacementStats.x.mean_mm) }} · {{ fmtDisp(displacementStats.x.min_mm) }}–{{ fmtDisp(displacementStats.x.max_mm) }}）</dd><dt>Y 轴标准差</dt><dd>{{ fmtDisp(displacementStats.y.std_mm) }} mm（{{ displacementStats.y.count }} 样本 · 均值 {{ fmtDisp(displacementStats.y.mean_mm) }} · {{ fmtDisp(displacementStats.y.min_mm) }}–{{ fmtDisp(displacementStats.y.max_mm) }}）</dd></dl><small>一键联合采集全程位移读数样本标准差（ddof=1）；X/Y 仅统计单轴运动区间。</small></section></Teleport><p v-if="primaryUnit==='pixel'" class="hint">pixel 轴 · nm参考已禁用</p>
     <div v-else-if="enabledReferences.length" class="reference-legend"><span v-for="g in enabledReferences" :key="'bottom:'+g.id" :class="{'reference-empty':(referenceCounts.get(g.id)??0)===0}" :style="{color:(referenceCounts.get(g.id)??0)===0?'var(--muted)':referenceGroupColor(g,dark)}">┆ {{ g.label }} · {{ referenceCounts.get(g.id)??0 }} 位置</span></div>
     <Teleport to="body"><section v-if="lineHits.length" ref="tooltip" class="browser-line-tooltip" role="region" aria-label="谱线位置参考详情" tabindex="0" :style="{left:linePoint.left+'px',top:linePoint.top+'px'}" @pointerenter="keepLine" @pointerleave="clearLine" @keydown.esc="clearLine"><header><b>谱线位置参考 · {{ lineHits.length }} 个命中位置</b><button type="button" class="icon-btn" aria-label="关闭参考详情" @click="clearLine"><AppIcon name="close" :size="13" /></button></header><article v-for="hit in lineHits" :key="hit.group.id+hit.position.wavelength_nm"><h3 :style="{color:referenceGroupColor(hit.group,dark)}">{{ hit.group.label }} · {{ fmt(hit.position.wavelength_nm) }} nm</h3><small>{{ hit.group.source }} · 原波长 {{ hit.group.original_unit }}</small><div v-for="(record,r) in hit.position.records" :key="r"><dl v-for="state in record.states" :key="state.line"><dt>原行 {{ state.line }}</dt><dd></dd><dt>Aki</dt><dd>{{ state.aki||'—' }}<span v-if="state.aki"> {{ state.aki_unit||'（原单位未说明）' }}</span></dd><dt>Energy</dt><dd>{{ state.energy||'—' }}<span v-if="state.energy"> {{ state.energy_unit||'（原单位未说明）' }}</span></dd><dt>Configuration</dt><dd>{{ state.configuration||'—' }}</dd><dt>Term / J / g</dt><dd>{{ state.term||'—' }} / {{ state.j||'—' }} / {{ state.g||'—' }}</dd></dl></div></article><p>仅参考位置，不是元素鉴定；原行未推断为上下态。</p></section></Teleport>
   </section>
