@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-24T05:28:25.217Z",
+  "collectedAt": "2026-12-24T06:03:40.729Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -12,14 +12,14 @@
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
       "bytes": 5366784,
-      "sha256": "15da04ece04223e5e3e3385c7a702563765f262afa0b74f51356fb978824a66d"
+      "sha256": "3f3dfb56dfad144d03d4d0ffbf01e1d1d2b07abdcf0a809ced5749c1ebcd27cd"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6338374,
-      "sha256": "185e6084ff40966547c3b580e664d6c7d373b4dbcc6ab72781e283ead931c924"
+      "bytes": 6337645,
+      "sha256": "a2f37a0f27d28bf6b9f7e73f78be417900d8c04663866fb6fe98cc76214c1f30"
     },
     {
       "kind": "python-backend-resource",
