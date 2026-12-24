@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch, type CSSProperties } from 'vue'
 import { buildArrowPath, computeScreenGeometry, SCREEN_VIEW_BOX, SCREEN_VB_W, SCREEN_VB_H, type ScreenFrame, type TrailRenderSegment } from '../lib/stageTrajectory'
 import { TRAIL_LEGEND_MOCK } from '../lib/stageTrailText'
 import { stageCameraConfig, stageCameraState, stageCameraStream } from '../lib/stageCamera'
@@ -252,7 +252,7 @@ const cameraWorldStyle = computed(() => {
   }
 })
 
-const cameraVideoStyle = computed(() => {
+const cameraVideoStyle = computed<CSSProperties>(() => {
   const cfg = stageCameraConfig
   if (hasHomography.value) {
     const fitted = Math.min(cameraBox.w / SCREEN_VB_W, cameraBox.h / SCREEN_VB_H)
@@ -289,6 +289,11 @@ const cameraVideoStyle = computed(() => {
 watch([cameraVideo, stageCameraStream], ([el, stream]) => {
   if (!el) return
   el.srcObject = stream ?? null
+  if (!stream) {
+    videoSize.w = 0
+    videoSize.h = 0
+    return
+  }
   if (el.videoWidth > 0) {
     videoSize.w = el.videoWidth
     videoSize.h = el.videoHeight

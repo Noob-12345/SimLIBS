@@ -8,9 +8,11 @@ import {
   setStageCameraCalibration,
   clearStageCameraCalibration,
 } from '../lib/stageCamera'
+import { moveStageXY, state as stageState } from '../lib/experiment'
 import {
   solveStageHomography,
   type CalibrationMode,
+  type CalibrationPoint,
 } from '../lib/stageCameraHomography'
 
 const props = defineProps<{
@@ -20,18 +22,19 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ (e: 'close'): void }>()
 
-type DraftPoint = { un: number; vn: number; xMm: number; yMm: number }
+type DraftPoint = { un: number; vn: number; clicked: boolean; xText: string; yText: string }
 
 const mode = ref<CalibrationMode>('follow_mark')
 const points = reactive<DraftPoint[]>([
-  { un: 0, vn: 0, xMm: 0, yMm: 0 },
-  { un: 0, vn: 0, xMm: 0, yMm: 0 },
-  { un: 0, vn: 0, xMm: 0, yMm: 0 },
-  { un: 0, vn: 0, xMm: 0, yMm: 0 },
+  { un: 0, vn: 0, clicked: false, xText: '0', yText: '0' },
+  { un: 0, vn: 0, clicked: false, xText: '0', yText: '0' },
+  { un: 0, vn: 0, clicked: false, xText: '0', yText: '0' },
+  { un: 0, vn: 0, clicked: false, xText: '0', yText: '0' },
 ])
 const activeIndex = ref(0)
 const error = ref('')
 const videoEl = ref<HTMLVideoElement | null>(null)
+const videoAspect = ref(16 / 9)
 
 const defaultCorners = computed<Array<[number, number]>>(() => {
   const corners = props.boundaryCorners
@@ -57,18 +60,18 @@ const defaultCorners = computed<Array<[number, number]>>(() => {
   ]
 })
 
-const aspect = computed(() => {
-  const w = videoEl.value?.videoWidth
-  const h = videoEl.value?.videoHeight
-  if (w && h && w > 0 && h > 0) return w / h
-  return 4 / 3
-})
+function onVideoMeta(event: Event) {
+  const el = event.target as HTMLVideoElement | null
+  if (!el || el.videoWidth <= 0 || el.videoHeight <= 0) return
+  videoAspect.value = el.videoWidth / el.videoHeight
+}
 
-const svgPoints = computed(() => points.map(point => [point.un * 100, point.vn * 100]))
 const polygonPath = computed(() => {
-  const pts = svgPoints.value
-  if (pts.length < 4) return ''
-  return 'M ' + pts.map(point => point[0].toFixed(2) + ' ' + point[1].toFixed(2)).join(' L ') + ' Z'
+  const clicked = points.filter(point => point.clicked)
+  if (clicked.length < 2) return ''
+  const closed = clicked.length === 4
+  const body = clicked.map(point => (point.un * 100).toFixed(2) + ' ' + (point.vn * 100).toFixed(2)).join(' L ')
+  return closed ? ('M ' + body + ' Z') : ('M ' + body)
 })
 
 watch(
@@ -83,8 +86,9 @@ watch(
         const point = existing.points[i]
         points[i].un = point.un
         points[i].vn = point.vn
-        points[i].xMm = point.xMm
-        points[i].yMm = point.yMm
+        points[i].clicked = true
+        points[i].xText = String(point.xMm)
+        points[i].yText = String(point.yMm)
       }
     } else {
       mode.value = 'follow_mark'
@@ -92,21 +96,26 @@ watch(
       for (let i = 0; i < 4; i++) {
         points[i].un = 0
         points[i].vn = 0
-        points[i].xMm = corners[i][0]
-        points[i].yMm = corners[i][1]
+        points[i].clicked = false
+        points[i].xText = String(corners[i][0])
+        points[i].yText = String(corners[i][1])
       }
     }
-    activeIndex.value = points.findIndex(point => point.un === 0 && point.vn === 0)
+    activeIndex.value = points.findIndex(point => !point.clicked)
     if (activeIndex.value < 0) activeIndex.value = 0
   },
 )
 
-watch(stageCameraStream, (stream) => {
-  const el = videoEl.value
-  if (!el) return
-  el.srcObject = stream ?? null
-  if (stream) void el.play().catch(() => {})
-}, { immediate: true })
+watch(
+  [videoEl, stageCameraStream, () => props.open],
+  ([el, stream, isOpen]) => {
+    if (!el) return
+    el.srcObject = isOpen ? (stream ?? null) : null
+    if (isOpen && stream) void el.play().catch(() => {})
+    if (isOpen && el.videoWidth > 0 && el.videoHeight > 0) videoAspect.value = el.videoWidth / el.videoHeight
+  },
+  { flush: 'post', immediate: true },
+)
 
 function requestClose() {
   emit('close')
@@ -121,11 +130,6 @@ function onKeydown(event: KeyboardEvent) {
 
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
-  const el = videoEl.value
-  if (el) {
-    el.srcObject = stageCameraStream.value ?? null
-    if (stageCameraStream.value) void el.play().catch(() => {})
-  }
 })
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
@@ -145,13 +149,27 @@ function onVideoClick(event: MouseEvent) {
   const vn = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height))
   points[activeIndex.value].un = un
   points[activeIndex.value].vn = vn
-  const next = points.findIndex((point, index) => index > activeIndex.value && point.un === 0 && point.vn === 0)
+  points[activeIndex.value].clicked = true
+  const next = points.findIndex((point, index) => index > activeIndex.value && !point.clicked)
   if (next >= 0) activeIndex.value = next
 }
 
 function captureCurrent(index: number) {
-  points[index].xMm = props.livePos.x
-  points[index].yMm = props.livePos.y
+  points[index].xText = String(props.livePos.x)
+  points[index].yText = String(props.livePos.y)
+}
+
+function moveRowTo(index: number) {
+  const x = Number(points[index].xText.trim())
+  const y = Number(points[index].yText.trim())
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    error.value = '请先填写该行有效的 X / Y 坐标再移动位移台'
+    return
+  }
+  error.value = ''
+  void moveStageXY(points[index].xText.trim(), points[index].yText.trim()).catch((reason: unknown) => {
+    error.value = reason instanceof Error ? reason.message : '移动位移台失败，请检查设备连接'
+  })
 }
 
 function resetPoints() {
@@ -159,8 +177,9 @@ function resetPoints() {
   for (let i = 0; i < 4; i++) {
     points[i].un = 0
     points[i].vn = 0
-    points[i].xMm = corners[i][0]
-    points[i].yMm = corners[i][1]
+    points[i].clicked = false
+    points[i].xText = String(corners[i][0])
+    points[i].yText = String(corners[i][1])
   }
   activeIndex.value = 0
   error.value = ''
@@ -172,13 +191,29 @@ function clearCalibration() {
 }
 
 function isPointClicked(point: DraftPoint): boolean {
-  return point.un !== 0 || point.vn !== 0
+  return point.clicked
 }
 
 function applyCalibration() {
   error.value = ''
+  if (!points.every(point => point.clicked)) {
+    error.value = '请先在画面中点击全部 4 个标定点'
+    return
+  }
+  const calibrationPoints: CalibrationPoint[] = points.map(point => ({
+    un: point.un,
+    vn: point.vn,
+    xMm: Number(point.xText.trim()),
+    yMm: Number(point.yText.trim()),
+  }))
+  for (const point of calibrationPoints) {
+    if (!Number.isFinite(point.un) || !Number.isFinite(point.vn) || !Number.isFinite(point.xMm) || !Number.isFinite(point.yMm)) {
+      error.value = '标定点坐标必须为有限数值'
+      return
+    }
+  }
   const refStage = mode.value === 'static_quad' ? { x: props.livePos.x, y: props.livePos.y } : undefined
-  const result = solveStageHomography(mode.value, points, refStage)
+  const result = solveStageHomography(mode.value, calibrationPoints, refStage)
   if (!result.ok) {
     error.value = result.error
     return
@@ -222,18 +257,17 @@ function applyCalibration() {
           <p v-if="error" class="ccm-alert" role="alert">{{ error }}</p>
 
           <div class="ccm-preview-wrap">
-            <div class="ccm-stage" :style="{ aspectRatio: String(aspect) }">
-              <video ref="videoEl" class="ccm-video" autoplay playsinline muted @click="onVideoClick" />
+            <div class="ccm-stage" :style="{ aspectRatio: String(videoAspect) }">
+              <video ref="videoEl" class="ccm-video" autoplay playsinline muted
+                @click="onVideoClick" @loadedmetadata="onVideoMeta" @resize="onVideoMeta" />
               <svg class="ccm-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
                 <path v-if="polygonPath" class="ccm-polygon" :d="polygonPath" />
                 <g v-for="(point, index) in points" :key="index">
-                  <circle class="ccm-dot" :class="{ 'is-active': index === activeIndex }"
-                    :cx="point.un * 100" :cy="point.vn * 100" r="2.4" />
-                  <text class="ccm-dot-label" :x="point.un * 100 + 3" :y="point.vn * 100 - 3">{{ index + 1 }}</text>
-                </g>
-                <g v-if="activeIndex < points.length" class="ccm-crosshair">
-                  <line x1="50" y1="44" x2="50" y2="56" />
-                  <line x1="44" y1="50" x2="56" y2="50" />
+                  <template v-if="point.clicked">
+                    <circle class="ccm-dot" :class="{ 'is-active': index === activeIndex }"
+                      :cx="point.un * 100" :cy="point.vn * 100" r="2.4" />
+                    <text class="ccm-dot-label" :x="point.un * 100 + 3" :y="point.vn * 100 - 3">{{ index + 1 }}</text>
+                  </template>
                 </g>
               </svg>
               <div v-if="!stageCameraState.active" class="ccm-camera-hint">
@@ -249,13 +283,16 @@ function applyCalibration() {
               <span class="ccm-row-label">P{{ index + 1 }}</span>
               <label class="ccm-field">
                 <span>X (mm)</span>
-                <input v-model="point.xMm" type="text" inputmode="decimal" aria-label="P{{ index + 1 }} X 坐标" />
+                <input v-model="point.xText" type="text" inputmode="decimal" :aria-label="'P' + (index + 1) + ' X 坐标'" />
               </label>
               <label class="ccm-field">
                 <span>Y (mm)</span>
-                <input v-model="point.yMm" type="text" inputmode="decimal" aria-label="P{{ index + 1 }} Y 坐标" />
+                <input v-model="point.yText" type="text" inputmode="decimal" :aria-label="'P' + (index + 1) + ' Y 坐标'" />
               </label>
               <button type="button" class="ccm-btn ccm-capture" title="把当前位移台坐标填入该行" @click.stop="captureCurrent(index)">取当前坐标</button>
+              <button type="button" class="ccm-btn ccm-move"
+                :disabled="!stageState.initialized || stageState.busy || stageState.scriptRunning || stageState.homing || stageState.calibrating"
+                title="移动位移台到该行坐标" @click.stop="moveRowTo(index)">移到此点</button>
               <span class="ccm-row-status">{{ isPointClicked(point) ? ((point.un * 100).toFixed(1) + '%, ' + (point.vn * 100).toFixed(1) + '%') : '待点击画面' }}</span>
             </div>
           </div>
@@ -390,7 +427,7 @@ function applyCalibration() {
 .ccm-rows { display: flex; flex-direction: column; gap: 6px }
 .ccm-row {
   display: grid;
-  grid-template-columns: 34px minmax(0, 1fr) minmax(0, 1fr) auto minmax(0, 1fr));
+  grid-template-columns: 34px minmax(0, 1fr) minmax(0, 1fr) auto auto minmax(0, 1fr);
   align-items: center;
   gap: 8px;
   padding: 6px 8px;
@@ -415,6 +452,8 @@ function applyCalibration() {
   font-variant-numeric: tabular-nums;
 }
 .ccm-capture { white-space: nowrap }
+.ccm-move { white-space: nowrap }
+.ccm-move:disabled { opacity: 0.5; cursor: not-allowed }
 .ccm-row-status { font-size: var(--text-meta); color: var(--muted); font-family: var(--font-ui); font-variant-numeric: tabular-nums; text-align: right }
 .ccm-footer { display: flex; align-items: center; gap: 8px; flex-wrap: wrap }
 .ccm-footer-spacer { flex: 1 1 auto }
@@ -435,7 +474,7 @@ function applyCalibration() {
 .ccm-btn.is-danger { border-color: color-mix(in srgb, var(--bad) 65%, var(--border)); background: color-mix(in srgb, var(--bad) 16%, var(--panel)); color: var(--bad); font-weight: 700 }
 @media (max-width: 560px) {
   .ccm-row { grid-template-columns: 30px minmax(0, 1fr) minmax(0, 1fr); row-gap: 6px }
-  .ccm-capture { grid-column: 1 / -1 }
+  .ccm-capture, .ccm-move { grid-column: 1 / -1 }
   .ccm-row-status { grid-column: 1 / -1; text-align: left }
 }
 </style>

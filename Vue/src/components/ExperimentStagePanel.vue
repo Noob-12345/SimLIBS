@@ -1192,9 +1192,7 @@ function onLevelStage() {
     </details>
 
     <StageLimitCalibrationModal :open="confirmCalibrateOpen" @close="confirmCalibrateOpen = false" />
-    <Teleport to="body">
-      <StageCameraCalibModal :open="cameraCalibOpen" :live-pos="{ x: state.xPos, y: state.yPos }" :boundary-corners="boundaryCorners" @close="cameraCalibOpen = false" />
-    </Teleport>
+    <StageCameraCalibModal :open="cameraCalibOpen" :live-pos="{ x: state.xPos, y: state.yPos }" :boundary-corners="boundaryCorners" @close="cameraCalibOpen = false" />
   </section>
 </template>
 
