@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "deliveryDirectory": "dist-desktop",
-  "collectedAt": "2026-12-23T16:58:54.847Z",
+  "collectedAt": "2026-12-24T04:16:39.663Z",
   "runtime": "Windows x64 / system WebView2 / managed bootstrap or external Python 3.11",
   "frontend": "embedded static dist",
   "scientificSource": "real Python / local LTE-Saha / NIST",
@@ -11,15 +11,15 @@
       "kind": "windows-x64-application",
       "file": "SimLIBS.exe",
       "source": "src-tauri\\target\\release\\simlibs-vue.exe",
-      "bytes": 5363200,
-      "sha256": "c5a9b981148208f97fe37824dfee8d79c63fd59e0e8862d381de5f9e479415c9"
+      "bytes": 5363712,
+      "sha256": "da405e1289a1a6410776466ca2236ca6629a0b389605a39f0d7dabd7a8f10249"
     },
     {
       "kind": "nsis-installer",
       "file": "SimLIBS-Setup.exe",
       "source": "src-tauri\\target\\release\\bundle\\nsis\\SimLIBS_0.1.0_x64-setup.exe",
-      "bytes": 6332393,
-      "sha256": "382d9c4318933f210f3144e9a3a534e28f5a3fa02ed3f8aed0f36bfc5e6ff07f"
+      "bytes": 6334643,
+      "sha256": "e1f3537201a1f5d5370c79d9273cc6dbe789531d21e0a24061f2e89bc15be624"
     },
     {
       "kind": "python-backend-resource",
@@ -90,8 +90,8 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_coordinator.py",
-      "bytes": 64236,
-      "sha256": "95c156b05edc35f564e3f4a67bfb54a9f996a1a34a63fe11a5c253166076ed14"
+      "bytes": 65078,
+      "sha256": "653db2596af1e83377deaa14d33de27bdaa0604eb224c6a1491aac9944b652cb"
     },
     {
       "kind": "python-backend-resource",
@@ -108,14 +108,14 @@
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_energymeter.py",
-      "bytes": 121193,
-      "sha256": "efc142e9a9f39d8e897266286b9f11284fb1bd582e6724683862540fa9285b63"
+      "bytes": 124492,
+      "sha256": "b4d5b2df42d427dbda8da9736a6e190bce9e96ed090eb9e0f0c678a9b4a63753"
     },
     {
       "kind": "python-backend-resource",
       "file": "backend/simlibs_ui/experiment_export.py",
-      "bytes": 27760,
-      "sha256": "e0adc5d60791f1004ef21cc6da0fbb656f63145e08733a46c134fccb126d8baa"
+      "bytes": 34035,
+      "sha256": "9021f6cdc741f3bf54bfd2c9d0041f23fb8e72f465ac8204127af2adb8376d30"
     },
     {
       "kind": "python-backend-resource",

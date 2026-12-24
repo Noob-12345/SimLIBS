@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import array
 import io
 import math
 import re
@@ -196,28 +197,48 @@ def _safe_call(fn, default=None):
     return default if result is None else result
 
 
+def _ts_to_epoch(ts):
+    """把 epoch 数值或 ISO 8601 字符串统一转成 epoch 秒；失败返回 None。"""
+    if isinstance(ts, bool):
+        return None
+    if isinstance(ts, (int, float)):
+        try:
+            value = float(ts)
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) else None
+    if isinstance(ts, str):
+        text = ts.strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace('Z', '+00:00'))
+        except ValueError:
+            return None
+        try:
+            return parsed.timestamp()
+        except (OSError, OverflowError, ValueError):
+            return None
+    return None
+
+
 def _fmt_ts(ts):
-    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+    epoch = _ts_to_epoch(ts)
+    if epoch is None:
         return None
     try:
-        ts = float(ts)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(ts):
-        return None
-    try:
-        return datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
+        return datetime.fromtimestamp(epoch).strftime('%Y-%m-%d %H:%M:%S')
     except (OSError, ValueError, OverflowError):
         return None
 
 
 def _elapsed_s(ts, base):
-    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
-        return None
-    if not isinstance(base, (int, float)) or isinstance(base, bool):
+    ts_epoch = _ts_to_epoch(ts)
+    base_epoch = _ts_to_epoch(base)
+    if ts_epoch is None or base_epoch is None:
         return None
     try:
-        value = float(ts) - float(base)
+        value = float(ts_epoch) - float(base_epoch)
     except (TypeError, ValueError):
         return None
     return round(value, 6) if math.isfinite(value) else None
@@ -247,18 +268,92 @@ def _peak_of(intensities, wavelengths):
     return best[0], best[1]
 
 
+def _is_seq(value):
+    """非字符串/bytes 的可迭代序列判断（list/tuple/array.array/deque 等）。"""
+    if value is None or isinstance(value, (str, bytes, bytearray)):
+        return False
+    try:
+        iter(value)
+    except TypeError:
+        return False
+    try:
+        len(value)
+    except TypeError:
+        return False
+    return True
+
+
+def _as_float_list(seq):
+    """把 list/tuple/array.array 等数值序列转成 float 列表。
+
+    非数值、非有限值或 bool 保留为 None 占位，保证列对齐不丢位。
+    """
+    if not _is_seq(seq):
+        return None
+    out = []
+    for item in seq:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            out.append(None)
+            continue
+        try:
+            value = float(item)
+        except (TypeError, ValueError):
+            out.append(None)
+            continue
+        out.append(value if math.isfinite(value) else None)
+    return out
+
+
+def _extract_preview_data(spectrometer, run_id):
+    """从 SpectrometerManager.preview_frames 提取 (frames, wavelengths)。
+
+    真实 SpectrometerManager.preview_frames 返回 dict
+    {'run_id', 'wavelengths', 'frames', 'total'}；兼容返回 list/tuple 的
+    旧测试桩。frames 为空时依次回退 read_latest().latest_frame 与
+    status().intensities 单帧兜底。
+    """
+    frames = []
+    wavelengths = None
+    preview_frames = getattr(spectrometer, 'preview_frames', None)
+    payload = None
+    if callable(preview_frames):
+        payload = _safe_call(lambda: preview_frames(run_id, after=0, limit=100000), None)
+    if isinstance(payload, dict):
+        raw_frames = payload.get('frames')
+        if isinstance(raw_frames, (list, tuple)):
+            frames = list(raw_frames)
+        raw_wavelengths = payload.get('wavelengths')
+        if _is_seq(raw_wavelengths):
+            wavelengths = list(raw_wavelengths)
+    elif isinstance(payload, (list, tuple)):
+        frames = list(payload)
+
+    if not frames:
+        latest = _safe_call(lambda: spectrometer.read_latest(), None)
+        if isinstance(latest, dict):
+            latest_frame = latest.get('latest_frame')
+            if isinstance(latest_frame, dict):
+                frames = [latest_frame]
+    if not frames:
+        status = _safe_call(lambda: spectrometer.status(), {}) or {}
+        intensities = _as_float_list(status.get('intensities'))
+        if intensities:
+            frames = [{
+                'index': 1,
+                'intensities': intensities,
+                'acquired_at': status.get('last_acquired_at'),
+                'saturated': bool(status.get('saturated')),
+            }]
+    return frames, wavelengths
+
+
 def _build_spectrometer_sheet(coordinator, spectrometer):
     status = _safe_call(lambda: spectrometer.status(), {}) or {}
     run_id = _safe_call(lambda: getattr(spectrometer, 'run_id', None))
     run = _safe_call(lambda: spectrometer.read_latest()) or {}
-    frames = []
-    preview_frames = getattr(spectrometer, 'preview_frames', None)
-    if callable(preview_frames):
-        frames = _safe_call(lambda: list(preview_frames(run_id, after=0, limit=100000)), []) or []
-    if not frames and isinstance(run, dict):
-        latest = run.get('latest_frame') if isinstance(run.get('latest_frame'), dict) else None
-        if latest is not None:
-            frames = [latest]
+    if not isinstance(run, dict):
+        run = {}
+    frames, preview_wavelengths = _extract_preview_data(spectrometer, run_id)
 
     applied = status.get('applied_settings') or run.get('applied_settings') or {}
     if not isinstance(applied, dict):
@@ -267,44 +362,78 @@ def _build_spectrometer_sheet(coordinator, spectrometer):
     if not isinstance(device, dict):
         device = {}
 
-    wavelengths = run.get('wavelengths') or getattr(spectrometer, 'wavelengths', None) or []
-    if not isinstance(wavelengths, list):
-        wavelengths = []
-    wavelengths = [float(w) for w in wavelengths
-                   if isinstance(w, (int, float)) and not isinstance(w, bool)]
+    wavelengths = []
+    for candidate in (preview_wavelengths, status.get('wavelengths'),
+                      run.get('wavelengths'), getattr(spectrometer, 'wavelengths', None)):
+        floats = _as_float_list(candidate)
+        if floats:
+            wavelengths = floats
+            break
+
+    high_res_adc = status.get('high_res_adc')
+    sat_threshold = 16200.0 if high_res_adc is False else 65000.0
 
     matrix_frames = []
+    frame_indices = []
+    frame_rows = []
     dark_col = None
-    for frame in frames:
+    saturated_any = bool(status.get('saturated'))
+    for position, frame in enumerate(frames, start=1):
         if not isinstance(frame, dict):
             continue
-        intensities = frame.get('intensities')
-        if not isinstance(intensities, list):
-            continue
-        intensities = [float(v) if isinstance(v, (int, float)) and not isinstance(v, bool)
-                       else None for v in intensities]
-        matrix_frames.append(intensities)
+        intensities = _as_float_list(frame.get('intensities'))
+        if intensities is None:
+            intensities = []
+        frame_index = frame.get('index')
+        if frame_index is None:
+            frame_index = position
+        if intensities:
+            matrix_frames.append(intensities)
+            frame_indices.append(frame_index)
+        peak, peak_w = _peak_of(intensities, wavelengths)
+        saturated = frame.get('saturated')
+        if saturated is None:
+            saturated = any(
+                isinstance(v, (int, float)) and not isinstance(v, bool)
+                and float(v) >= sat_threshold
+                for v in intensities)
+        saturated = bool(saturated)
+        if saturated:
+            saturated_any = True
+        frame_rows.append((frame_index, frame, peak, peak_w, saturated))
         dark = frame.get('dark_intensities')
-        if dark_col is None and isinstance(dark, list) and len(dark) == len(wavelengths):
-            dark_col = [float(v) if isinstance(v, (int, float)) and not isinstance(v, bool)
-                        else None for v in dark]
-    if dark_col is None and isinstance(run.get('dark_intensities'), list):
-        dark_run = run.get('dark_intensities')
-        if len(dark_run) == len(wavelengths):
-            dark_col = [float(v) if isinstance(v, (int, float)) and not isinstance(v, bool)
-                        else None for v in dark_run]
+        if dark_col is None:
+            dark_col = _as_float_list(dark)
+
+    if dark_col is None:
+        for candidate in (run.get('dark_intensities'),
+                          getattr(spectrometer, 'dark_intensities', None),
+                          getattr(getattr(spectrometer, 'run', None),
+                                  'dark_intensities', None)):
+            dark_col = _as_float_list(candidate)
+            if dark_col:
+                break
 
     global_peak_intensity = None
     global_peak_wavelength = None
-    saturated_any = False
     for intensities in matrix_frames:
         peak, peak_w = _peak_of(intensities, wavelengths)
-        if peak is not None and (global_peak_intensity is None or peak > global_peak_intensity):
+        if peak is not None and (global_peak_intensity is None
+                                 or peak > global_peak_intensity):
             global_peak_intensity = peak
             global_peak_wavelength = peak_w
-    for frame in frames:
-        if isinstance(frame, dict) and frame.get('saturated'):
-            saturated_any = True
+
+    wmin = status.get('wavelength_nm_min')
+    if wmin is None:
+        wmin = status.get('wavelength_min_nm')
+    wmax = status.get('wavelength_nm_max')
+    if wmax is None:
+        wmax = status.get('wavelength_max_nm')
+    wavelength_range = status.get('wavelength_range_nm')
+    if wavelength_range is None and (wmin is not None or wmax is not None):
+        wavelength_range = [wmin, wmax]
+    if wavelength_range is None and wavelengths:
+        wavelength_range = [wavelengths[0], wavelengths[-1]]
 
     coordinator_status = _safe_call(lambda: coordinator.status(), {}) or {}
     items = [
@@ -318,18 +447,20 @@ def _build_spectrometer_sheet(coordinator, spectrometer):
         ('请求帧数', status.get('frame_count')),
         ('实际采集帧数', status.get('frames_acquired')),
         ('光谱仪驱动', status.get('driver') or device.get('driver')),
-        ('光谱仪型号', status.get('model') or device.get('model')),
+        ('光谱仪型号', status.get('model') or status.get('user_friendly_name')
+         or device.get('model')),
         ('序列号', status.get('serial_number') or device.get('serial_number')),
-        ('像素数', status.get('pixel_count') or device.get('pixel_count')),
-        ('波长范围 (nm)', status.get('wavelength_range_nm')
-         or [status.get('wavelength_nm_min'), status.get('wavelength_nm_max')]),
+        ('像素数', status.get('pixel_count') or status.get('num_pixels')
+         or device.get('pixel_count') or (len(wavelengths) or None)),
+        ('波长范围 (nm)', wavelength_range),
         ('模式 (mode)', applied.get('mode') or status.get('mode')),
         ('触发模式', applied.get('trigger_mode') or status.get('trigger_mode')),
         ('触发边沿', applied.get('trigger_edge') or status.get('trigger_edge')),
         ('积分时间 (ms)', applied.get('integration_time_ms') or status.get('integration_time_ms')),
         ('延迟 (us)', applied.get('delay_us') or status.get('delay_us')),
         ('平均次数 (averages_target)', applied.get('averages') or status.get('averages')),
-        ('帧间隔 (ms)', applied.get('frame_interval_ms') or status.get('frame_interval_ms')),
+        ('帧间隔 (ms)', applied.get('frame_interval_ms') or applied.get('interval_ms')
+         or status.get('frame_interval_ms') or status.get('interval_ms')),
         ('扣除暗场 (subtract_dark)', applied.get('subtract_dark')
          if applied.get('subtract_dark') is not None else status.get('subtract_dark')),
         ('全局峰值强度 (counts)', global_peak_intensity),
@@ -339,30 +470,23 @@ def _build_spectrometer_sheet(coordinator, spectrometer):
     rows = _kv(items)
     rows.append([])
     rows.append(['帧号', '时间戳', '饱和', '峰值强度 (counts)', '峰值波长 (nm)'])
-    for frame in frames:
-        if not isinstance(frame, dict):
-            continue
-        intensities = frame.get('intensities')
-        if not isinstance(intensities, list):
-            continue
-        peak, peak_w = _peak_of(
-            [v for v in intensities if isinstance(v, (int, float)) and not isinstance(v, bool)],
-            wavelengths)
+    for frame_index, frame, peak, peak_w, saturated in frame_rows:
         rows.append([
-            frame.get('index'),
+            frame_index,
             frame.get('acquired_at') or frame.get('timestamp_label'),
-            bool(frame.get('saturated')),
+            saturated,
             peak,
             peak_w,
         ])
     rows.append([])
     header = ['波长 (nm)']
-    for i in range(1, len(matrix_frames) + 1):
-        header.append('Frame %d (counts)' % i)
+    for frame_index in frame_indices:
+        header.append('Frame %s (counts)' % frame_index)
     if dark_col is not None:
         header.append('Dark (counts)')
     rows.append(header)
-    width = max(len(wavelengths), 1)
+    width = max([len(wavelengths)] + [len(m) for m in matrix_frames])
+    width = max(width, 1)
     for i in range(width):
         row = [wavelengths[i] if i < len(wavelengths) else None]
         for intensities in matrix_frames:
@@ -386,21 +510,57 @@ def _energy_joules(value, unit):
         return None
 
 
+def _energy_export_points(energymeter):
+    """按优先级取能量计导出点：get_export_history → trend_history → history。"""
+    status = _safe_call(lambda: energymeter.status(), {}) or {}
+    export_history = _safe_call(
+        lambda: getattr(energymeter, 'get_export_history', None)(), None)
+    if isinstance(export_history, (list, tuple)) and export_history:
+        return list(export_history)
+    trend_history = status.get('trend_history')
+    if isinstance(trend_history, (list, tuple)) and trend_history:
+        return list(trend_history)
+    history = status.get('history')
+    if isinstance(history, (list, tuple)) and history:
+        return list(history)
+    return []
+
+
 def _build_energymeter_sheet(coordinator, energymeter):
     status = _safe_call(lambda: energymeter.status(), {}) or {}
-    history = status.get('history')
-    if not isinstance(history, list):
-        history = []
     coordinator_status = _safe_call(lambda: coordinator.status(), {}) or {}
-    stage_started_at = coordinator_status.get('stage_started_at')
-    base_ts = stage_started_at if isinstance(stage_started_at, (int, float)) and not isinstance(stage_started_at, bool) else None
+    base_ts = coordinator_status.get('started_at') or coordinator_status.get('stage_started_at')
+
+    points = _energy_export_points(energymeter)
+    unit = status.get('display_unit') or status.get('unit')
+
+    std = status.get('std')
+    if std is None:
+        values = []
+        for point in points:
+            if not isinstance(point, dict):
+                continue
+            if point.get('no_pulse'):
+                continue
+            value = point.get('value')
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                try:
+                    finite = float(value)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(finite):
+                    values.append(finite)
+        if len(values) >= 2:
+            mean = sum(values) / len(values)
+            variance = sum((v - mean) ** 2 for v in values) / (len(values) - 1)
+            std = math.sqrt(variance)
 
     items = [
-        ('设备型号', status.get('model')),
+        ('设备型号', status.get('model_name') or status.get('model')),
         ('序列号', status.get('serial_number')),
         ('传感器名称', status.get('sensor_name')),
         ('模式', status.get('mode')),
-        ('显示单位', status.get('unit')),
+        ('显示单位', unit),
         ('波长 (nm)', status.get('wavelength_nm')),
         ('量程 (配置)', status.get('range_value')),
         ('量程 (实际)', status.get('range_current')),
@@ -410,35 +570,46 @@ def _build_energymeter_sheet(coordinator, energymeter):
         ('脉冲数', status.get('shot_count')),
         ('预期脉冲数 (frames * averages)', status.get('expected_shots')),
         ('平均值', status.get('mean')),
-        ('样本标准差', status.get('std')),
-        ('RSD (%)', status.get('rsd')),
-        ('最小值', status.get('min')),
-        ('最大值', status.get('max')),
+        ('样本标准差', std),
+        ('RSD (%)', status.get('rsd_percent')
+         if status.get('rsd_percent') is not None else status.get('rsd')),
+        ('最小值', status.get('min_value')
+         if status.get('min_value') is not None else status.get('min')),
+        ('最大值', status.get('max_value')
+         if status.get('max_value') is not None else status.get('max')),
     ]
     rows = _kv(items)
-    if not history:
+    if not points:
         rows.append([])
         rows.append(['状态', '本轮未启用或无能量计数据'])
         return {'name': 'EnergyMeter', 'rows': rows, 'col_widths': _KV_WIDTHS}
 
     rows.append([])
     rows.append([
-        'Shot #', 'Timestamp', 'Elapsed (s)', 'Energy (%s)' % (status.get('unit') or 'display'),
+        'Shot #', 'Timestamp', 'Elapsed (s)', 'Energy (%s)' % (unit or 'display'),
         'Energy (J)', 'Spec Frame #', 'Sub-Shot #',
         'Stage X (mm)', 'Stage Y (mm)',
         'Displacement CH1 (mm)', 'Displacement CH2 (mm)', 'Match Basis',
+        'Pulse Status', 'Phase',
     ])
-    for index, point in enumerate(history, start=1):
+    real_shot_no = 0
+    for point in points:
         if not isinstance(point, dict):
             continue
+        no_pulse = bool(point.get('no_pulse'))
+        if no_pulse:
+            shot_cell = None
+        else:
+            real_shot_no += 1
+            shot_cell = real_shot_no
         timestamp = point.get('timestamp')
         energy = point.get('value')
         rows.append([
-            index,
+            shot_cell,
             _fmt_ts(timestamp),
             _elapsed_s(timestamp, base_ts),
             energy,
-            _energy_joules(energy, status.get('unit')),
+            0.0 if no_pulse else _energy_joules(energy, unit),
             point.get('spec_frame_index'),
             point.get('spec_sub_shot_index'),
             point.get('stage_x'),
@@ -446,8 +617,10 @@ def _build_energymeter_sheet(coordinator, energymeter):
             point.get('displacement_mm'),
             point.get('displacement_ch2_mm'),
             point.get('match_basis'),
+            '无脉冲 (等待)' if no_pulse else '有效脉冲',
+            point.get('collection_phase') or point.get('phase'),
         ])
-    col_widths = [8, 20, 12, 16, 12, 13, 11, 12, 12, 17, 17, 14]
+    col_widths = [8, 20, 12, 16, 12, 13, 11, 12, 12, 17, 17, 14, 14, 14]
     return {'name': 'EnergyMeter', 'rows': rows, 'col_widths': col_widths}
 
 
@@ -518,8 +691,8 @@ def _displacement_params(displacement):
 
 def _build_stage_displacement_sheet(coordinator, displacement):
     coordinator_status = _safe_call(lambda: coordinator.status(), {}) or {}
-    stage_started_at = coordinator_status.get('stage_started_at')
-    base_ts = stage_started_at if isinstance(stage_started_at, (int, float)) and not isinstance(stage_started_at, bool) else None
+    export_start_ts = coordinator_status.get('started_at') or coordinator_status.get('stage_started_at')
+    base_ts = export_start_ts
     rows = _kv(_stage_params(coordinator))
     rows.extend(_kv(_displacement_params(displacement)))
 
@@ -539,10 +712,10 @@ def _build_stage_displacement_sheet(coordinator, displacement):
         rows.append([])
         rows.append(['位移标准差', '本轮未启用或无位移传感器数据'])
 
-    # 位移采样 + 位移台位置对齐
+    # 位移采样 + 位移台位置对齐：从一键采集 started_at 起导出全部采样。
     samples = []
     getter = getattr(displacement, 'get_history_range_full', None)
-    if callable(getter) and isinstance(base_ts, (int, float)) and not isinstance(base_ts, bool):
+    if callable(getter) and base_ts is not None:
         samples = _safe_call(lambda: list(getter(base_ts, time.time())), []) or []
     if not samples:
         polled = []
@@ -603,7 +776,7 @@ def _build_stage_displacement_sheet(coordinator, displacement):
             sample[2] if len(sample) > 2 else None,
             sample[3] if len(sample) > 3 else None,
             sample[4] if len(sample) > 4 else None,
-            sample[5] if len(sample) > 5 else None,
+            sample[6] if len(sample) > 6 else None,
             sample[7] if len(sample) > 7 else None,
         ])
     col_widths = [9, 20, 12, 12, 12, 12, 15, 17, 13, 15, 13, 12]
@@ -611,20 +784,13 @@ def _build_stage_displacement_sheet(coordinator, displacement):
 
 
 def _has_exportable_data(spectrometer, energymeter, displacement, coordinator):
-    frames = 0
-    preview_frames = getattr(spectrometer, 'preview_frames', None)
-    if callable(preview_frames):
-        run_id = _safe_call(lambda: getattr(spectrometer, 'run_id', None))
-        try:
-            frames = len(list(preview_frames(run_id, after=0, limit=100000)) or [])
-        except Exception:
-            frames = 0
-    energy_status = _safe_call(lambda: energymeter.status(), {}) or {}
-    shots = len(energy_status.get('history') or []) if isinstance(energy_status.get('history'), list) else 0
+    frames, _ = _extract_preview_data(
+        spectrometer, _safe_call(lambda: getattr(spectrometer, 'run_id', None)))
+    shots = len(_energy_export_points(energymeter))
     displacement_status = _safe_call(lambda: displacement.status(), {}) or {}
     displacement_active = bool(displacement_status.get('running'))
     stats = _safe_call(lambda: coordinator.get_displacement_stats(), None)
-    return frames > 0 or shots > 0 or displacement_active or stats is not None
+    return len(frames) > 0 or shots > 0 or displacement_active or stats is not None
 
 
 def build_one_click_export_xlsx(coordinator, spectrometer, energymeter, stage, displacement):

@@ -1166,6 +1166,8 @@ class EnergyMeterManager:
         self.max_value = None
         self.history = []
         self._trend_history = deque(maxlen=300)
+        # 一键采集导出用：完整无截断趋势序列（与 _trend_history 同步追加，上限 20000）。
+        self._export_trend_history = deque(maxlen=20000)
         self._last_no_pulse_time = None
         self._hardware = {}
         self._collection_phase = None
@@ -1197,6 +1199,7 @@ class EnergyMeterManager:
         self.last_timestamp = None
         self.history = []
         self._trend_history.clear()
+        self._export_trend_history.clear()
         self._last_no_pulse_time = None
         self._collection_phase = None
         self._seq_idx = 0
@@ -1233,6 +1236,11 @@ class EnergyMeterManager:
                 'trend_history': list(self._trend_history),
                 'hardware': dict(self._hardware),
             }
+
+    def get_export_history(self):
+        """一键采集导出用：返回完整无截断趋势序列副本（含无脉冲 0 点与真实脉冲）。"""
+        with self._lock:
+            return list(self._export_trend_history)
 
     def subscribe(self):
         q = _EnergyQueue()
@@ -1374,6 +1382,7 @@ class EnergyMeterManager:
                 self._deferred_buffer.clear()
                 duration_s = None
             if clear_history:
+                preserved_phase = self._collection_phase
                 self._reset_stats()
                 self.waiting_pulse = False
                 # 清逐发匹配状态
@@ -1382,6 +1391,9 @@ class EnergyMeterManager:
                 self._matched_sub_shot_keys = set()
                 self._tolerance_map_cache = None
                 self._last_sub_shot_ts = None
+                # 保留调用方（如一键采集）预设的采集阶段标记，避免清历史后丢失 pre_roll
+                if preserved_phase is not None:
+                    self._collection_phase = preserved_phase
             if not self.monitoring or duration_s is not None or self._deadline is not None:
                 self._stop_event.set()
                 stop_event = self._stop_event = threading.Event()
@@ -1450,6 +1462,7 @@ class EnergyMeterManager:
                     point[key] = item
         self.history.append(point)
         self._trend_history.append(point)
+        self._export_trend_history.append(point)
         if len(self.history) > 500:
             self.history = self.history[-500:]
 
@@ -1702,14 +1715,57 @@ class EnergyMeterManager:
                           avg_time_ms=avg_time_ms, avg_count=avg_count,
                           duration_s=duration_s, defer_display=True, clear_history=clear_history)
 
+    def _backfill_pre_roll_sequential(self, trigger_mono, shot_meta, sync_window_s):
+        """非静默启动：waiting_spectrum(pre_roll) 期间已实时写入 history 的真实脉冲，
+        在首帧到达时原地补标 one_click / spec_frame_index / spec_sub_shot_index /
+        match_basis='sequence' / seq_index，并补齐缺失的子发元数据。绝不删除或隐藏
+        更早的 pre_roll 脉冲或 no_pulse 点。"""
+        trigger_mono = time.monotonic() if trigger_mono is None else float(trigger_mono)
+        window = max(0.0, float(sync_window_s))
+        n = max(1, int(self._averages_target))
+        with self._lock:
+            candidates = []
+            for point in reversed(self.history):
+                if point.get('match_basis') == 'sequence':
+                    continue
+                if point.get('no_pulse'):
+                    continue
+                # 只补标 pre_roll 阶段的真实脉冲（等待首帧期间实时写入的点）
+                if point.get('phase') != 'pre_roll':
+                    continue
+                candidates.append(point)
+                if len(candidates) >= n:
+                    break
+            candidates.reverse()  # 时间顺序
+            if not candidates:
+                return
+            meta = dict(shot_meta) if shot_meta else {}
+            for point in candidates:
+                seq_idx = self._seq_idx
+                self._seq_idx += 1
+                point['one_click'] = True
+                point['spec_frame_index'] = seq_idx // n + 1
+                point['spec_sub_shot_index'] = seq_idx % n + 1
+                point['match_basis'] = 'sequence'
+                point['seq_index'] = seq_idx
+                for key in ('spec_run_id', 'stage_x', 'stage_y',
+                            'displacement_mm', 'displacement_ch2_mm'):
+                    if point.get(key) is None and meta.get(key) is not None:
+                        point[key] = meta[key]
+            self._broadcast()
+
     def release_deferred_gate(self, trigger_mono=None, shot_meta=None, sync_window_s=0.5,
                               duration_s=None, phase='stage_moving', shot_meta_provider=None):
         """首帧光谱到达时放行静默缓冲，切换为逐发匹配模式。"""
         with self._lifecycle_lock, self._lock:
+            was_deferred = self._deferred_display
             self._deferred_display = False
             # 仅在光谱仪子发提供者已注册时启用逐发匹配，
             # 否则保持原有静默缓冲提升语义。
             self._per_shot_matching = self._sub_shot_provider is not None
+            # 非静默启动（defer_display=False）：一律启用顺序关联
+            if not was_deferred:
+                self._per_shot_matching = True
             self._collection_phase = phase
             if shot_meta_provider is not None:
                 self._shot_meta_provider = shot_meta_provider
@@ -1731,9 +1787,13 @@ class EnergyMeterManager:
                                      args=(stop_event, self._deadline), daemon=True).start()
             self._broadcast()
         # 主动撮合：锁外调 sync_sub_shots
-        if self._per_shot_matching:
-            # 首帧放行：先提升静默缓冲中属于首帧的脉冲，再同步子发标签
-            self._promote_buffered_first_frame(trigger_mono, shot_meta, sync_window_s)
+        if self._per_shot_matching or not was_deferred:
+            if was_deferred:
+                # 静默门控：先提升静默缓冲中属于首帧的脉冲，再同步子发标签
+                self._promote_buffered_first_frame(trigger_mono, shot_meta, sync_window_s)
+            else:
+                # 非静默启动：原地补标 waiting_spectrum 期间已写入的真实脉冲
+                self._backfill_pre_roll_sequential(trigger_mono, shot_meta, sync_window_s)
             self.sync_sub_shots(shot_meta)
         else:
             # 无子发提供者：仅提升窗口内最新的一条
@@ -1810,9 +1870,6 @@ class EnergyMeterManager:
                     if self._deferred_display:
                         # 静默门控：超时占位不得进入历史或广播
                         continue
-                    if self._per_shot_matching:
-                        # 逐发匹配模式：超时也不补零
-                        continue
                     waiting_changed = not self.waiting_pulse
                     self.waiting_pulse = True
                     last_no_pulse = self._last_no_pulse_time
@@ -1821,6 +1878,7 @@ class EnergyMeterManager:
                         point = self._history_point(0.0, datetime.now().isoformat())
                         point['no_pulse'] = True
                         self._trend_history.append(point)
+                        self._export_trend_history.append(point)
                         self._last_no_pulse_time = now
                     if waiting_changed or added_zero:
                         self._broadcast()
@@ -1860,6 +1918,7 @@ class EnergyMeterManager:
                                     point[key] = item
                         self.history.append(point)
                         self._trend_history.append(point)
+                        self._export_trend_history.append(point)
                         if len(self.history) > 500:
                             self.history = self.history[-500:]
                         self._broadcast()
