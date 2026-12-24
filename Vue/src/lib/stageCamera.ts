@@ -1,4 +1,5 @@
 import { reactive, shallowRef, watch } from 'vue'
+import type { StageCameraCalibration } from './stageCameraHomography'
 
 export type CameraRotation = 0 | 90 | 180 | 270
 
@@ -14,6 +15,8 @@ export interface StageCameraConfig {
   offsetX: number       // -100..100（百分比），默认 0
   offsetY: number       // -100..100（百分比），默认 0
   enabled: boolean      // 默认自动开启；仅当用户主动关闭后记住 false
+  followSample: boolean // 摄像头固定拍移动台时开启样品跟随
+  calibration: StageCameraCalibration | null // 四点透视标定结果，默认 null
 }
 
 const STORAGE_KEY = 'simlibs.stageCamera.v1'
@@ -28,6 +31,8 @@ const DEFAULT_CONFIG: StageCameraConfig = {
   offsetX: 0,
   offsetY: 0,
   enabled: true,
+  followSample: true,
+  calibration: null,
 }
 
 const ROTATIONS: readonly CameraRotation[] = [0, 90, 180, 270]
@@ -35,6 +40,47 @@ const ROTATIONS: readonly CameraRotation[] = [0, 90, 180, 270]
 function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min
   return Math.min(max, Math.max(min, value))
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+function parseCalibration(raw: unknown): StageCameraCalibration | null {
+  if (!raw || typeof raw !== 'object') return null
+  const candidate = raw as Partial<StageCameraCalibration>
+  if (candidate.mode !== 'follow_mark' && candidate.mode !== 'static_quad') return null
+  const points = candidate.points
+  if (!Array.isArray(points) || points.length !== 4) return null
+  const parsed: StageCameraCalibration['points'] = [
+    { un: 0, vn: 0, xMm: 0, yMm: 0 },
+    { un: 0, vn: 0, xMm: 0, yMm: 0 },
+    { un: 0, vn: 0, xMm: 0, yMm: 0 },
+    { un: 0, vn: 0, xMm: 0, yMm: 0 },
+  ]
+  for (let i = 0; i < 4; i++) {
+    const point = points[i]
+    if (!point || typeof point !== 'object') return null
+    const un = (point as { un?: unknown }).un
+    const vn = (point as { vn?: unknown }).vn
+    const xMm = (point as { xMm?: unknown }).xMm
+    const yMm = (point as { yMm?: unknown }).yMm
+    if (!isFiniteNumber(un) || !isFiniteNumber(vn) || !isFiniteNumber(xMm) || !isFiniteNumber(yMm)) return null
+    parsed[i] = { un, vn, xMm, yMm }
+  }
+  const matrix = candidate.matrix
+  if (!Array.isArray(matrix) || matrix.length !== 9) return null
+  for (const value of matrix) {
+    if (!isFiniteNumber(value)) return null
+  }
+  if (!isFiniteNumber(candidate.calibStageX) || !isFiniteNumber(candidate.calibStageY)) return null
+  return {
+    mode: candidate.mode,
+    points: parsed,
+    calibStageX: candidate.calibStageX as number,
+    calibStageY: candidate.calibStageY as number,
+    matrix: matrix as StageCameraCalibration['matrix'],
+  }
 }
 
 function loadConfig(): StageCameraConfig {
@@ -53,6 +99,8 @@ function loadConfig(): StageCameraConfig {
       offsetX: clamp(Number(parsed.offsetX), -100, 100),
       offsetY: clamp(Number(parsed.offsetY), -100, 100),
       enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
+      followSample: typeof parsed.followSample === 'boolean' ? parsed.followSample : true,
+      calibration: parseCalibration(parsed.calibration),
     }
   } catch {
     return { ...DEFAULT_CONFIG }
@@ -215,6 +263,15 @@ export function resetStageCameraTransform(): void {
   stageCameraConfig.scale = 1
   stageCameraConfig.offsetX = 0
   stageCameraConfig.offsetY = 0
+}
+
+export function setStageCameraCalibration(calibration: StageCameraCalibration, followSample?: boolean): void {
+  stageCameraConfig.calibration = calibration
+  if (typeof followSample === 'boolean') stageCameraConfig.followSample = followSample
+}
+
+export function clearStageCameraCalibration(): void {
+  stageCameraConfig.calibration = null
 }
 
 let deviceChangeListener: ((event: Event) => void) | null = null

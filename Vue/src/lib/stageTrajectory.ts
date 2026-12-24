@@ -16,6 +16,13 @@ export interface TrajectoryScreenGeom {
   highlightPoint: [number, number] | null
   errorPoint: [number, number] | null
   errorFromPoint: [number, number] | null
+  worldToView: {
+    scale: number
+    centerX: number
+    centerY: number
+    innerCenterX: number
+    innerCenterY: number
+  }
 }
 // 固定屏幕投影：运动/回零期间冻结的世界范围，保证黄色路线、旧轨迹、
 // 边界与已有点在遥测 tick 之间不随实时坐标滑动或缩放。
@@ -197,6 +204,7 @@ export function computeScreenGeometry(
     highlightPoint: extra?.highlight ? mapPoint(extra.highlight[0], extra.highlight[1]) : null,
     errorPoint: extra?.errorPoint ? mapPoint(extra.errorPoint[0], extra.errorPoint[1]) : null,
     errorFromPoint: extra?.errorFrom ? mapPoint(extra.errorFrom[0], extra.errorFrom[1]) : null,
+    worldToView: { scale, centerX, centerY, innerCenterX, innerCenterY },
   }
 }
 

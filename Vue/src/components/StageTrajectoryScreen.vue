@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { buildArrowPath, computeScreenGeometry, SCREEN_VIEW_BOX, SCREEN_VB_W, SCREEN_VB_H, type ScreenFrame, type TrailRenderSegment } from '../lib/stageTrajectory'
 import { TRAIL_LEGEND_MOCK } from '../lib/stageTrailText'
 import { stageCameraConfig, stageCameraState, stageCameraStream } from '../lib/stageCamera'
+import { composeVideoMatrix3d } from '../lib/stageCameraHomography'
 
 const props = defineProps<{
   points: Array<[number, number]>
@@ -224,8 +225,20 @@ function onMouseDown(event: MouseEvent) {
 const stageBox = ref<HTMLElement | null>(null)
 const cameraVideo = ref<HTMLVideoElement | null>(null)
 const cameraBox = reactive({ w: 0, h: 0 })
+const videoSize = reactive({ w: 0, h: 0 })
 let cameraObserver: ResizeObserver | null = null
 const cameraActive = computed(() => stageCameraState.active)
+
+function onVideoMeta(event: Event) {
+  const el = event.target as HTMLVideoElement | null
+  if (!el) return
+  if (el.videoWidth > 0) videoSize.w = el.videoWidth
+  if (el.videoHeight > 0) videoSize.h = el.videoHeight
+}
+
+const hasHomography = computed(() => Boolean(
+  stageCameraConfig.calibration && videoSize.w > 0 && videoSize.h > 0 && cameraBox.w > 0 && cameraBox.h > 0,
+))
 
 const cameraWorldStyle = computed(() => {
   const fitted = Math.min(cameraBox.w / SCREEN_VB_W, cameraBox.h / SCREEN_VB_H)
@@ -241,6 +254,32 @@ const cameraWorldStyle = computed(() => {
 
 const cameraVideoStyle = computed(() => {
   const cfg = stageCameraConfig
+  if (hasHomography.value) {
+    const fitted = Math.min(cameraBox.w / SCREEN_VB_W, cameraBox.h / SCREEN_VB_H)
+    const result = composeVideoMatrix3d({
+      calibration: stageCameraConfig.calibration!,
+      videoWidth: videoSize.w,
+      videoHeight: videoSize.h,
+      worldToView: geom.value.worldToView,
+      fitted,
+      followSample: stageCameraConfig.followSample,
+      liveX: props.livePos.x,
+      liveY: props.livePos.y,
+    })
+    if (result) {
+      return {
+        position: 'absolute',
+        left: '0',
+        top: '0',
+        width: videoSize.w + 'px',
+        height: videoSize.h + 'px',
+        objectFit: 'fill',
+        transformOrigin: '0 0',
+        opacity: String(stageCameraConfig.opacity),
+        transform: result.matrix3d,
+      }
+    }
+  }
   return {
     opacity: String(cfg.opacity),
     transform: 'translate(' + cfg.offsetX + '%, ' + cfg.offsetY + '%) scale(' + (cfg.scale * (cfg.flipH ? -1 : 1)) + ', ' + (cfg.scale * (cfg.flipV ? -1 : 1)) + ') rotate(' + cfg.rotation + 'deg)',
@@ -250,6 +289,10 @@ const cameraVideoStyle = computed(() => {
 watch([cameraVideo, stageCameraStream], ([el, stream]) => {
   if (!el) return
   el.srcObject = stream ?? null
+  if (el.videoWidth > 0) {
+    videoSize.w = el.videoWidth
+    videoSize.h = el.videoHeight
+  }
   if (stream) void el.play().catch(() => {})
 }, { flush: 'post', immediate: true })
 
@@ -281,7 +324,8 @@ onBeforeUnmount(() => {
     <div ref="stageBox" class="screen-stage-box">
     <div v-if="cameraActive" class="camera-backdrop" aria-hidden="true">
       <div class="camera-world" :style="cameraWorldStyle">
-        <video ref="cameraVideo" class="camera-video" autoplay playsinline muted :style="cameraVideoStyle" />
+        <video ref="cameraVideo" class="camera-video" autoplay playsinline muted
+          @loadedmetadata="onVideoMeta" @resize="onVideoMeta" :style="cameraVideoStyle" />
       </div>
     </div>
     <svg class="screen-art" :viewBox="SCREEN_VIEW_BOX" preserveAspectRatio="xMidYMid meet" aria-hidden="true"

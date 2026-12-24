@@ -31,6 +31,8 @@ import StageTrajectoryControls from './StageTrajectoryControls.vue'
 import AppIcon from './AppIcon.vue'
 import StageLimitCalibrationModal from './StageLimitCalibrationModal.vue'
 import { stageCameraConfig, stageCameraState, refreshStageCameras, startStageCamera, stopStageCamera, resetStageCameraTransform, ensureStageCameraAutoStarted, type CameraRotation } from '../lib/stageCamera'
+import { clearStageCameraCalibration } from '../lib/stageCamera'
+import StageCameraCalibModal from './StageCameraCalibModal.vue'
 
 // 嵌入到 ExperimentPage 详情视图时由页面统一展示错误与提示，避免双份文本。
 // compactWorkbench 用于联合实验工作台左列：隐藏联动扩展位并强制单列紧凑排布。
@@ -65,6 +67,7 @@ function onCameraClose() {
 function onCameraReset() {
   resetStageCameraTransform()
 }
+const cameraCalibOpen = ref(false)
 function onCameraRotation(rotation: CameraRotation) {
   stageCameraConfig.rotation = rotation
 }
@@ -933,10 +936,29 @@ function onLevelStage() {
           {{ stageCameraState.active ? '关闭摄像头' : (stageCameraState.busy ? '连接中…' : '开启实景') }}
         </button>
         <span class="stage-camera-status">{{ stageCameraState.resolution || stageCameraState.activeLabel || '未开启' }}</span>
+        <button type="button" class="console-mini" :class="{ 'is-active': !!stageCameraConfig.calibration }"
+          :title="stageCameraConfig.calibration ? '已透视校正 · 重新标定' : '四点透视标定实景背景'"
+          :aria-label="stageCameraConfig.calibration ? '已透视校正 · 重新标定' : '四点透视标定'"
+          @click="cameraCalibOpen = true">
+          {{ stageCameraConfig.calibration ? '已透视校正 · 重标' : '四点透视标定' }}
+        </button>
+        <label v-if="stageCameraConfig.calibration" class="stage-camera-field stage-camera-toggle" title="摄像头固定拍移动台时开启，让轨迹钉在样品实际位置">
+          <span>跟随样品</span>
+          <input type="checkbox" :checked="stageCameraConfig.followSample" @change="stageCameraConfig.followSample = ($event.target as HTMLInputElement).checked" />
+        </label>
+        <button v-if="stageCameraConfig.calibration" type="button" class="console-mini" title="清除透视标定，恢复手动旋转/缩放" @click="clearStageCameraCalibration()">清除标定</button>
         <button type="button" class="console-mini stage-camera-collapse" @click="onCameraClose">收起</button>
       </div>
       <p v-if="stageCameraState.error" class="stage-camera-error">{{ stageCameraState.error }}</p>
-      <div class="stage-camera-row stage-camera-tune">
+      <div v-if="stageCameraConfig.calibration" class="stage-camera-row stage-camera-tune">
+        <label class="stage-camera-field">
+          <span>透明度</span>
+          <input type="range" min="0.15" max="1" step="0.05" :value="stageCameraConfig.opacity" @input="stageCameraConfig.opacity = Number(($event.target as HTMLInputElement).value)" />
+          <b>{{ Math.round(stageCameraConfig.opacity * 100) + '%' }}</b>
+        </label>
+        <span class="stage-camera-hint">当前使用四点透视平面校正（透明度可调；清除标定后可恢复手动旋转/缩放）</span>
+      </div>
+      <div v-else class="stage-camera-row stage-camera-tune">
         <label class="stage-camera-field">
           <span>透明度</span>
           <input type="range" min="0.15" max="1" step="0.05" :value="stageCameraConfig.opacity" @input="stageCameraConfig.opacity = Number(($event.target as HTMLInputElement).value)" />
@@ -1170,6 +1192,9 @@ function onLevelStage() {
     </details>
 
     <StageLimitCalibrationModal :open="confirmCalibrateOpen" @close="confirmCalibrateOpen = false" />
+    <Teleport to="body">
+      <StageCameraCalibModal :open="cameraCalibOpen" :live-pos="{ x: state.xPos, y: state.yPos }" :boundary-corners="boundaryCorners" @close="cameraCalibOpen = false" />
+    </Teleport>
   </section>
 </template>
 
@@ -1216,6 +1241,7 @@ function onLevelStage() {
 .stage-camera-field { display: inline-flex; align-items: center; gap: 5px; min-width: 0 }
 .stage-camera-field > span { font-size: var(--text-aux); color: var(--muted); font-family: var(--font-ui); white-space: nowrap }
 .stage-camera-field input[type='range'] { width: 92px; accent-color: var(--accent) }
+.stage-camera-hint { font-size: var(--text-meta); color: var(--muted); font-family: var(--font-ui); line-height: 1.4 }
 .stage-camera-field b { font-size: var(--text-meta); color: var(--text); font-family: var(--font-ui); font-variant-numeric: tabular-nums; min-width: 34px; text-align: right }
 .stage-camera-rotation { gap: 4px }
 .stage-camera-rotation .console-mini { min-height: 26px; padding: 1px 7px; font-size: var(--text-meta) }
