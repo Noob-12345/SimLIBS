@@ -371,7 +371,7 @@ def _build_spectrometer_sheet(coordinator, spectrometer):
             break
 
     high_res_adc = status.get('high_res_adc')
-    sat_threshold = 65000.0 if high_res_adc else 16200.0
+    sat_threshold = 16200.0 if high_res_adc is False else 65000.0
 
     matrix_frames = []
     frame_indices = []
@@ -540,6 +540,8 @@ def _build_energymeter_sheet(coordinator, energymeter):
         for point in points:
             if not isinstance(point, dict):
                 continue
+            if point.get('no_pulse'):
+                continue
             value = point.get('value')
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 try:
@@ -590,19 +592,20 @@ def _build_energymeter_sheet(coordinator, energymeter):
         'Displacement CH1 (mm)', 'Displacement CH2 (mm)', 'Match Basis',
         'Pulse Status', 'Phase',
     ])
-    shot_no = 0
+    real_shot_no = 0
     for point in points:
         if not isinstance(point, dict):
             continue
         no_pulse = bool(point.get('no_pulse'))
         if no_pulse:
-            shot_no = None
+            shot_cell = None
         else:
-            shot_no = shot_no + 1 if shot_no is not None else 1
+            real_shot_no += 1
+            shot_cell = real_shot_no
         timestamp = point.get('timestamp')
         energy = point.get('value')
         rows.append([
-            shot_no,
+            shot_cell,
             _fmt_ts(timestamp),
             _elapsed_s(timestamp, base_ts),
             energy,

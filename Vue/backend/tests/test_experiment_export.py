@@ -276,6 +276,49 @@ class ExportWorkbookTests(unittest.TestCase):
         self.assertEqual(shot_rows[1][10], 0.3)
         self.assertIn("sequence", json.dumps(rows, ensure_ascii=False))
 
+
+    def test_interleaved_no_pulse_shot_numbers_and_std(self):
+        class InterleavedEnergy(RealSchemaEnergy):
+            def __init__(self):
+                super().__init__()
+                self._trend = [
+                    {'value': 0.0, 'timestamp': '2026-12-24T10:00:01', 'no_pulse': True, 'phase': 'pre_roll'},
+                    {'value': 2.0, 'timestamp': '2026-12-24T10:00:02', 'spec_frame_index': 1, 'stage_x': 0.5, 'match_basis': 'sequence'},
+                    {'value': 0.0, 'timestamp': '2026-12-24T10:00:03', 'no_pulse': True, 'phase': 'pre_roll'},
+                    {'value': 4.0, 'timestamp': '2026-12-24T10:00:04', 'spec_frame_index': 2, 'stage_x': 1.0, 'match_basis': 'sequence'},
+                ]
+
+        coordinator = FakeCoordinator(stats=None, timeline=[])
+        spectrometer = RealSchemaSpectrometer()
+        energymeter = InterleavedEnergy()
+        displacement = FakeDisplacement()
+        _, data = build_one_click_export_xlsx(
+            coordinator, spectrometer, energymeter, None, displacement)
+        rows = _sheet_rows(data, 'xl/worksheets/sheet2.xml')
+
+        def _find(rows, needle):
+            return [row for row in rows if needle in (row or [])]
+
+        valid_rows = _find(rows, chr(0x6709)+chr(0x6548)+chr(0x8109)+chr(0x51b2))
+        no_pulse_rows = _find(rows, chr(0x65e0)+chr(0x8109)+chr(0x51b2)+' ('+chr(0x7b49)+chr(0x5f85)+')')
+        self.assertEqual([row[0] for row in valid_rows], [1.0, 2.0])
+        for row in no_pulse_rows:
+            self.assertNotIsInstance(row[0], (int, float))
+        # std 只统计真实脉冲 [2.0, 4.0]，排除 no_pulse 的 0.0
+        self.assertAlmostEqual(_kv_value(rows, chr(0x6837)+chr(0x672c)+chr(0x6807)+chr(0x51c6)+chr(0x5dee)), 1.41421356, places=6)
+
+    def test_high_res_adc_none_peak_25000_not_saturated(self):
+        spectrometer = _NoHighResSpectrometer()
+        spectrometer._frames = [
+            {'index': 1, 'intensities': [10.0, 25000.0, 30.0],
+             'acquired_at': 1001.0, 'timestamp_label': '2026-12-24T10:00:01'},
+        ]
+        _, data = build_one_click_export_xlsx(
+            self.coordinator, spectrometer, self.energymeter, None, self.displacement)
+        rows = _sheet_rows(data, 'xl/worksheets/sheet1.xml')
+        frame_rows = [r for r in rows if r and isinstance(r[0], (int, float)) and not isinstance(r[0], bool) and r[0] == 1.0]
+        self.assertEqual(len(frame_rows), 1)
+        self.assertEqual(frame_rows[0][2], 0.0)  # saturated=False
     def test_stage_displacement_from_started_at_and_v2(self):
         coordinator = _StartedAtCoordinator(stats=None, timeline=[
             (1000.0, 0.0, 0.0, False, False),
@@ -402,6 +445,13 @@ class _EmptyRealSpectrometer(RealSchemaSpectrometer):
         return status
 
 
+class _NoHighResSpectrometer(RealSchemaSpectrometer):
+    def status(self):
+        status = super().status()
+        status.pop('high_res_adc', None)
+        return status
+
+
 class RealSchemaExportTests(unittest.TestCase):
     def setUp(self):
         self.coordinator = FakeCoordinator(stats=None, timeline=[])
@@ -474,7 +524,7 @@ class RealSchemaExportTests(unittest.TestCase):
         self.assertEqual(_kv_value(rows, "RSD (%)"), 47.140452)
         self.assertEqual(_kv_value(rows, "最小值"), 2.0)
         self.assertEqual(_kv_value(rows, "最大值"), 4.0)
-        self.assertEqual(_kv_value(rows, "样本标准差"), 2.0)
+        self.assertAlmostEqual(_kv_value(rows, "样本标准差"), 1.41421356, places=6)
         joined = json.dumps(rows, ensure_ascii=False)
         self.assertIn("Pulse Status", joined)
         self.assertIn("Phase", joined)
