@@ -36,7 +36,7 @@ import { stageCameraConfig, stageCameraState, refreshStageCameras, startStageCam
 // compactWorkbench 用于联合实验工作台左列：隐藏联动扩展位并强制单列紧凑排布。
 defineProps<{ hideMessages?: boolean; compactWorkbench?: boolean }>()
 
-// 瀹炲儭鎽勫儚澶村疄鏅儗闈㈡澘
+// 实景摄像头背景控制
 const cameraBarOpen = ref(false)
 function onToggleCameraButton() {
   if (!stageCameraState.active) {
@@ -46,6 +46,7 @@ function onToggleCameraButton() {
     cameraBarOpen.value = !cameraBarOpen.value
   }
 }
+const CAMERA_ROTATIONS: readonly CameraRotation[] = [0, 90, 180, 270]
 function onCameraDeviceChange(nextId: string) {
   stageCameraConfig.deviceId = nextId
   if (stageCameraState.active) void startStageCamera(nextId)
@@ -919,12 +920,12 @@ function onLevelStage() {
     />
     <div v-if="cameraBarOpen" class="stage-camera-bar" role="region" aria-label="轨迹图实景摄像头设置">
       <div class="stage-camera-row">
-        <select class="stage-camera-select" :value="stageCameraConfig.deviceId" @change="onCameraDeviceChange(($event.target as HTMLSelectElement).value)">
+        <select class="stage-camera-select" :value="stageCameraConfig.deviceId" :disabled="stageCameraState.busy" @change="onCameraDeviceChange(($event.target as HTMLSelectElement).value)">
           <option v-if="stageCameraState.devices.length === 0" value="" disabled>未检测到摄像头</option>
           <option v-for="device in stageCameraState.devices" :key="device.deviceId" :value="device.deviceId">{{ device.label }}</option>
         </select>
         <button type="button" class="console-mini stage-camera-refresh" title="刷新设备列表" aria-label="刷新设备列表" @click="void refreshStageCameras()"><AppIcon name="refresh" :size="12" aria-hidden="true" /></button>
-        <button type="button" class="console-mini" :class="{ 'is-active': stageCameraState.active }" @click="onCameraToggle">
+        <button type="button" class="console-mini" :disabled="stageCameraState.busy" :class="{ 'is-active': stageCameraState.active }" @click="onCameraToggle">
           {{ stageCameraState.active ? '关闭摄像头' : (stageCameraState.busy ? '连接中…' : '开启实景') }}
         </button>
         <span class="stage-camera-status">{{ stageCameraState.resolution || stageCameraState.activeLabel || '未开启' }}</span>
@@ -939,7 +940,7 @@ function onLevelStage() {
         </label>
         <div class="stage-camera-field stage-camera-rotation">
           <span>旋转</span>
-          <button v-for="rotation in [0, 90, 180, 270] as CameraRotation[]" :key="rotation" type="button" class="console-mini" :class="{ 'is-active': stageCameraConfig.rotation === rotation }" @click="onCameraRotation(rotation)">{{ rotation }}°</button>
+          <button v-for="rotation in CAMERA_ROTATIONS" :key="rotation" type="button" class="console-mini" :class="{ 'is-active': stageCameraConfig.rotation === rotation }" @click="onCameraRotation(rotation)">{{ rotation }}°</button>
         </div>
         <label class="stage-camera-field stage-camera-toggle">
           <span>水平翻转</span>
@@ -1197,7 +1198,9 @@ function onLevelStage() {
 .console-mini.stage-level-mini.is-tilted { border-color: color-mix(in srgb, var(--runtime-warning) 60%, var(--border)); background: color-mix(in srgb, var(--runtime-warning) 12%, var(--panel)); color: var(--text); font-weight: 600 }
 .console-mini.stage-level-mini.is-error { border-color: color-mix(in srgb, var(--bad) 60%, var(--border)); background: color-mix(in srgb, var(--bad) 12%, var(--panel)); color: var(--bad); font-weight: 600 }
 
-/* 瀹炲儭鎽勫儚澶村疄鏅儗瀵归綈鏉?*/
+/* 实景摄像头背景对齐条 */
+.console-mini.stage-camera-mini { display: inline-flex; align-items: center; gap: 4px }
+.console-mini.stage-camera-mini.is-active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); color: var(--accent-text); font-weight: 600 }
 .stage-camera-bar { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 2px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft) }
 .stage-camera-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
 .stage-camera-select { height: 28px; max-width: 180px; padding: 0 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); font-family: var(--font-ui); font-size: var(--text-aux) }

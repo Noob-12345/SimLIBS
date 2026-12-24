@@ -219,10 +219,8 @@ function onMouseDown(event: MouseEvent) {
   // 阻止图内中键触发浏览器自动滚动；其他按键保持原有行为。
   if (event.button === 1) event.preventDefault()
 }
-</script>
 
-
-// ---- 瀹炲儭鎽勫儚澶村疄鏅儗锛氫笌 SVG 杞ㄨ抗 1:1 鑱斿姩缂╂斁/骞崇Щ ----
+// 实景摄像头背景：与 SVG 轨迹 1:1 联动缩放与平移
 const stageBox = ref<HTMLElement | null>(null)
 const cameraVideo = ref<HTMLVideoElement | null>(null)
 const cameraBox = reactive({ w: 0, h: 0 })
@@ -257,6 +255,8 @@ watch([cameraVideo, stageCameraStream], ([el, stream]) => {
 
 onMounted(() => {
   if (typeof ResizeObserver === 'undefined' || !stageBox.value) return
+  cameraBox.w = stageBox.value.clientWidth
+  cameraBox.h = stageBox.value.clientHeight
   cameraObserver = new ResizeObserver((entries) => {
     const entry = entries[0]
     if (!entry) return
@@ -272,6 +272,9 @@ onBeforeUnmount(() => {
   if (cameraVideo.value) cameraVideo.value.srcObject = null
 })
 
+
+
+</script>
 
 <template>
     <div class="console-screen stage-trajectory-screen" :class="{ 'is-moving': isMoving, 'is-compact': compact, 'is-panning': isPanning, 'has-camera': cameraActive }">

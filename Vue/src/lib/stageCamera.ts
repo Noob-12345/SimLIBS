@@ -131,6 +131,9 @@ export async function startStageCamera(deviceId?: string): Promise<boolean> {
   try {
     // Windows UVC 摄像头不可二次并发打开，先停旧流再开新流。
     await stopTracksOnly(stageCameraStream.value)
+    stageCameraStream.value = null
+    stageCameraState.active = false
+    stageCameraState.resolution = ''
     if (stageCameraState.devices.length === 0) await refreshStageCameras()
     const targetId = deviceId !== undefined ? deviceId : pickPreferredDeviceId(stageCameraState.devices, stageCameraConfig.deviceId)
     const primary: MediaStreamConstraints = targetId
