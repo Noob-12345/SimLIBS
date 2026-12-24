@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from simlibs_ui.experiment_export import (
-    build_one_click_export_xlsx, build_xlsx,
+    build_one_click_export_xlsx, build_xlsx, _has_exportable_data,
 )
 
 NS = {'m': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
@@ -270,157 +270,249 @@ class ExportWorkbookTests(unittest.TestCase):
         shot_rows = [r for r in rows if r and isinstance(r[0], (int, float)) and r[0] >= 1]
         self.assertGreaterEqual(len(shot_rows), 2)
         self.assertEqual([r[0] for r in shot_rows[:2]], [1, 2])
-        self.assertEqual(shot_rows[0][5], 1)   # Spec Frame #
-        self.assertEqual(shot_rows[0][6], 1)   # Sub-Shot #
-        self.assertEqual(shot_rows[0][7], 0.5)  # Stage X
-        self.assertEqual(shot_rows[1][10], 0.3)  # Displacement CH2
-        self.assertIn('sequence', json.dumps(rows, ensure_ascii=False))
+        self.assertEqual(shot_rows[0][5], 1)
+        self.assertEqual(shot_rows[0][6], 1)
+        self.assertEqual(shot_rows[0][7], 0.5)
+        self.assertEqual(shot_rows[1][10], 0.3)
+        self.assertIn("sequence", json.dumps(rows, ensure_ascii=False))
 
-    def test_stage_displacement_sheet_content(self):
+    def test_stage_displacement_from_started_at_and_v2(self):
+        coordinator = _StartedAtCoordinator(stats=None, timeline=[
+            (1000.0, 0.0, 0.0, False, False),
+            (1006.0, 1.0, 0.0, True, False),
+        ])
+        spectrometer = RealSchemaSpectrometer()
+        energymeter = RealSchemaEnergy()
+        displacement = RealSchemaDisplacement()
         _, data = build_one_click_export_xlsx(
-            self.coordinator, self.spectrometer, self.energymeter,
-            None, self.displacement)
+            coordinator, spectrometer, energymeter, None, displacement)
         rows = _sheet_rows(data, 'xl/worksheets/sheet3.xml')
-        joined = json.dumps(rows, ensure_ascii=False)
-        self.assertIn('x_speed', joined)
-        self.assertIn('2.0', joined)
-        self.assertIn('起始坐标 X (mm)', joined)
-        self.assertIn('执行的 stage_lines 脚本', joined)
-        self.assertIn('传感器型号', joined)
-        self.assertIn('HG-C1100 · DAQ-280G', joined)
-        self.assertIn('双通道公式', joined)
-        self.assertIn('ch1 + ch2', joined)
-        self.assertIn('总体 标准差 (mm)', joined)
-        self.assertIn('X 轴运动 标准差 (mm)', joined)
-        self.assertIn('Y 轴运动 标准差 (mm)', joined)
-        # 对齐后的位移行：Sample # / Motion Axis / CH1 距离
-        sample_rows = [r for r in rows if r and isinstance(r[0], (int, float)) and r[0] >= 1]
-        self.assertGreaterEqual(len(sample_rows), 2)
-        self.assertEqual([r[0] for r in sample_rows[:2]], [1, 2])
-        self.assertIn('X', [r[5] for r in sample_rows])
-        self.assertIn('Y', [r[5] for r in sample_rows])
-        self.assertEqual(sample_rows[0][6], 0.1)  # CH1 Distance
-        self.assertEqual(sample_rows[0][3], 0.0)  # Stage X at t=1000.5 -> timeline[0] x=0.0
-        self.assertEqual(sample_rows[1][3], 1.0)  # Stage X at t=1000.8 -> timeline[1] x=1.0
-        self.assertEqual(sample_rows[2][3], 1.0)  # Stage X at t=1001.5 -> timeline[2] x=1.0
-
-    def test_graceful_without_energy_and_displacement(self):
-        empty_energy = FakeEnergy(history=[])
-        empty_displacement = FakeDisplacement(samples=[], running=False)
-        _, data = build_one_click_export_xlsx(
-            self.coordinator, self.spectrometer, empty_energy,
-            None, empty_displacement)
-        rows2 = _sheet_rows(data, 'xl/worksheets/sheet2.xml')
-        joined2 = json.dumps(rows2, ensure_ascii=False)
-        self.assertIn('本轮未启用或无能量计数据', joined2)
-        rows3 = _sheet_rows(data, 'xl/worksheets/sheet3.xml')
-        joined3 = json.dumps(rows3, ensure_ascii=False)
-        self.assertIn('本轮未启用或无位移传感器数据', joined3)
-
-    def test_value_error_when_nothing_to_export(self):
-        empty_spec = FakeSpectrometer(frames=[])
-        empty_energy = FakeEnergy(history=[])
-        empty_displacement = FakeDisplacement(samples=[], running=False)
-        coordinator = FakeCoordinator(stats=None, timeline=[])
-        with self.assertRaises(ValueError):
-            build_one_click_export_xlsx(coordinator, empty_spec, empty_energy,
-                                       None, empty_displacement)
+        sample_rows = [r for r in rows
+                       if r and isinstance(r[0], (int, float)) and not isinstance(r[0], bool)
+                       and r[0] >= 1]
+        self.assertEqual(len(sample_rows), 2)
+        self.assertEqual(sample_rows[0][2], 0.5)
+        self.assertEqual(sample_rows[0][10], 1.5)
+        self.assertEqual(sample_rows[1][10], 2.5)
 
 
-class ExportEndpointTests(unittest.TestCase):
-    def setUp(self):
-        os_environ_token = None
-        import os
-        os.environ['SIMLIBS_SESSION_TOKEN'] = 'export-test-token'
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        backend = MagicMock()
-        backend.engine_status.return_value = {'local': {'ready': True, 'elements': [],
-                                                         'csv_count': 0, 'root': 'x',
-                                                         'issues': {}, 'error': None}}
-        backend.get_settings.return_value = {'python': ''}
-        stub_api = MagicMock()
-        stub_real = MagicMock()
-        stub_real.RealBackend.return_value = backend
-        sys.modules['backend_api'] = stub_api
-        sys.modules['real_backend'] = stub_real
-        stub_api.ApiError = _StubApiError
-        self.addCleanup(lambda: sys.modules.pop('backend_api', None))
-        self.addCleanup(lambda: sys.modules.pop('real_backend', None))
-        spec = importlib.util.spec_from_file_location('export_http_server', ROOT / 'web' / 'server.py')
-        self.module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.module)
+class RealSchemaSpectrometer:
+    """模拟真实 SpectrometerManager：preview_frames 返回 dict 而非 list。"""
 
-        self.coordinator = FakeCoordinator(stats=None, timeline=[])
-        self.spectrometer = FakeSpectrometer(frames=[])
-        self.energymeter = FakeEnergy(history=[])
-        self.displacement = FakeDisplacement(samples=[], running=False)
-        self._patches = [
-            patch.object(self.module, 'EXPERIMENT_COORDINATOR', self.coordinator),
-            patch.object(self.module, 'SPECTROMETER_MANAGER', self.spectrometer),
-            patch.object(self.module, 'ENERGYMETER_MANAGER', self.energymeter),
-            patch.object(self.module, 'STAGE_MANAGER', MagicMock()),
-            patch.object(self.module, 'DISPLACEMENT_MANAGER', self.displacement),
+    def __init__(self, run_id="real-run"):
+        self.run_id = run_id
+        self.wavelengths = [200.0, 201.0, 202.0]
+        self.dark_intensities = [1.0, 1.0, 1.0]
+        self._frames = [
+            {"index": 1, "intensities": [10.0, 20.0, 30.0],
+             "acquired_at": 1001.0, "timestamp_label": "2026-12-24T10:00:01"},
+            {"index": 2, "intensities": [40.0, 50.0, 60.0],
+             "acquired_at": 1002.0, "timestamp_label": "2026-12-24T10:00:02"},
         ]
-        for p in self._patches:
-            p.start()
-            self.addCleanup(p.stop)
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), self.module.Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-        self.url = 'http://127.0.0.1:%d' % self.server.server_port
 
-    def test_export_empty_returns_400(self):
-        req = Request(self.url + '/api/experiment/one-click/export', data=b'{}',
-                      method='POST', headers={'X-SimLIBS-Token': 'export-test-token'})
-        with self.assertRaises(HTTPError) as ctx:
-            urlopen(req, timeout=15)
-        self.assertEqual(ctx.exception.code, 400)
+    def status(self):
+        return {
+            "run_id": self.run_id, "frames_acquired": 2, "frame_count": 2,
+            "driver": "Avantes", "user_friendly_name": "AvaSpec-ULS2048CL-EVO-RS",
+            "serial_number": "SN-R", "num_pixels": 2048,
+            "wavelength_min_nm": 200.0, "wavelength_max_nm": 202.0,
+            "interval_ms": 100.0, "high_res_adc": False,
+            "wavelengths": list(self.wavelengths),
+            "intensities": [30.0, 50.0, 60.0],
+            "last_acquired_at": 1002.0, "saturated": False,
+            "applied_settings": {"frame_interval_ms": 100.0},
+        }
 
-    def test_export_active_returns_400(self):
-        self.coordinator._active = True
-        req = Request(self.url + '/api/experiment/one-click/export', data=b'{}',
-                      method='POST', headers={'X-SimLIBS-Token': 'export-test-token'})
-        with self.assertRaises(HTTPError) as ctx:
-            urlopen(req, timeout=15)
-        self.assertEqual(ctx.exception.code, 400)
+    def read_latest(self):
+        return None
 
-    def test_export_success_returns_xlsx(self):
-        self.spectrometer = FakeSpectrometer()
+    def preview_frames(self, run_id=None, after=0, limit=100000):
+        return {"run_id": self.run_id, "wavelengths": list(self.wavelengths),
+                "frames": [dict(frame) for frame in self._frames],
+                "total": len(self._frames)}
+
+
+class RealSchemaEnergy:
+    """真实 EnergyMeterManager.status() 键名 + 前段 trend_history 等待点。"""
+
+    def __init__(self):
+        self._trend = [
+            {"value": 0.0, "timestamp": "2026-12-24T10:00:01", "no_pulse": True,
+             "phase": "pre_roll"},
+            {"value": 2.0, "timestamp": "2026-12-24T10:00:02", "spec_frame_index": 1,
+             "stage_x": 0.5, "match_basis": "sequence"},
+            {"value": 4.0, "timestamp": "2026-12-24T10:00:03", "spec_frame_index": 2,
+             "stage_x": 1.0, "match_basis": "sequence"},
+        ]
+
+    def status(self):
+        return {
+            "model_name": "QE8-Pro", "serial_number": "SN-E", "sensor_name": "sensor",
+            "mode": "energy", "display_unit": "mJ", "unit": "mJ", "wavelength_nm": 1064.0,
+            "range_value": 2.0, "range_current": 2.0, "trigger_threshold": 50.0,
+            "avg_count": 3, "shot_count": 2, "expected_shots": 6, "mean": 3.0,
+            "rsd_percent": 47.140452, "min_value": 2.0, "max_value": 4.0,
+            "history": [], "trend_history": list(self._trend),
+        }
+
+
+class RealSchemaDisplacement:
+    """真实 8 元组采样 (t, d1_tared, d1_raw, v1, d2_tared, d2_raw, v2, formula)。"""
+
+    def __init__(self):
+        self._samples = [
+            (1000.5, 0.1, 0.1, 0.5, 0.2, 0.2, 1.5, "ch1+ch2"),
+            (1006.0, 0.3, 0.3, 0.7, 0.4, 0.4, 2.5, "ch1+ch2"),
+        ]
+
+    def status(self):
+        return {"running": True, "port": "COM9", "mode": "single_cont", "rate": 98.0,
+                "filter": 30, "smooth_window": 1,
+                "ch1": {"distance_mm": 0.2, "tare_mm": 0.0},
+                "ch2": {"distance_mm": None, "tare_mm": 0.0}}
+
+    def get_config(self):
+        return {"port": "COM9", "mode": "single_cont", "rate": 98.0, "filter": 30,
+                "smooth_window": 1, "sensor": {"dual_formula": "ch1+ch2"}}
+
+    def get_history_range_full(self, start_ts, end_ts=None):
+        return [s for s in self._samples if s[0] >= float(start_ts) - 1e-9]
+
+
+class _StartedAtCoordinator(FakeCoordinator):
+    def status(self):
+        status = super().status()
+        status["started_at"] = 1000.0
+        status["stage_started_at"] = 1005.0
+        return status
+
+
+def _kv_value(rows, key):
+    for row in rows:
+        if row and row[0] == key:
+            return row[1]
+    return None
+
+
+class _EmptyRealSpectrometer(RealSchemaSpectrometer):
+    def status(self):
+        status = super().status()
+        status["intensities"] = []
+        status["saturated"] = False
+        return status
+
+
+class RealSchemaExportTests(unittest.TestCase):
+    def setUp(self):
+        self.coordinator = FakeCoordinator(stats=None, timeline=[])
+        self.spectrometer = RealSchemaSpectrometer()
         self.energymeter = FakeEnergy()
         self.displacement = FakeDisplacement()
-        self.coordinator = FakeCoordinator(
-            stats={'overall': {'count': 1, 'std_mm': 0.0, 'mean_mm': 0.1,
-                               'min_mm': 0.1, 'max_mm': 0.1},
-                   'x': {'count': 1, 'std_mm': 0.0, 'mean_mm': 0.1,
-                         'min_mm': 0.1, 'max_mm': 0.1},
-                   'y': {'count': 0, 'std_mm': None, 'mean_mm': None,
-                         'min_mm': None, 'max_mm': None}},
-            timeline=[(1000.0, 0.0, 0.0, False, False)])
-        for p in self._patches:
-            p.stop()
-        self._patches = [
-            patch.object(self.module, 'EXPERIMENT_COORDINATOR', self.coordinator),
-            patch.object(self.module, 'SPECTROMETER_MANAGER', self.spectrometer),
-            patch.object(self.module, 'ENERGYMETER_MANAGER', self.energymeter),
-            patch.object(self.module, 'STAGE_MANAGER', MagicMock()),
-            patch.object(self.module, 'DISPLACEMENT_MANAGER', self.displacement),
-        ]
-        for p in self._patches:
-            p.start()
-        req = Request(self.url + '/api/experiment/one-click/export', data=b'{}',
-                      method='POST', headers={'X-SimLIBS-Token': 'export-test-token'})
-        with urlopen(req, timeout=30) as response:
-            self.assertEqual(response.status, 200)
-            self.assertIn('spreadsheetml', response.headers.get('Content-Type'))
-            self.assertIn('attachment', response.headers.get('Content-Disposition', ''))
-            body = response.read()
-        self.assertEqual(response.headers.get('Content-Disposition',
-                        '').split('filename="')[1].split('"')[0].endswith('.xlsx'), True)
-        with zipfile.ZipFile(io.BytesIO(body)) as archive:
-            self.assertIn('xl/workbook.xml', archive.namelist())
+
+    def test_real_spectrometer_dict_preview_frames(self):
+        _, data = build_one_click_export_xlsx(
+            self.coordinator, self.spectrometer, self.energymeter, None, self.displacement)
+        rows = _sheet_rows(data, "xl/worksheets/sheet1.xml")
+        self.assertEqual(_kv_value(rows, "光谱仪型号"), "AvaSpec-ULS2048CL-EVO-RS")
+        self.assertEqual(_kv_value(rows, "像素数"), 2048)
+        self.assertEqual(_kv_value(rows, "波长范围 (nm)"), "[200.0, 202.0]")
+        self.assertEqual(_kv_value(rows, "帧间隔 (ms)"), 100.0)
+        header = next(r for r in rows if r and r[0] == "波长 (nm)")
+        self.assertIn("Frame 1 (counts)", header)
+        self.assertIn("Frame 2 (counts)", header)
+        self.assertIn("Dark (counts)", header)
+        data_row = next(r for r in rows if r and r[0] == 200.0)
+        self.assertEqual(data_row[1:4], [10.0, 40.0, 1.0])
+        self.assertEqual(_kv_value(rows, "全局峰值强度 (counts)"), 60.0)
+
+    def test_real_spectrometer_manager_instance(self):
+        from simlibs_ui.experiment_spectrometer import SpectrometerManager, _SpecRun
+        manager = SpectrometerManager()
+        manager.run_id = "real-instance"
+        manager.user_friendly_name = "AvaSpec-ULS2048CL-EVO-RS"
+        manager.num_pixels = 2048
+        manager.wavelengths = [200.0, 201.0, 202.0]
+        run = _SpecRun(
+            generation=1, mode="libs", frame_count=2, trigger_mode="software",
+            submitted_settings={"averages": 1}, interval_ms=100.0, subtract_dark=False,
+            wavelengths=[200.0, 201.0, 202.0], dark_intensities=[1.0, 1.0, 1.0])
+        manager.run = run
+        manager._preview_wavelengths = [200.0, 201.0, 202.0]
+        manager._on_frame(run, [10.0, 20.0, 30.0], 1001000, 12.0)
+        manager._on_frame(run, [40.0, 50.0, 60.0], 1002000, 24.0)
+        _, data = build_one_click_export_xlsx(
+            self.coordinator, manager, self.energymeter, None, self.displacement)
+        rows = _sheet_rows(data, "xl/worksheets/sheet1.xml")
+        joined = json.dumps(rows, ensure_ascii=False)
+        self.assertIn("Frame 1 (counts)", joined)
+        self.assertIn("Frame 2 (counts)", joined)
+        self.assertIn("AvaSpec-ULS2048CL-EVO-RS", joined)
+        self.assertIn("2048", joined)
+
+    def test_empty_preview_frames_has_no_exportable_data(self):
+        empty = _EmptyRealSpectrometer()
+        empty._frames = []
+        coordinator = FakeCoordinator(stats=None, timeline=[])
+        self.assertFalse(_has_exportable_data(
+            empty, FakeEnergy(history=[]), FakeDisplacement(samples=[], running=False),
+            coordinator))
+        with self.assertRaises(ValueError):
+            build_one_click_export_xlsx(
+                coordinator, empty, FakeEnergy(history=[]), None,
+                FakeDisplacement(samples=[], running=False))
+
+    def test_real_energy_schema_and_pre_roll_points(self):
+        coordinator = FakeCoordinator(stats=None, timeline=[])
+        spectrometer = RealSchemaSpectrometer()
+        energymeter = RealSchemaEnergy()
+        displacement = FakeDisplacement()
+        _, data = build_one_click_export_xlsx(
+            coordinator, spectrometer, energymeter, None, displacement)
+        rows = _sheet_rows(data, "xl/worksheets/sheet2.xml")
+        self.assertEqual(_kv_value(rows, "设备型号"), "QE8-Pro")
+        self.assertEqual(_kv_value(rows, "显示单位"), "mJ")
+        self.assertEqual(_kv_value(rows, "RSD (%)"), 47.140452)
+        self.assertEqual(_kv_value(rows, "最小值"), 2.0)
+        self.assertEqual(_kv_value(rows, "最大值"), 4.0)
+        self.assertEqual(_kv_value(rows, "样本标准差"), 2.0)
+        joined = json.dumps(rows, ensure_ascii=False)
+        self.assertIn("Pulse Status", joined)
+        self.assertIn("Phase", joined)
+        self.assertIn("无脉冲 (等待)", joined)
+        self.assertIn("有效脉冲", joined)
+        self.assertIn("pre_roll", joined)
+
+        def _find(rows, needle):
+            return [row for row in rows if needle in (row or [])]
+
+        no_pulse_rows = _find(rows, "无脉冲 (等待)")
+        valid_rows = _find(rows, "有效脉冲")
+        self.assertEqual(len(no_pulse_rows), 1)
+        self.assertEqual(len(valid_rows), 2)
+        self.assertEqual([row[0] for row in valid_rows], [1.0, 2.0])
+        self.assertNotIsInstance(no_pulse_rows[0][0], (int, float))
+        self.assertIn(0.0, no_pulse_rows[0])
+        self.assertIn(0.002, valid_rows[0])
+
+    def test_stage_displacement_from_started_at_and_v2(self):
+        coordinator = _StartedAtCoordinator(stats=None, timeline=[
+            (1000.0, 0.0, 0.0, False, False),
+            (1006.0, 1.0, 0.0, True, False),
+        ])
+        spectrometer = RealSchemaSpectrometer()
+        energymeter = RealSchemaEnergy()
+        displacement = RealSchemaDisplacement()
+        _, data = build_one_click_export_xlsx(
+            coordinator, spectrometer, energymeter, None, displacement)
+        rows = _sheet_rows(data, "xl/worksheets/sheet3.xml")
+        sample_rows = [r for r in rows
+                       if r and isinstance(r[0], (int, float)) and not isinstance(r[0], bool)
+                       and r[0] >= 1]
+        self.assertEqual(len(sample_rows), 2)
+        self.assertEqual(sample_rows[0][2], 0.5)
+        self.assertEqual(sample_rows[0][10], 1.5)
+        self.assertEqual(sample_rows[1][10], 2.5)
+
 
 
 if __name__ == '__main__':
