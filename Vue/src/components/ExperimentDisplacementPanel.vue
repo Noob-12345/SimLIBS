@@ -164,6 +164,14 @@ watch(() => displacementDraft.timeWindowSec, async (value) => {
  })
 
  // ---- 按钮状态 ----
+// 紧凑模式参数折叠摘要：未选端口时显著提示“请选择 COM 端口”。
+const paramsFoldSummary = computed(() => {
+  const modeLabel = draftIsDual.value ? '双通道连续' : draftIsPoll.value ? '单通道问答' : '单通道连续'
+  const rate = draftIsPoll.value ? (displacementDraft.filter + ' 样本') : (formatRate(displacementDraft.rate) + ' Hz')
+  const smooth = displacementDraft.smoothWindow === 1 ? '关' : String(displacementDraft.smoothWindow)
+  return '参数与标定 · ' + displacementDraft.port + ' · ' + modeLabel + ' · ' + rate + ' · 平滑 ' + smooth
+})
+
 const canStart = computed(() => !displacementState.busy && !displacementState.running && Boolean(displacementDraft.port.trim()))
  const startDisabledReason = computed(() => {
    if (displacementState.running) return '采集运行中'
@@ -522,55 +530,55 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
            <div v-if="isDualMode" class="stat"><span class="stat-label">公式</span><span class="stat-value mono">{{ formulaText }}</span></div>
          </div>
        </div>
-       <div class="disp-params-inline">
-         <div class="disp-fields">
-           <label class="ctl">
-             COM
-             <span class="disp-dir-row">
-              <select v-model="displacementDraft.port" aria-label="COM 端口" :disabled="displacementState.portsLoading">
-                 <option v-if="portOptions.length === 0 && !displacementDraft.port" value="" disabled>未检测到端口</option>
-                 <option v-if="showMissingDraftPort" :value="displacementDraft.port">{{ displacementDraft.port }}（未检测到）</option>
-                 <option v-for="p in portOptions" :key="p.device" :value="p.device">{{ p.label }}</option>
+ <details class="disp-params-fold disp-params-fold-compact">
+           <summary>
+             <AppIcon name="settings" :size="13" aria-hidden="true" />
+             <span v-if="displacementDraft.port" class="disp-params-fold-summary">{{ paramsFoldSummary }}</span>
+             <span v-else class="disp-params-fold-summary is-missing">请选择 COM 端口 · 点击展开选择端口与参数</span>
+           </summary>
+           <div class="disp-params-fold-body">
+             <div class="disp-fields">
+             <label class="ctl">
+               COM
+               <span class="disp-dir-row">
+                <select v-model="displacementDraft.port" aria-label="COM 端口" :disabled="displacementState.portsLoading">
+                   <option v-if="portOptions.length === 0 && !displacementDraft.port" value="" disabled>未检测到端口</option>
+                   <option v-if="showMissingDraftPort" :value="displacementDraft.port">{{ displacementDraft.port }}（未检测到）</option>
+                   <option v-for="p in portOptions" :key="p.device" :value="p.device">{{ p.label }}</option>
+                 </select>
+                 <button type="button" class="disp-mini-btn" :disabled="displacementState.portsLoading" title="刷新端口列表" aria-label="刷新端口列表" @click="onRefreshPorts">
+                   <AppIcon name="refresh" :size="13" aria-hidden="true" />
+                 </button>
+               </span>
+             </label>
+             <label class="ctl">
+               模式
+               <select v-model="displacementDraft.mode" aria-label="采集模式">
+                 <option v-for="opt in modeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
                </select>
-               <button type="button" class="disp-mini-btn" :disabled="displacementState.portsLoading" title="刷新端口列表" aria-label="刷新端口列表" @click="onRefreshPorts">
-                 <AppIcon name="refresh" :size="13" aria-hidden="true" />
-               </button>
-             </span>
-           </label>
-           <label class="ctl">
-             模式
-             <select v-model="displacementDraft.mode" aria-label="采集模式">
-               <option v-for="opt in modeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-             </select>
-           </label>
-           <label class="ctl" :class="{ disabled: draftIsDual }">
-             通道
-             <select v-model="displacementDraft.channel" aria-label="采集通道" :disabled="draftIsDual">
-               <option v-for="opt in channelOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-             </select>
-           </label>
-           <label class="ctl">
-             {{ draftIsPoll ? '滤波' : '采样率' }}
-             <select v-model="activeRate" aria-label="采样率或滤波">
-               <option v-for="v in rateOptions" :key="v" :value="v">{{ rateLabel(v) }}</option>
-             </select>
-           </label>
-           <label class="ctl">
-             平滑
-             <select v-model="displacementDraft.smoothWindow" aria-label="显示平滑">
-               <option v-for="opt in smoothOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-             </select>
-           </label>
-            <label class="ctl">
-              时间范围
-              <select v-model.number="displacementDraft.timeWindowSec" aria-label="时间范围">
-                <option v-for="opt in timeWindowOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-              </select>
-            </label>
-          </div>
-         <details class="disp-cal-fold disp-cal-fold-compact">
-           <summary>标定与 CSV</summary>
-           <div class="disp-cal-body">
+             </label>
+             <label class="ctl" :class="{ disabled: draftIsDual }">
+               通道
+               <select v-model="displacementDraft.channel" aria-label="采集通道" :disabled="draftIsDual">
+                 <option v-for="opt in channelOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+               </select>
+             </label>
+             <label class="ctl">
+               {{ draftIsPoll ? '滤波' : '采样率' }}
+               <select v-model="activeRate" aria-label="采样率或滤波">
+                 <option v-for="v in rateOptions" :key="v" :value="v">{{ rateLabel(v) }}</option>
+               </select>
+             </label>
+             <label class="ctl">
+               平滑
+               <select v-model="displacementDraft.smoothWindow" aria-label="显示平滑">
+                 <option v-for="opt in smoothOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+               </select>
+             </label>
+             </div>
+             <details class="disp-cal-fold disp-cal-fold-compact">
+             <summary>标定与 CSV</summary>
+             <div class="disp-cal-body">
              <div class="disp-cal-channel">
                <strong>CH1</strong>
                <label class="ctl">电压下限 (V)<input v-model="calibrationDraft.ch1.vout_min" type="number" step="any" aria-label="CH1 电压下限 (V)" /></label>
@@ -613,16 +621,18 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
                <button type="button" class="btn sm ghost" :disabled="displacementState.busy" @click="onRestoreDefaults">恢复默认</button>
              </div>
            </div>
-         </details>
-       </div>
-       <div class="disp-chart-card disp-chart-card-compact">
-         <div class="disp-chart-head">
-           <strong>位移实时波形</strong>
-           <div class="disp-chart-head-right">
-             <label class="disp-check"><input type="checkbox" v-model="displacementDraft.yAutoScale" /> Y 自动</label>
-             <span class="disp-chart-mode">{{ modeRangeLabel }}</span>
+           </details>
            </div>
-         </div>
+         </details>
+         <div class="disp-chart-card disp-chart-card-compact">
+           <div class="disp-chart-head">
+             <strong>位移实时波形</strong>
+             <div class="disp-chart-head-right">
+               <label class="disp-check disp-chart-time"><select v-model.number="displacementDraft.timeWindowSec" aria-label="时间范围"><option v-for="opt in timeWindowOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option></select></label>
+               <label class="disp-check"><input type="checkbox" v-model="displacementDraft.yAutoScale" /> Y 自动</label>
+               <span class="disp-chart-mode">{{ modeRangeLabel }}</span>
+             </div>
+           </div>
          <div class="disp-chart-wrap disp-chart-wrap-compact">
            <DisplacementTrendChart
              :points="displacementState.history"
@@ -677,9 +687,10 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
  /* ===== 非 compact：独立页左控制列右主数据区 ===== */
  .disp-body { display: flex; flex-direction: column; gap: 10px; min-height: 0; flex: 1 1 auto }
  .disp-body.is-horizontal { display: grid; grid-template-columns: minmax(280px, 1.6fr) minmax(300px, 1fr); grid-template-rows: minmax(260px, 1fr); grid-template-areas: 'main controls'; gap: 12px; align-items: stretch }
- .disp-body.is-standalone { display: grid; grid-template-columns: minmax(320px, 22rem) minmax(0, 1fr); grid-template-areas: 'controls main'; gap: 12px; align-items: stretch; min-height: 0 }
+.disp-body.is-standalone { display: grid; grid-template-columns: minmax(268px, 18.5rem) minmax(0, 1fr); grid-template-areas: 'controls main'; gap: 12px; align-items: stretch; min-height: 0 }
  .disp-body.is-standalone .disp-controls { grid-area: controls; min-width: 0 }
- .disp-body.is-standalone .disp-main-data { grid-area: main; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 10px }
+.disp-body.is-standalone .disp-main-data { grid-area: main; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 10px }
+.disp-body.is-standalone .disp-main-data .disp-chart-card { flex: 1 1 auto; min-height: 0 }
  .disp-controls { display: flex; flex-direction: column; gap: 10px; min-width: 0; grid-area: controls }
  .disp-main-data { min-width: 0; grid-area: main }
  .disp-body.is-standalone .disp-fields { grid-template-columns: repeat(2, minmax(0, 1fr)) }
@@ -746,7 +757,13 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
  .disp-check { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-aux); color: var(--muted); cursor: pointer }
  .disp-check input { accent-color: var(--accent) }
  .disp-chart-mode { font-size: var(--text-aux); color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap }
- .disp-chart-wrap { flex: 1 1 auto; min-height: 170px; max-height: 300px; position: relative }
+.disp-chart-wrap { flex: 1 1 auto; min-height: 320px; max-height: none; position: relative }
+.disp-chart-wrap :deep(.displacement-trend-wrap) { position: absolute; inset: 0; min-height: 0 }
+/* 独立页宽屏：主读数横带改为左右布局（距离左、统计右），窄容器回退上下堆叠 */
+@container displacement-panel (min-width: 820px) {
+  .disp-body.is-standalone .disp-readout-band { flex-direction: row; align-items: center; justify-content: space-between; gap: 16px }
+  .disp-body.is-standalone .disp-readout-band .disp-stats { flex: 1 1 auto; max-width: 62% }
+}
 
  @container displacement-panel (max-width: 640px) {
    .disp-body.is-horizontal, .disp-body.is-standalone { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: 'main' 'controls' }
@@ -768,7 +785,7 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
  }
 
  /* ===== compact：联合工作台右栏 ===== */
- .disp-panel.is-compact { gap: 5px }
+ .disp-panel.is-compact { gap: 5px; height: 100%; min-height: 0; flex: 1 1 auto }
  .disp-panel.is-compact > * { flex-shrink: 0 }
  .disp-panel.is-compact .disp-head { position: sticky; top: 0; z-index: 2; background: var(--panel); min-height: 34px; padding-bottom: 3px }
  .disp-panel.is-compact .disp-title { gap: 5px }
@@ -776,7 +793,7 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
  .disp-panel.is-compact .disp-actions .btn { padding-inline: 7px }
  .disp-panel.is-compact .disp-alert { padding: 5px 8px }
  .disp-panel.is-compact .disp-hint, .disp-panel.is-compact .disp-notice { display: none }
- .disp-body.is-compact-body { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-areas: 'readout' 'params' 'chart'; grid-template-rows: auto auto minmax(120px, 1fr); gap: 6px; min-height: 0; flex: 1 1 0; align-items: stretch }
+.disp-body.is-compact-body { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-areas: 'readout' 'params' 'chart'; grid-template-rows: auto auto minmax(170px, 1fr); gap: 6px; min-height: 0; flex: 1 1 auto; align-items: stretch }
  .disp-body.is-compact-body .disp-readout-band { grid-area: readout; display: grid; grid-template-columns: minmax(96px, auto) minmax(0, 1fr); align-items: center; padding: 4px 7px; gap: 6px 10px }
  .disp-body.is-compact-body .disp-main { gap: 0 }
  .disp-body.is-compact-body .disp-value { font-size: 19px; line-height: 1.15 }
@@ -784,23 +801,34 @@ const canStart = computed(() => !displacementState.busy && !displacementState.ru
  .disp-body.is-compact-body .disp-readout-band-compact .disp-label { line-height: 1.25 }
  .disp-body.is-compact-body .disp-stats { grid-template-columns: repeat(auto-fit, minmax(76px, 1fr)); gap: 4px; padding: 0; border: 0; background: transparent }
  .disp-body.is-compact-body .stat { flex-direction: row; flex-wrap: wrap; align-items: baseline; align-content: center; justify-content: space-between; gap: 0 4px; min-height: 28px; padding: 2px 7px; line-height: 1.18; border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); border-radius: 7px; background: var(--panel) }
- .disp-body.is-compact-body .disp-params-inline { grid-area: params; display: flex; flex-direction: column; gap: 5px; min-width: 0; padding: 2px }
- .disp-body.is-compact-body .disp-params-inline .disp-fields { gap: 4px 6px }
- .disp-body.is-compact-body .disp-params-inline .ctl { padding: 3px 5px 2px; gap: 0; font-size: 11px; line-height: 1.2 }
- .disp-body.is-compact-body .disp-params-inline .ctl select,
- .disp-body.is-compact-body .disp-params-inline .ctl .disp-dir-row > select { min-height: 24px; height: 24px; font-size: 12px }
+.disp-body.is-compact-body .disp-params-fold { grid-area: params; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-soft); overflow: hidden }
+.disp-body.is-compact-body .disp-params-fold summary { display: flex; align-items: center; gap: 6px; padding: 5px 8px; cursor: pointer; font-size: var(--text-aux); color: var(--muted); list-style: none }
+.disp-body.is-compact-body .disp-params-fold summary::-webkit-details-marker { display: none }
+.disp-body.is-compact-body .disp-params-fold summary::before { content: '▸'; font-size: 10px; color: var(--accent-text); transition: transform .15s ease }
+.disp-body.is-compact-body .disp-params-fold[open] summary::before { transform: rotate(90deg) }
+.disp-body.is-compact-body .disp-params-fold summary:hover { color: var(--text) }
+.disp-body.is-compact-body .disp-params-fold-summary { font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.disp-body.is-compact-body .disp-params-fold-summary.is-missing { color: var(--bad); font-weight: 600 }
+.disp-body.is-compact-body .disp-params-fold-body { display: flex; flex-direction: column; gap: 5px; padding: 2px 8px 8px }
+.disp-body.is-compact-body .disp-params-fold-body .disp-fields { gap: 4px 6px }
+.disp-body.is-compact-body .disp-params-fold-body .ctl { padding: 3px 5px 2px; gap: 0; font-size: 11px; line-height: 1.2 }
+.disp-body.is-compact-body .disp-params-fold-body .ctl select,
+.disp-body.is-compact-body .disp-params-fold-body .ctl .disp-dir-row > select { min-height: 24px; height: 24px; font-size: 12px }
  .disp-body.is-compact-body .disp-cal-fold-compact { border-radius: 8px }
  .disp-body.is-compact-body .disp-cal-fold-compact summary { padding: 5px 8px; font-size: var(--text-aux) }
  .disp-body.is-compact-body .disp-cal-fold-compact .disp-cal-body { padding: 2px 8px 8px }
  .disp-body.is-compact-body .disp-cal-channel { grid-template-columns: repeat(3, minmax(0, 1fr)) }
  .disp-body.is-compact-body .disp-dir-ctl { flex: 1 1 180px }
- .disp-body.is-compact-body .disp-chart-card { grid-area: chart; border: 0; background: transparent; padding: 0; gap: 4px; min-height: 0 }
+.disp-body.is-compact-body .disp-chart-card { grid-area: chart; border: 0; background: transparent; padding: 0; gap: 4px; min-height: 0; flex: 1 1 auto }
  .disp-body.is-compact-body .disp-chart-card-compact .disp-chart-head { padding: 0 2px }
- .disp-body.is-compact-body .disp-chart-wrap { min-height: 120px; max-height: none; position: relative }
+.disp-body.is-compact-body .disp-chart-wrap { flex: 1 1 auto; min-height: 170px; max-height: none; position: relative }
+.disp-body.is-compact-body .disp-chart-wrap :deep(.displacement-trend-wrap) { position: absolute; inset: 0; min-height: 0 }
+.disp-body.is-compact-body .disp-chart-time { gap: 4px }
+.disp-body.is-compact-body .disp-chart-time select { min-height: 22px; height: 22px; font-size: 11px; padding: 0 4px; border-radius: 6px }
  @container displacement-panel (max-width: 380px) {
    .disp-body.is-compact-body .disp-readout-band { grid-template-columns: minmax(0, 1fr) }
-   .disp-body.is-compact-body .disp-params-inline .disp-fields { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+.disp-body.is-compact-body .disp-params-fold-body .disp-fields { grid-template-columns: repeat(2, minmax(0, 1fr)) }
    .disp-body.is-compact-body .disp-cal-channel { grid-template-columns: repeat(2, minmax(0, 1fr)) }
-   .disp-body.is-compact-body .disp-chart-wrap { min-height: 110px }
+.disp-body.is-compact-body .disp-chart-wrap { min-height: 140px }
  }
  </style>

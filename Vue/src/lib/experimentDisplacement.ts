@@ -159,6 +159,167 @@ export const DEFAULT_DISPLACEMENT_CONFIG: DisplacementConfigData = {
 }
 
 // confirmed 状态：仅由 REST/SSE 应答写入，不作为用户编辑表单。
+// ---- Y 轴范围与刻度（纯函数，供 DisplacementTrendChart 与自动化测试共用）----
+
+export interface DisplacementYRangeInput {
+  points: ReadonlyArray<{ t: number; d1: number; d2: number | null }>
+  t0: number
+  t1: number
+  dual: boolean
+  autoScale: boolean
+  fixedMin: number
+  fixedMax: number
+  tareCh1?: number
+  tareCh2?: number
+  compact?: boolean
+}
+
+export interface DisplacementYRangeResult {
+  v0: number
+  v1: number
+  step: number
+  decimals: number
+  ticks: number[]
+}
+
+export function displacementNiceStep(span: number, targetCount: number): number {
+  const rawStep = span / Math.max(1, targetCount - 1)
+  const exp = Math.floor(Math.log10(rawStep))
+  const base = 10 ** exp
+  const norm = rawStep / base
+  const candidates = [1, 2, 2.5, 5, 10]
+  return (candidates.find(s => s >= norm - 1e-12) ?? 10) * base
+}
+
+export function displacementTickDecimals(step: number): number {
+  if (!Number.isFinite(step) || step <= 0) return 0
+  const exp = Math.floor(Math.log10(step))
+  const normalized = step / (10 ** exp)
+  const extra = Math.abs(normalized - 2.5) < 1e-9 ? 1 : 0
+  return Math.max(0, -exp) + extra
+}
+
+// 规范十进阶梯：步长必须属于 {1, 2, 2.5, 5} * 10^k，避免 0.008 / 0.04 这类非标准步长。
+const STANDARD_STEPS = [1, 2, 2.5, 5] as const
+
+function standardStepBelow(value: number): number {
+  const exp = Math.floor(Math.log10(value))
+  const candidates: number[] = []
+  for (const k of [exp, exp - 1]) {
+    for (const s of STANDARD_STEPS) candidates.push(s * 10 ** k)
+  }
+  const below = candidates.filter(s => s < value - 1e-12)
+  return below.length ? Math.max(...below) : STANDARD_STEPS[0]! * 10 ** (exp - 1)
+}
+
+function standardStepAbove(value: number): number {
+  const exp = Math.floor(Math.log10(value))
+  const candidates: number[] = []
+  for (const k of [exp, exp + 1]) {
+    for (const s of STANDARD_STEPS) candidates.push(s * 10 ** k)
+  }
+  const above = candidates.filter(s => s > value + 1e-12)
+  return above.length ? Math.min(...above) : STANDARD_STEPS[STANDARD_STEPS.length - 1]! * 10 ** (exp + 1)
+}
+
+function displacementTicksInside(v0: number, v1: number, targetCount: number): { step: number; ticks: number[] } {
+  const span = Math.max(1e-9, v1 - v0)
+  const build = (step: number) => {
+    const ticks: number[] = []
+    const start = Math.ceil(v0 / step - 1e-9) * step
+    // 上界放宽到 v1 + step*1e-6：对称固定量程（如 -40~40 / -35~35）端值不漏画上端刻度。
+    for (let t = start; t <= v1 + step * 1e-6; t += step) ticks.push(Math.round(t * 1e9) / 1e9)
+    return ticks
+  }
+  let step = displacementNiceStep(span, targetCount)
+  let ticks = build(step)
+  if (ticks.length < 3) {
+    const finer = standardStepBelow(step)
+    const candidate = build(finer)
+    if (candidate.length >= 3) { step = finer; ticks = candidate }
+  }
+  if (ticks.length > 6) {
+    const coarser = standardStepAbove(step)
+    const candidate = build(coarser)
+    if (candidate.length >= 3 && candidate.length <= 6) { step = coarser; ticks = candidate }
+  }
+  return { step, ticks }
+}
+
+function displacementVisibleStats(
+  points: ReadonlyArray<{ t: number; d1: number; d2: number | null }>,
+  t0: number,
+  t1: number,
+  dual: boolean,
+  tareCh1: number,
+  tareCh2: number,
+): { min: number; max: number } | null {
+  const consider = (value: number | null | undefined, tare: number) => {
+    if (value == null || !Number.isFinite(value)) return
+    const adjusted = value - tare
+    if (adjusted < min) min = adjusted
+    if (adjusted > max) max = adjusted
+  }
+  let min = Infinity
+  let max = -Infinity
+  let sawVisible = false
+  for (const point of points) {
+    const seconds = Math.abs(point.t) < 1e12 ? point.t : point.t / 1000
+    if (seconds < t0 || seconds > t1) continue
+    sawVisible = true
+    consider(point.d1, tareCh1)
+    if (dual) consider(point.d2, tareCh2)
+  }
+  if (!sawVisible) {
+    for (const point of points) {
+      consider(point.d1, tareCh1)
+      if (dual) consider(point.d2, tareCh2)
+    }
+  }
+  if (!Number.isFinite(min) || !Number.isFinite(max)) return null
+  return { min, max }
+}
+
+export function computeDisplacementYRange(input: DisplacementYRangeInput): DisplacementYRangeResult {
+  const {
+    points, t0, t1, dual, autoScale, fixedMin, fixedMax,
+    tareCh1 = 0, tareCh2 = 0, compact,
+  } = input
+  let v0: number
+  let v1: number
+  if (autoScale) {
+    const stats = displacementVisibleStats(points, t0, t1, dual, tareCh1, tareCh2)
+    if (!stats) {
+      let lo = Math.min(fixedMin, fixedMax)
+      let hi = Math.max(fixedMin, fixedMax)
+      if (hi - lo < 1e-6) { lo = -1; hi = 1 }
+      v0 = lo
+      v1 = hi
+    } else {
+      const { min, max } = stats
+      const rawSpan = max - min
+      if (rawSpan < 1e-4) {
+        const center = (min + max) / 2
+        v0 = center - 0.02
+        v1 = center + 0.02
+      } else {
+        const pad = Math.max(rawSpan * 0.14, (0.02 - rawSpan) / 2, 0.002)
+        v0 = min - pad
+        v1 = max + pad
+      }
+    }
+  } else {
+    let lo = Math.min(fixedMin, fixedMax)
+    let hi = Math.max(fixedMin, fixedMax)
+    if (hi - lo < 1e-6) { lo = -1; hi = 1 }
+    v0 = lo
+    v1 = hi
+  }
+  const targetCount = compact === true ? 4 : 5
+  const { step, ticks } = displacementTicksInside(v0, v1, targetCount)
+  return { v0, v1, step, decimals: displacementTickDecimals(step), ticks }
+}
+
 export const displacementState = reactive({
   connected: false,
   running: false,
@@ -203,7 +364,7 @@ export const displacementDraft = reactive({
   smoothWindow: 1 as number,
   timeWindowSec: 30 as number,
   outputDir: '' as string,
-  yAutoScale: false as boolean,
+  yAutoScale: true as boolean,
   sensor: {
     ch1: { ...DEFAULT_SENSOR_CHANNEL } as DisplacementSensorChannelConfig,
     ch2: { ...DEFAULT_SENSOR_CHANNEL } as DisplacementSensorChannelConfig,
@@ -223,6 +384,7 @@ interface DisplacementDraftSnapshot {
   timeWindowSec: number
   outputDir: string
   yAutoScale: boolean
+  yAutoScaleVersion?: number
   sensor: {
     ch1: DisplacementSensorChannelConfig
     ch2: DisplacementSensorChannelConfig
@@ -243,53 +405,68 @@ function cloneSensor(value: DisplacementSensorChannelConfig | undefined): Displa
   }
 }
 
+export function buildDisplacementDraftSnapshot(draft: typeof displacementDraft): DisplacementDraftSnapshot {
+  return {
+    port: draft.port,
+    mode: draft.mode,
+    channel: draft.channel,
+    rate: draft.rate,
+    filter: draft.filter,
+    smoothWindow: draft.smoothWindow,
+    timeWindowSec: draft.timeWindowSec,
+    outputDir: draft.outputDir,
+    yAutoScale: draft.yAutoScale,
+    yAutoScaleVersion: 2,
+    sensor: {
+      ch1: { ...draft.sensor.ch1 },
+      ch2: { ...draft.sensor.ch2 },
+      dual_formula: draft.sensor.dual_formula,
+    },
+  }
+}
+
+export function parseDisplacementDraftSnapshot(raw: string | null): DisplacementDraftSnapshot | null {
+  if (!raw) return null
+  let parsed: Partial<DisplacementDraftSnapshot> = {}
+  try {
+    parsed = JSON.parse(raw) as Partial<DisplacementDraftSnapshot>
+  } catch { return null }
+  const rawVersion = parsed.yAutoScaleVersion
+  const version = typeof rawVersion === 'number' && Number.isFinite(rawVersion) ? rawVersion : 1
+  return {
+    port: typeof parsed.port === 'string' ? parsed.port : '',
+    mode: parsed.mode === 'single_cont' || parsed.mode === 'single_poll' || parsed.mode === 'dual_cont' ? parsed.mode : 'single_cont',
+    channel: parsed.channel === 1 || parsed.channel === 2 ? parsed.channel : 1,
+    rate: Number.isFinite(parsed.rate) && parsed.rate! > 0 ? parsed.rate! : 98.1543,
+    filter: Number.isFinite(parsed.filter) && parsed.filter! > 0 ? parsed.filter! : 30,
+    smoothWindow: Number.isFinite(parsed.smoothWindow) && SMOOTH_WINDOWS.includes(parsed.smoothWindow!) ? parsed.smoothWindow! : 1,
+    timeWindowSec: Number.isFinite(parsed.timeWindowSec) && parsed.timeWindowSec! >= 1 && parsed.timeWindowSec! <= 300 ? parsed.timeWindowSec! : 30,
+    outputDir: typeof parsed.outputDir === 'string' ? parsed.outputDir : '',
+    // v1（无 yAutoScaleVersion 或 < 2）旧默认 false 升级为 true；v2+ 保留用户选择。
+    yAutoScaleVersion: version,
+    yAutoScale: version >= 2
+      ? (typeof parsed.yAutoScale === 'boolean' ? parsed.yAutoScale : true)
+      : true,
+    sensor: {
+      ch1: cloneSensor(parsed.sensor?.ch1),
+      ch2: cloneSensor(parsed.sensor?.ch2),
+      dual_formula: typeof parsed.sensor?.dual_formula === 'string' ? parsed.sensor?.dual_formula : 'ch1 + ch2',
+    },
+  }
+}
+
 function loadDisplacementDraftSnapshot(): DisplacementDraftSnapshot | null {
   try {
-    const raw = localStorage.getItem(DISPLACEMENT_DRAFT_STORAGE_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as Partial<DisplacementDraftSnapshot>
-    return {
-      port: typeof parsed.port === 'string' ? parsed.port : '',
-      mode: parsed.mode === 'single_cont' || parsed.mode === 'single_poll' || parsed.mode === 'dual_cont' ? parsed.mode : 'single_cont',
-      channel: parsed.channel === 1 || parsed.channel === 2 ? parsed.channel : 1,
-      rate: Number.isFinite(parsed.rate) && parsed.rate! > 0 ? parsed.rate! : 98.1543,
-      filter: Number.isFinite(parsed.filter) && parsed.filter! > 0 ? parsed.filter! : 30,
-      smoothWindow: Number.isFinite(parsed.smoothWindow) && SMOOTH_WINDOWS.includes(parsed.smoothWindow!) ? parsed.smoothWindow! : 1,
-      timeWindowSec: Number.isFinite(parsed.timeWindowSec) && parsed.timeWindowSec! >= 1 && parsed.timeWindowSec! <= 300 ? parsed.timeWindowSec! : 30,
-      outputDir: typeof parsed.outputDir === 'string' ? parsed.outputDir : '',
-      yAutoScale: typeof parsed.yAutoScale === 'boolean' ? parsed.yAutoScale : false,
-      sensor: {
-        ch1: cloneSensor(parsed.sensor?.ch1),
-        ch2: cloneSensor(parsed.sensor?.ch2),
-        dual_formula: typeof parsed.sensor?.dual_formula === 'string' ? parsed.sensor.dual_formula : 'ch1 + ch2',
-      },
-    }
+    return parseDisplacementDraftSnapshot(localStorage.getItem(DISPLACEMENT_DRAFT_STORAGE_KEY))
   } catch { /* ignore */ }
   return null
 }
 
 function saveDisplacementDraftSnapshot() {
   try {
-    const snapshot: DisplacementDraftSnapshot = {
-      port: displacementDraft.port,
-      mode: displacementDraft.mode,
-      channel: displacementDraft.channel,
-      rate: displacementDraft.rate,
-      filter: displacementDraft.filter,
-      smoothWindow: displacementDraft.smoothWindow,
-      timeWindowSec: displacementDraft.timeWindowSec,
-      outputDir: displacementDraft.outputDir,
-      yAutoScale: displacementDraft.yAutoScale,
-      sensor: {
-        ch1: { ...displacementDraft.sensor.ch1 },
-        ch2: { ...displacementDraft.sensor.ch2 },
-        dual_formula: displacementDraft.sensor.dual_formula,
-      },
-    }
-    localStorage.setItem(DISPLACEMENT_DRAFT_STORAGE_KEY, JSON.stringify(snapshot))
+    localStorage.setItem(DISPLACEMENT_DRAFT_STORAGE_KEY, JSON.stringify(buildDisplacementDraftSnapshot(displacementDraft)))
   } catch { /* ignore */ }
 }
-
 // 首次无缓存时由后端 config 补全：仅在从未加载过草稿时执行，且不覆盖用户已有编辑。
 let hasLoadedDraft = false
 
@@ -306,8 +483,8 @@ function fillDraftFromConfig(config: DisplacementConfigData) {
     displacementDraft.timeWindowSec = config.time_window_s
   }
   displacementDraft.outputDir = config.output_dir || ''
-  displacementDraft.sensor.ch1 = { ...config.sensor.ch1 }
-  displacementDraft.sensor.ch2 = { ...config.sensor.ch2 }
+  displacementDraft.sensor.ch1 = cloneSensor(config.sensor?.ch1)
+  displacementDraft.sensor.ch2 = cloneSensor(config.sensor?.ch2)
   displacementDraft.sensor.dual_formula = config.sensor.dual_formula
 }
 

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computeDisplacementYRange } from '../lib/experimentDisplacement'
 import type { DisplacementHistoryPoint } from '../lib/experimentDisplacement'
 
 const props = defineProps<{
@@ -103,13 +104,6 @@ function computeNiceTicks(v0: number, v1: number, targetCount: number): { ticks:
   return { ticks, step }
 }
 
-function niceBounds(lo: number, hi: number, targetCount: number): { v0: number; v1: number; step: number } {
-  const step = niceStep(Math.max(1e-9, hi - lo), targetCount)
-  const v0 = Math.floor(lo / step - 1e-9) * step
-  const v1 = Math.ceil(hi / step + 1e-9) * step
-  return { v0, v1, step }
-}
-
 function tickDecimals(step: number): number {
   if (!Number.isFinite(step) || step <= 0) return 0
   const exp = Math.floor(Math.log10(step))
@@ -131,46 +125,24 @@ function yBaseSpan(): number {
   return Math.max(1, hi - lo)
 }
 
-function niceRangeFromFixed(targetCount: number): { v0: number; v1: number; step: number } {
-  let lo = Math.min(props.fixedMin, props.fixedMax)
-  let hi = Math.max(props.fixedMin, props.fixedMax)
-  if (hi - lo < 1e-6) { lo = -1; hi = 1 }
-  const margin = (hi - lo) * 0.05
-  return niceBounds(lo - margin, hi + margin, targetCount)
-}
-
-function computeYRange(points: ChartPoint[], t0: number, t1: number): { v0: number; v1: number; step: number } {
+function computeYRange(points: ChartPoint[], t0: number, t1: number) {
   if (yView.value) {
     const { v0, v1 } = yView.value
-    const { step } = computeNiceTicks(v0, v1, targetTickCount())
-    return { v0, v1, step }
+    const { step, ticks } = computeNiceTicks(v0, v1, targetTickCount())
+    return { v0, v1, step, decimals: tickDecimals(step), ticks }
   }
-  const target = targetTickCount()
-  if (props.autoScale) {
-    let min = Infinity
-    let max = -Infinity
-    const tareCh1 = props.tareCh1 ?? 0
-    const tareCh2 = props.tareCh2 ?? 0
-    for (const point of points) {
-      if (point.seconds < t0 || point.seconds > t1) continue
-      const ch1 = point.d1 - tareCh1
-      if (ch1 < min) min = ch1
-      if (ch1 > max) max = ch1
-      if (props.dual && point.d2 != null && Number.isFinite(point.d2)) {
-        const ch2 = point.d2 - tareCh2
-        if (ch2 < min) min = ch2
-        if (ch2 > max) max = ch2
-      }
-    }
-    if (!Number.isFinite(min) || !Number.isFinite(max)) {
-      return niceRangeFromFixed(target)
-    }
-    if (min === max) { min -= 0.1; max += 0.1 }
-    const span = Math.max(0.2, max - min)
-    const margin = span * 0.12
-    return niceBounds(min - margin, max + margin, target)
-  }
-  return niceRangeFromFixed(target)
+  return computeDisplacementYRange({
+    points: points.map(point => ({ t: point.seconds, d1: point.d1, d2: point.d2 })),
+    t0,
+    t1,
+    dual: props.dual,
+    autoScale: props.autoScale,
+    fixedMin: props.fixedMin,
+    fixedMax: props.fixedMax,
+    tareCh1: props.tareCh1 ?? 0,
+    tareCh2: props.tareCh2 ?? 0,
+    compact: props.compact === true,
+  })
 }
 
 function computeLayout(): ChartLayout | null {
@@ -178,16 +150,12 @@ function computeLayout(): ChartLayout | null {
   if (!canvas) return null
   const rect = canvas.getBoundingClientRect()
   const compact = props.compact === true
-  const padRight = compact ? 10 : 14
-  const padTop = compact ? 20 : 18
-  const padBottom = compact ? 20 : 26
+  const padRight = compact ? 8 : 10
+  const padTop = compact ? 14 : 16
+  const padBottom = compact ? 18 : 22
   const { points, fullT0, fullT1 } = collectPoints()
   const { t0, t1 } = visibleTimeWindow(fullT0, fullT1)
-  const { v0, v1, step } = computeYRange(points, t0, t1)
-  const decimals = tickDecimals(step)
-  const ticks: number[] = []
-  const start = Math.ceil(v0 / step - 1e-9) * step
-  for (let t = start; t <= v1 + step * 1e-6; t += step) ticks.push(t)
+  const { v0, v1, step, decimals, ticks } = computeYRange(points, t0, t1)
   const ctx = canvas.getContext('2d')
   let maxTickW = 0
   if (ctx) {
@@ -196,10 +164,7 @@ function computeLayout(): ChartLayout | null {
       maxTickW = Math.max(maxTickW, ctx.measureText(formatTick(tick, decimals)).width)
     }
   }
-  const titleLane = 18
-  const padLeft = compact
-    ? Math.max(44, Math.ceil(maxTickW + 12))
-    : Math.max(60, Math.ceil(titleLane + maxTickW + 14))
+  const padLeft = Math.max(38, Math.ceil(maxTickW + 12))
   const plotW = Math.max(10, rect.width - padLeft - padRight)
   const plotH = Math.max(10, rect.height - padTop - padBottom)
   return { points, fullT0, fullT1, padLeft, padRight, padTop, padBottom, plotW, plotH, v0, v1, step, decimals, ticks }
@@ -414,8 +379,9 @@ function draw() {
     }
     ctx.lineWidth = 1
     ctx.stroke()
+    const textY = clamp(y, padTop + 6, padTop + plotH - 6)
     ctx.fillStyle = colors.muted
-    ctx.fillText(formatTick(tick, decimals), padLeft - 8, y)
+    ctx.fillText(formatTick(tick, decimals), padLeft - 8, textY)
   }
   if (!zeroDrawn && v0 <= 0 && v1 >= 0) {
     const zeroY = scales.yAt(0)
@@ -437,22 +403,12 @@ function draw() {
   limitLine(props.upperLimit)
   limitLine(props.lowerLimit)
 
-  if (props.compact !== true) {
-    ctx.save()
-    ctx.translate(11, padTop + plotH / 2)
-    ctx.rotate(-Math.PI / 2)
-    ctx.textAlign = 'center'
-    ctx.textBaseline = 'middle'
-    ctx.fillStyle = colors.muted
-    ctx.fillText('距离 (mm)', 0, 0)
-    ctx.restore()
-  } else {
-    ctx.font = '10px sans-serif'
-    ctx.textAlign = 'left'
-    ctx.textBaseline = 'top'
-    ctx.fillStyle = colors.muted
-    ctx.fillText('mm', 4, 2)
-  }
+  ctx.font = '10px sans-serif'
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'top'
+  // mm 标签移到绘图区左上内侧 (padLeft+4, 2)，与左侧 Y 轴刻度数字彻底无碰撞。
+  ctx.fillStyle = colors.muted
+  ctx.fillText('mm', padLeft + 4, 2)
 
   ctx.textAlign = 'center'
   ctx.textBaseline = 'top'
@@ -501,25 +457,55 @@ function draw() {
   ctx.lineJoin = 'round'
   ctx.beginPath(); ctx.rect(padLeft, padTop, plotW, plotH); ctx.clip()
 
-  const tareCh1 = props.tareCh1 ?? 0
-  const tareCh2 = props.tareCh2 ?? 0
-  const drawSeries = (getY: (point: ChartPoint) => number | null, color: string) => {
-    ctx.strokeStyle = color
-    ctx.beginPath()
-    let started = false
-    for (const point of layout.points) {
-      if (point.seconds < t0 || point.seconds > t1) continue
-      const val = getY(point)
-      if (val == null || !Number.isFinite(val)) { started = false; continue }
-      const y = scales.yAt(val)
-      if (!started) { ctx.moveTo(scales.xAt(point.seconds), y); started = true }
-      else ctx.lineTo(scales.xAt(point.seconds), y)
-    }
-    ctx.stroke()
-  }
-  drawSeries(point => point.d1 - tareCh1, colors.accent)
+   const tareCh1 = props.tareCh1 ?? 0
+   const tareCh2 = props.tareCh2 ?? 0
+   const drawSeries = (getY: (point: ChartPoint) => number | null, color: string, fillAlpha: number) => {
+     ctx.strokeStyle = color
+     ctx.lineWidth = 2
+     ctx.lineCap = 'round'
+     ctx.lineJoin = 'round'
+     let segment: Array<{ x: number; y: number }> = []
+     // 先画当前段柔和渐变填充，再单独画当前段曲线描边；单段单点画小圆点。
+     const flushSegment = () => {
+       if (segment.length === 1) {
+         ctx.fillStyle = color
+         ctx.beginPath()
+         ctx.arc(segment[0]!.x, segment[0]!.y, 2, 0, Math.PI * 2)
+         ctx.fill()
+         segment = []
+         return
+       }
+       if (segment.length < 2) { segment = []; return }
+       const gradient = ctx.createLinearGradient(0, padTop, 0, padTop + plotH)
+       gradient.addColorStop(0, withAlpha(color, fillAlpha))
+       gradient.addColorStop(1, withAlpha(color, 0))
+       ctx.fillStyle = gradient
+       ctx.beginPath()
+       ctx.moveTo(segment[0]!.x, segment[0]!.y)
+       for (let i = 1; i < segment.length; i++) ctx.lineTo(segment[i]!.x, segment[i]!.y)
+       ctx.lineTo(segment[segment.length - 1]!.x, padTop + plotH)
+       ctx.lineTo(segment[0]!.x, padTop + plotH)
+       ctx.closePath()
+       ctx.fill()
+       ctx.beginPath()
+       ctx.moveTo(segment[0]!.x, segment[0]!.y)
+       for (let i = 1; i < segment.length; i++) ctx.lineTo(segment[i]!.x, segment[i]!.y)
+       ctx.stroke()
+       segment = []
+     }
+     for (const point of layout.points) {
+       if (point.seconds < t0 || point.seconds > t1) continue
+       const val = getY(point)
+       if (val == null || !Number.isFinite(val)) { flushSegment(); continue }
+       const y = scales.yAt(val)
+       const x = scales.xAt(point.seconds)
+       segment.push({ x, y })
+     }
+     flushSegment()
+   }
+  drawSeries(point => point.d1 - tareCh1, colors.accent, props.dual ? 0.06 : 0.12)
   if (props.dual) {
-    drawSeries(point => (point.d2 != null ? point.d2 - tareCh2 : null), colors.amber)
+    drawSeries(point => (point.d2 != null ? point.d2 - tareCh2 : null), colors.amber, 0.06)
   }
   ctx.restore()
 
